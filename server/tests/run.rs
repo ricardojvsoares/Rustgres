@@ -301,7 +301,7 @@ async fn connection_failures_are_explained() {
 fn urls_are_parsed() {
     let c = ConnConfig::from_url("postgres://u:p%40x@h:5433/d?sslmode=require").unwrap();
     assert_eq!((c.host.as_str(), c.port, c.database.as_str()), ("h", 5433, "d"));
-    assert_eq!((c.user.as_str(), c.password.as_deref()), ("u", Some("p@x")));
+    assert_eq!((c.user.as_str(), c.password), ("u", Some("p@x".into())));
     assert_eq!(c.ssl_mode, SslMode::Require);
     let c =
         ConnConfig::from_url("postgresql://me@h?application_name=x&sslmode=verify-full").unwrap();

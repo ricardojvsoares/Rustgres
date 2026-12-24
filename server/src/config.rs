@@ -1,13 +1,15 @@
+use crate::secret::Secret;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub password: String,
-    pub key: Option<[u8; 32]>,
+    pub password: Secret,
+    pub key: Option<Secret<[u8; 32]>>,
     pub data_dir: PathBuf,
     pub port: u16,
     pub secure_cookie: bool,
-    pub database_url: Option<String>,
+    /// It may contain a password.
+    pub database_url: Option<Secret>,
 }
 
 impl Config {
@@ -18,8 +20,8 @@ impl Config {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
         let get = |name: &str| get(name).filter(|value| !value.is_empty());
         Ok(Config {
-            password: password(&get)?,
-            key: get("RUSTGRES_KEY").map(|hex| parse_key(&hex)).transpose()?,
+            password: password(&get)?.into(),
+            key: get("RUSTGRES_KEY").map(|hex| parse_key(&hex).map(Secret::new)).transpose()?,
             data_dir: get("RUSTGRES_DATA_DIR").unwrap_or_else(|| "/data".into()).into(),
             port: match get("RUSTGRES_PORT") {
                 None => 8432,
@@ -34,7 +36,7 @@ impl Config {
                 Some("true") => true,
                 Some(_) => return Err("RUSTGRES_SECURE_COOKIE must be true or false.".into()),
             },
-            database_url: get("DATABASE_URL"),
+            database_url: get("DATABASE_URL").map(Secret::from),
         })
     }
 }
@@ -97,7 +99,7 @@ mod tests {
             let path = dir.path().join("password");
             std::fs::write(&path, content).unwrap();
             let c = load(&[("RUSTGRES_PASSWORD_FILE", path.to_str().unwrap())]).unwrap();
-            assert_eq!(c.password, expected);
+            assert_eq!(c.password.expose(), expected);
         }
     }
 
@@ -124,8 +126,25 @@ mod tests {
         assert!(!e.contains("abc"), "must not echo the key: {e}");
         let hex = "0f".repeat(32);
         let c = load(&[("RUSTGRES_PASSWORD", "x"), ("RUSTGRES_KEY", &hex)]).unwrap();
-        assert_eq!(c.key, Some([0x0f; 32]));
+        assert_eq!(c.key, Some(Secret::new([0x0f; 32])));
         assert!(load(&[("RUSTGRES_PASSWORD", "x"), ("RUSTGRES_KEY", &"é".repeat(32))]).is_err());
+    }
+
+    #[test]
+    fn secrets_are_not_printed() {
+        let hex = "0f".repeat(32);
+        let c = load(&[
+            ("RUSTGRES_PASSWORD", "hidden-login"),
+            ("RUSTGRES_KEY", &hex),
+            ("RUSTGRES_DATA_DIR", "/visible"),
+            ("DATABASE_URL", "postgres://ana:hidden-url@db/shop"),
+        ]);
+        let printed = format!("{c:?} {c:#?}");
+        assert!(printed.contains("/visible"), "{printed}");
+        // The key would be printed as a list of numbers.
+        for secret in ["hidden", "15, 15", "15,\n", &hex] {
+            assert!(!printed.contains(secret), "{secret}: {printed}");
+        }
     }
 
     #[test]

@@ -90,7 +90,8 @@ impl App {
             database_url: None,
         };
         change(&mut config);
-        let store = Store::open(&config.data_dir, config.key).unwrap();
+        let key = config.key.as_ref().map(|key| *key.expose());
+        let store = Store::open(&config.data_dir, key).unwrap();
         let mut state = AppState::new(config, store);
         adjust(&mut state);
         App { router: router(state), cookie: None, _dir: Arc::new(dir) }
@@ -179,7 +180,7 @@ pub fn form(db: &TestDb) -> Value {
     let c = &db.config;
     json!({
         "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false,
+        "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false,
         "color": "green",
     })
 }

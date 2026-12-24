@@ -2,7 +2,7 @@ use super::{
     edit::quote,
     event::{Event, FailKind, PgFail},
 };
-use crate::store::SslMode;
+use crate::{secret::Secret, store::SslMode};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -29,7 +29,7 @@ pub struct ConnConfig {
     pub port: u16,
     pub database: String,
     pub user: String,
-    pub password: Option<String>,
+    pub password: Option<Secret>,
     pub ssl_mode: SslMode,
     pub ca_cert: Option<String>,
     pub read_only: bool,
@@ -98,7 +98,8 @@ impl ConnConfig {
             .get_password()
             .map(|bytes| String::from_utf8(bytes.to_vec()))
             .transpose()
-            .map_err(|_| "The password must be UTF-8 text.")?;
+            .map_err(|_| "The password must be UTF-8 text.")?
+            .map(Secret::from);
         Ok(ConnConfig {
             host,
             port: parsed.get_ports().first().copied().unwrap_or(5432),
@@ -128,7 +129,7 @@ impl ConnConfig {
                 SslMode::Require | SslMode::VerifyFull => tokio_postgres::config::SslMode::Require,
             });
         if let Some(password) = &self.password {
-            config.password(password);
+            config.password(password.expose());
         }
         // Startup options survive RESET ALL, unlike SET.
         let mut options = Vec::new();
