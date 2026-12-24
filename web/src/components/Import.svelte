@@ -141,7 +141,7 @@
         {#if screen.matches}Rows with the same <span class="names">{screen.keyColumns.join(", ")}</span> are {screen.existing === "update" ? "updated" : "left as they are"}.{/if}
         {#if screen.skipInvalid}Invalid rows are skipped and listed.{/if}
       </p>
-      {@render leftOver()}
+      {@render notImported()}
       <p class="muted">The rows go to a temporary table first. Then this runs in one transaction. If anything fails, nothing changes.
         {#if screen.matches}EXPLAIN ANALYZE does run the INSERT, and tells how many rows were {screen.existing === "update" ? "updated" : "left"}.{/if}</p>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -177,14 +177,20 @@
   {/if}
 </section>
 
+{#snippet notImported()}
+  {const { nowhere } = $derived(screen.rest)}
+  {#if nowhere.length}<p>Not imported from the file: <span class="names">{names(nowhere)}</span></p>{/if}
+{/snippet}
+
+<!-- Not for the review, because the table may have other columns by then. The SQL has those that are filled. -->
 {#snippet leftOver()}
-  {const { nowhere, required, unfilled } = $derived(screen.rest)}
+  {const { required, unfilled } = $derived(screen.rest)}
   {#if required.length}
     <p class="warning"><Icon name="alert" />
       <span><strong>{names(required)}</strong> {required.length === 1 ? "needs a value and gets" : "need values and get"} none, so nothing can be imported.</span>
     </p>
   {/if}
-  {#if nowhere.length}<p>Not imported from the file: <span class="names">{names(nowhere)}</span></p>{/if}
+  {@render notImported()}
   {#if unfilled.length}<p class="muted">Left to the table's defaults: <span class="names">{names(unfilled)}</span></p>{/if}
 {/snippet}
 

@@ -91,9 +91,9 @@ therefore text. A JSON string is never taken for a number or a boolean.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, why nothing can be imported, and which other tables change when it is replaced |
+| `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, and why nothing can be imported |
 | `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows, and warnings when the target is chosen |
-| `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id and the SQL |
+| `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id, the SQL, and which other tables change when all rows are replaced |
 | `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
 | `POST /api/imports/{import}/finish` | Takes the number of parts, so that a lost one is noticed. Writes to the table. Returns the counts and the invalid rows |
 | `DELETE /api/imports/{import}` | Cancels, and undoes everything |
@@ -137,7 +137,9 @@ request that names none of them appends.
   NULL or to a default is not followed, and neither are triggers of the user.
 - It is refused when a foreign key does more than it did when the import began.
   The list is compared before the `DELETE`, and again after it, because only then
-  nobody can add foreign keys to the tables that it changed.
+  nobody can add foreign keys to the tables that it changed. The answer that begins
+  the import has this very list, and nothing else does. The user would otherwise
+  agree to one list while another is compared.
 
 **Upsert** matches by the index and not by the text of a value:
 
