@@ -764,6 +764,7 @@ async fn describe_existing(client: &Client, request: &Request) -> Result<Describ
             is_list: shape.delimiter.is_some(),
             unrounded: shape.unrounded,
             required: required(column),
+            guessed: None,
             place: None,
         })
     };
@@ -944,6 +945,9 @@ struct Target {
     unrounded: Option<&'static str>,
     /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
     required: bool,
+    /// The type of a new column. It was suggested for the first rows, so it must lose nothing of
+    /// a later one.
+    guessed: Option<Kind>,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
 }
@@ -973,6 +977,11 @@ impl Target {
 
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
+        if let (Some(kind), Value::Text(text)) = (self.guessed, &value)
+            && let Some(loss) = kind.loss(text)
+        {
+            return Err(loss.into());
+        }
         Ok(Some(match (value, self.list) {
             (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {

@@ -21,6 +21,44 @@ pub enum Kind {
     Text,
 }
 
+impl Kind {
+    /// Says what Postgres would leave out of a text without an error, when it reads it as this
+    /// type. A type that was suggested for the first rows must not do that to a later one.
+    pub fn loss(self, text: &str) -> Option<&'static str> {
+        let text = text.trim();
+        match self {
+            Kind::Bigint | Kind::Numeric => {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                let mut digits = digits.bytes();
+                let zeros = digits.next() == Some(b'0')
+                    && digits.next().is_some_and(|digit| digit.is_ascii_digit());
+                if text.starts_with('+') {
+                    return Some("The plus sign would be lost in a number.");
+                }
+                zeros.then_some("The zeros at the start would be lost in a number.")
+            }
+            Kind::Date => {
+                let time = after_date(text)?.contains(|c: char| c.is_ascii_digit());
+                time.then_some("The time of day would be lost in a date.")
+            }
+            Kind::Timestamp => {
+                let is_time = |c: char| matches!(c, 'T' | ' ' | ':' | '.' | '0'..='9');
+                let zone = after_date(text)?.trim_start_matches(is_time);
+                let known = ["", "am", "pm", "ad", "bc"];
+                let is_zone = !known.iter().any(|word| zone.eq_ignore_ascii_case(word));
+                is_zone.then_some("The time zone would be lost in a timestamp.")
+            }
+            Kind::Boolean | Kind::Timestamptz | Kind::Uuid | Kind::Jsonb | Kind::Text => None,
+        }
+    }
+}
+
+/// What follows a date as ISO 8601 writes it.
+fn after_date(text: &str) -> Option<&str> {
+    let (date, rest) = text.split_at_checked(10)?;
+    is_date(date).then_some(rest)
+}
+
 /// Finds the type that fits every value of one column and changes none.
 pub struct Detector {
     typed: bool,
@@ -122,10 +160,7 @@ fn is_two_digits(text: &str, range: RangeInclusive<u32>) -> bool {
 
 /// Finds a date, or a date with a time and perhaps a time zone, as ISO 8601 writes them.
 fn moment(text: &str) -> Option<Kind> {
-    let (date, rest) = text.split_at_checked(10)?;
-    if !is_date(date) {
-        return None;
-    }
+    let rest = after_date(text)?;
     if rest.is_empty() {
         return Some(Kind::Date);
     }

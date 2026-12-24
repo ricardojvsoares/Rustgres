@@ -109,6 +109,7 @@ fn target(column: &Mapped, typed: bool) -> Option<Target> {
         unlimited: None,
         unrounded: None,
         required: false,
+        guessed: Some(kind),
         place: None,
     })
 }

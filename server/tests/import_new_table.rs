@@ -770,3 +770,82 @@ async fn invalid_rows_are_skipped_in_a_new_table_too() {
     })
     .await;
 }
+
+/// The types come from the first rows. Postgres would read these later values, and drop a part.
+#[tokio::test]
+async fn a_guessed_type_drops_nothing() {
+    both(|db| async move {
+        let client = db.client().await;
+        let zeros = "The zeros at the start would be lost in a number.";
+        let plus = "The plus sign would be lost in a number.";
+        let time = "The time of day would be lost in a date.";
+        let zone = "The time zone would be lost in a timestamp.";
+        let cases: [(&str, &[(&str, &str)], &[&str]); 6] = [
+            (
+                "bigint",
+                &[("007", zeros), ("-01", zeros), (" 00", zeros), ("+49301234", plus)],
+                &["0", "-10", "100", " 7 "],
+            ),
+            (
+                "numeric",
+                &[("01.5", zeros), ("+1.5", plus)],
+                &["0", "0.05", "-0.5", "1e3", "NaN", "1.50"],
+            ),
+            (
+                "date",
+                &[
+                    ("2024-01-02 03:04", time),
+                    ("2024-01-02T03:04:05Z", time),
+                    ("2024-01-02 00:00:00.0000000", time),
+                    (" 2024-01-02 24:00:00", time),
+                ],
+                &["2024-01-02", " 2024-01-02 ", "2024-01-02 BC", "infinity", "20240102"],
+            ),
+            (
+                "timestamp",
+                &[
+                    ("2024-01-02 03:04Z", zone),
+                    ("2024-01-02T03:04:05.123+02", zone),
+                    ("2024-01-02 03:04:05-02:30", zone),
+                    ("2024-01-02 03:04:05 UTC", zone),
+                    ("2024-01-02 03:04 PM CET", zone),
+                ],
+                &["2024-01-02", "2024-01-02 03:04", "2024-01-02 03:04 pm", "2024-01-02T03:04:05"],
+            ),
+            ("timestamptz", &[], &["2024-01-02 03:04:05 UTC", "2024-01-02T03:04:05+02"]),
+            ("text", &[], &["007", "+1", "2024-01-02 03:04Z"]),
+        ];
+        for (kind, bad, good) in cases {
+            for format in ["csv", "jsonl"] {
+                let line = |text: &&str| match format {
+                    "csv" => format!("\"{text}\"\n"),
+                    _ => format!("{{\"a\":\"{text}\"}}\n"),
+                };
+                let texts = good.iter().copied().chain(bad.iter().map(|(text, _)| *text));
+                let head = if format == "csv" { "a\n" } else { "" };
+                let file = head.to_owned() + &texts.map(|text| line(&text)).collect::<String>();
+                let mut wanted = new(format, "t", &[("a", "a", kind)]);
+                wanted["skipInvalid"] = json!(true);
+                let done = import(&db, wanted, &file).await.unwrap();
+                let found: Vec<(u64, &str)> = listed(&done.invalid)
+                    .into_iter()
+                    .map(|(row, _, column, message)| {
+                        assert_eq!(column, "a");
+                        (row, message)
+                    })
+                    .collect();
+                let rows = good.len() as u64 + 1..;
+                let expected: Vec<(u64, &str)> =
+                    rows.zip(bad.iter().map(|(_, message)| *message)).collect();
+                assert_eq!(found, expected, "{kind} from {format}");
+                assert_eq!(done.inserted, good.len() as u64, "{kind}");
+
+                // In a table that was there before, somebody chose the type.
+                let done = import(&db, request(format, "t", &[("a", "a")]), &file).await.unwrap();
+                assert_eq!(done.inserted, (good.len() + bad.len()) as u64, "{kind}");
+                client.batch_execute("drop table t").await.unwrap();
+            }
+        }
+    })
+    .await;
+}
