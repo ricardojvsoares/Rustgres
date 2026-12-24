@@ -381,7 +381,7 @@ impl Import {
         let mut deleted = 0;
         if plan.existing == Existing::Replace {
             // A file without rows must not empty the table.
-            if rows.read == 0 {
+            if rows.valid() == 0 {
                 return Ok(Counts::default());
             }
             deleted = self.delete(client, plan, rows).await?;
@@ -396,7 +396,7 @@ impl Import {
             }
             let explained = self.step(client.query(&insert, &[])).await?;
             let explained = explained.first().map(|row| row.try_get::<_, Json>(0)).transpose()?;
-            let counts = explained.and_then(|json| count(&json.0, rows.read, *update, &state));
+            let counts = explained.and_then(|json| count(&json.0, rows.valid(), *update, &state));
             return counts.ok_or_else(|| {
                 let message = "Postgres did not tell what became of the rows, so nothing was \
                                written.";

@@ -72,6 +72,9 @@ pub struct Request {
     pub seen: Vec<String>,
     #[serde(default)]
     pub existing: Existing,
+    /// Whether invalid rows are left out. Otherwise they stop the import.
+    #[serde(default)]
+    pub skip_invalid: bool,
 }
 
 /// Which column of the file goes to which column of the table.
@@ -136,6 +139,8 @@ pub struct Outcome {
     pub kept: u64,
     /// Without the rows of other tables that a foreign key deleted with them.
     pub deleted: u64,
+    /// The rows of the file that were skipped.
+    pub invalid: Problems,
     pub unexpected: Vec<Unexpected>,
 }
 
@@ -223,6 +228,8 @@ struct Open {
     /// What the values are made for.
     layout: Layout,
     plan: Plan,
+    /// Whether invalid rows are left out.
+    skip: bool,
     /// Whether this Postgres can check values without a function of ours.
     quick: bool,
     /// The number of the next part.
@@ -254,7 +261,17 @@ impl Import {
         let plan = Plan::new(request.existing, &meta, &state, &rows.targets);
         let sql = plan.sql();
         let token = client.cancel_token();
-        let open = Open { client, copy, reader, rows, layout, plan, quick, next: 0 };
+        let open = Open {
+            client,
+            copy,
+            reader,
+            rows,
+            layout,
+            plan,
+            skip: request.skip_invalid,
+            quick,
+            next: 0,
+        };
         Ok(Import {
             sql,
             token,
@@ -297,20 +314,28 @@ impl Import {
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
-        let Open { client, mut rows, layout, plan, quick, .. } = *open;
+        let Open { client, mut rows, layout, plan, skip, quick, .. } = *open;
         // A JSON file without rows has no names, and one with nothing but invalid rows neither.
-        if rows.problems.rows == 0 && (rows.header || rows.read > 0) {
+        if (skip || rows.problems.rows == 0) && (rows.header || rows.valid() > 0) {
             rows.check_names()?;
         }
         self.keep_table(&client, &layout).await?;
-        self.check(&client, &mut rows, quick).await?;
-        if rows.problems.rows > 0 {
+        self.check(&client, &mut rows, quick, skip).await?;
+        if rows.problems.rows > 0 && !skip {
             return Err(ImportFail::Invalid(rows.problems));
         }
         let Counts { inserted, updated, kept, deleted } =
             self.write(&client, &plan, &layout, &rows).await?;
         let unexpected = rows.unexpected();
-        let outcome = Outcome { read: rows.read, inserted, updated, kept, deleted, unexpected };
+        let outcome = Outcome {
+            read: rows.read,
+            inserted,
+            updated,
+            kept,
+            deleted,
+            invalid: rows.problems,
+            unexpected,
+        };
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
         *stage = Stage::Unknown(PgFail::new(FailKind::Connection, UNKNOWN));
@@ -928,6 +953,11 @@ struct Rows {
 }
 
 impl Rows {
+    /// How many rows are in the temporary table, once the invalid ones are gone.
+    fn valid(&self) -> u64 {
+        self.read - self.problems.rows
+    }
+
     fn add(&mut self, names: &[String], row: Row, lines: &mut Lines) {
         self.learn(names);
         let Row { number, line, values } = row;

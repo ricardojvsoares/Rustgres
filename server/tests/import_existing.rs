@@ -1,4 +1,4 @@
-//! What an import does with the rows that are in the table already.
+//! What an import does with the rows that are in the table already, and with invalid ones.
 
 mod common;
 
@@ -28,6 +28,12 @@ fn replace(table: &str, columns: &[&str]) -> Value {
 fn matching(table: &str, columns: &[&str], key: &[&str], update: bool) -> Value {
     let mut request = same("csv", table, columns);
     request["existing"] = json!({ "rows": "match", "key": key, "update": update });
+    request
+}
+
+/// Leaves invalid rows out.
+fn skipping(mut request: Value) -> Value {
+    request["skipInvalid"] = json!(true);
     request
 }
 
@@ -961,6 +967,148 @@ async fn a_key_that_changed_meanwhile_is_noticed() {
                 assert_eq!(import.finish(1).await.unwrap(), outcome(2), "{level}");
             }
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_rows_are_skipped_when_asked() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        for (kind, last) in SLOW_WAY {
+            let create = format!(
+                "drop table if exists t; create table t(v varchar(3), n {kind}, x \"char\");
+                 insert into t values ('old')"
+            );
+            client.batch_execute(&create).await.unwrap();
+            // Wrong lengths, wrong values, and texts that Postgres would cut.
+            let file = "v,n,x\nabc,1,\nabcd,1,\nab,x,\n1\n,2,yy\nabcd,x,\n \n1,2,3,4\nd,,y\n"
+                .to_owned()
+                + &last.replace('\n', ",\n");
+            let request = same("csv", "t", &["v", "n", "x"]);
+            let problems = invalid(import(&db, request.clone(), &file).await);
+            assert_eq!(problems.rows, 7 + u64::from(!last.is_empty()), "{kind}");
+            for existing in ["keep", "replace"] {
+                let mut request = skipping(request.clone());
+                request["existing"] = json!({ "rows": existing });
+                let done = import(&db, request, &file).await.unwrap();
+                let deleted = if existing == "replace" { 3 } else { 0 };
+                let read = 2 + problems.rows;
+                let invalid = problems.clone();
+                let expected =
+                    Outcome { read, inserted: 2, deleted, invalid, ..Outcome::default() };
+                assert_eq!(done, expected, "{kind}");
+            }
+            let rows = texts(&client, "select * from t").await;
+            assert_eq!(rows, ["(abc,1,)", "(d,,y)"], "{kind}");
+            // With nothing left, there is nothing to replace the rows with.
+            let mut request = skipping(request);
+            request["existing"] = json!({ "rows": "replace" });
+            let done = import(&db, request, "v,n,x\nabcd,1,\n1\n").await.unwrap();
+            assert_eq!((done.read, done.invalid.rows), (2, 2));
+            assert_eq!((done.inserted, done.deleted), (0, 0));
+            let rows = texts(&client, "select * from t").await;
+            assert_eq!(rows, ["(abc,1,)", "(d,,y)"], "{kind}");
+        }
+
+        // A name that no valid row has is still a mistake.
+        let request = skipping(same("jsonl", "t", &["v", "n"]));
+        let file = "{\"v\":\"a\"}\n[]\n{\"v\":\"abcd\"}\n";
+        let message = refused(import(&db, request.clone(), file).await);
+        assert_eq!(message, "The file has no column \"n\".");
+        let done = import(&db, request, "[]\n1\n").await.unwrap();
+        assert_eq!((done.read, done.inserted, done.invalid.rows), (2, 0, 2));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn skipped_rows_do_not_count_as_repeated() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table t(id int primary key, v varchar(3));
+                      insert into t values (1, 'old'), (2, 'old')";
+        client.batch_execute(create).await.unwrap();
+        let request = skipping(matching("t", &["id", "v"], &["id"], true));
+        let file = "id,v\n1,long\n1,new\n2,long\n3,new\n4\n4,new\n";
+        let done = import(&db, request.clone(), file).await.unwrap();
+        assert_eq!((done.read, done.inserted, done.updated, done.invalid.rows), (6, 2, 1, 3));
+        let rows = texts(&client, "select * from t order by id").await;
+        assert_eq!(rows, ["(1,new)", "(2,old)", "(3,new)", "(4,new)"]);
+        // With triggers that could have skipped rows, only the number of valid ones tells that they
+        // did not.
+        let trigger = "create function same() returns trigger language plpgsql
+                           as $$ begin return new; end $$;
+                       create trigger same before insert or update on t
+                           for each row execute function same()";
+        client.batch_execute(trigger).await.unwrap();
+        let file = "id,v\n1,long\n1,new\n9,new\n8,new\n";
+        let done = import(&db, request.clone(), file).await.unwrap();
+        assert_eq!((done.read, done.inserted, done.updated, done.invalid.rows), (4, 2, 1, 1));
+        // Repeated rows are not invalid. Nobody can tell which one is meant.
+        let problems = repeated(import(&db, request, "id,v\n5,long\n5,a\n5,b\n").await);
+        assert_eq!(listed(&problems), [(3, 4, "id", "The same key is in line 3.")]);
+        assert_eq!(texts(&client, "select count(*) from t").await, ["(6)"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_constraint_stops_it_even_so() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create domain filled as int not null").await.unwrap();
+        for (columns, value, state) in [
+            ("a int not null", "", "23502"),
+            ("a filled", "", "23502"),
+            ("a int check (a < 10)", "10", "23514"),
+            ("a int unique", "1", "23505"),
+        ] {
+            let create = format!("drop table if exists t; create table t(b int, {columns})");
+            client.batch_execute(&create).await.unwrap();
+            let file = format!("b,a\n1,1\nx,2\n1,{value}\n");
+            let request = skipping(same("csv", "t", &["b", "a"]));
+            let fail = postgres(import(&db, request, &file).await);
+            assert_eq!(fail.sqlstate.as_deref(), Some(state), "{columns}");
+            assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn more_than_a_thousand_are_counted() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let file: String =
+            (0..4000).map(|n| if n % 2 == 0 { format!("{n}\n") } else { "x\n".into() }).collect();
+        let request = skipping(same("csv", "t", &["a"]));
+        let done = import(&db, request, &format!("a\n{file}")).await.unwrap();
+        assert_eq!((done.read, done.inserted, done.invalid.rows), (4000, 2000, 2000));
+        assert_eq!(done.invalid.first.len(), 1000);
+        assert_eq!(done.invalid.first[999].row, 2000);
+        assert_eq!(texts(&client, "select count(*) from t").await, ["(2000)"]);
+    })
+    .await;
+}
+
+/// A type can judge the same value differently each time. Then nobody knows what was skipped.
+#[tokio::test]
+async fn a_type_that_changes_its_mind_stops_it() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create domain moody as int check (current_query() like 'DELETE%');
+                 create table t(a moody)",
+            )
+            .await
+            .unwrap();
+        let message = refused(import(&db, skipping(same("csv", "t", &["a"])), "a\n1\n").await);
+        assert!(message.starts_with("The same values were valid at one time"), "{message}");
+        assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
     })
     .await;
 }

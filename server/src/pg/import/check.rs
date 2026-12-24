@@ -21,8 +21,8 @@ type Columns<'a> = [(String, &'a Target)];
 
 /// How the rows are checked.
 struct Check {
-    /// Where the rows are read from.
-    from: String,
+    /// The values of the row `i`.
+    values: String,
     /// A condition on a row.
     invalid: String,
     /// What is wrong with each column, or NULL.
@@ -49,8 +49,8 @@ impl Check {
                 too_long(target)
             ));
         }
-        let from = format!("{STAGE} AS i CROSS JOIN LATERAL {}", texts("i.data", columns));
-        Check { from, invalid: invalid.join(" OR "), messages }
+        let values = texts("i.data", columns);
+        Check { values, invalid: invalid.join(" OR "), messages }
     }
 
     /// Calls the functions that `slow_functions` creates.
@@ -64,7 +64,7 @@ impl Check {
             None => "false".into(),
         };
         Check {
-            from: format!("{STAGE} AS i CROSS JOIN LATERAL {}", texts("i.data", columns)),
+            values: texts("i.data", columns),
             // The first condition is about `i` alone, so Postgres looks at single values only in
             // the rows that it finds.
             //
@@ -207,12 +207,13 @@ fn takes_anything(type_name: &str) -> bool {
 
 impl Import {
     /// Adds the values that Postgres cannot read to the problems of the file. `quick` says whether
-    /// this Postgres has functions for that.
+    /// this Postgres has functions for that, and `skip` whether to take out the rows with them.
     pub(super) async fn check(
         &self,
         client: &Client,
         rows: &mut Rows,
         quick: bool,
+        skip: bool,
     ) -> Result<(), ImportFail> {
         let columns = (1..).zip(&rows.targets).map(|(n, target)| (format!("c{n}"), target));
         let mut columns: Vec<(String, &Target)> =
@@ -226,9 +227,10 @@ impl Import {
         if quick {
             // Some types raise an error instead of giving an answer.
             let check = Check::quick(&columns);
-            found = self.attempt(client, self.find(client, &columns, &check)).await?;
+            let work = self.find(client, &columns, &check);
+            found = self.attempt(client, work).await?.map(|found| (check, found));
         }
-        let (count, first) = match found {
+        let (check, (count, first)) = match found {
             Some(found) => found,
             None => {
                 // This needs the right to use each type, which an INSERT does not.
@@ -239,9 +241,14 @@ impl Import {
                 if self.all_fit(client, &columns).await? {
                     return Ok(());
                 }
-                self.find(client, &columns, &Check::slow(&columns)).await?
+                let check = Check::slow(&columns);
+                let found = self.find(client, &columns, &check).await?;
+                (check, found)
             }
         };
+        if skip && count > 0 {
+            self.take_out(client, &check, count).await?;
+        }
         let problems = &mut rows.problems;
         problems.rows += count;
         problems.first.extend(first);
@@ -289,6 +296,22 @@ impl Import {
         Ok(true)
     }
 
+    /// Deletes the invalid rows, so that the INSERT sees only the others. `count` is how many were
+    /// found.
+    async fn take_out(&self, client: &Client, check: &Check, count: u64) -> Result<(), ImportFail> {
+        let Check { values, invalid, .. } = check;
+        let sql = format!("DELETE FROM {STAGE} AS i WHERE (SELECT {invalid} FROM {values})");
+        match self.step(client.execute(&sql, &[])).await? == count {
+            true => Ok(()),
+            // Only a type whose rules are not always the same can do this.
+            false => Err(ImportFail::Refused(
+                "The same values were valid at one time and not at another, so nothing was \
+                 imported."
+                    .into(),
+            )),
+        }
+    }
+
     /// Counts the invalid rows, and describes the first mistakes.
     async fn find(
         &self,
@@ -296,7 +319,8 @@ impl Import {
         columns: &Columns<'_>,
         check: &Check,
     ) -> Result<(u64, Vec<Problem>), ImportFail> {
-        let Check { from, invalid, messages } = check;
+        let Check { values, invalid, messages } = check;
+        let from = format!("{STAGE} AS i CROSS JOIN LATERAL {values}");
         let sql = format!("SELECT pg_catalog.count(*) FROM {from} WHERE {invalid}");
         let counted = self.step(client.query_typed(&sql, &[])).await?;
         let count: i64 = counted.first().map(|row| row.try_get(0)).transpose()?.unwrap_or(0);

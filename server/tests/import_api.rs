@@ -91,7 +91,8 @@ async fn a_file_is_imported_over_http() {
         assert_eq!(count(&db).await, 0);
         let done = finish(&app, &import, 2).await.ok().json();
         let expected = json!({
-            "read": 3, "inserted": 3, "updated": 0, "kept": 0, "deleted": 0, "unexpected": [],
+            "read": 3, "inserted": 3, "updated": 0, "kept": 0, "deleted": 0,
+            "invalid": { "rows": 0, "first": [] }, "unexpected": [],
         });
         assert_eq!(done, expected);
         assert_eq!(count(&db).await, 3);
