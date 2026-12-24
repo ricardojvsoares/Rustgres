@@ -1471,6 +1471,9 @@ async fn a_table_that_changed_meanwhile_gets_nothing() {
         client.batch_execute("create table other(a text)").await.unwrap();
         let long = "x".repeat(70);
         let retype = |to: &str| format!("alter table t alter a type {to} using null");
+        let reuse = |name: &str, kind: &str| {
+            format!("alter domain {name} rename to former; create domain {name} as {kind}")
+        };
         let mut cases = vec![
             // Postgres would cut these without a word.
             ("text", long.as_str(), retype("name")),
@@ -1482,6 +1485,11 @@ async fn a_table_that_changed_meanwhile_gets_nothing() {
             ("words", "{hello}", retype("\"char\"[]")),
             // An import that sees only what was there at its start cannot look this type up.
             ("words", "{hello}", format!("create domain new as name; {}", retype("new[]"))),
+            // The column keeps its type, but the name of that type means another one.
+            ("amount", "1.55", reuse("amount", "numeric(5,0)")),
+            ("amount[]", "{1.55}", reuse("amount", "numeric(5,0)")),
+            ("stamp", "2026-01-02 03:04:05", reuse("stamp", "date")),
+            ("label", "007", reuse("label", "int")),
             ("text", "x", "alter table t rename to old; create view t as table old".into()),
             ("text", "x", "alter table t rename to old; create view t as table other".into()),
             (
@@ -1520,6 +1528,7 @@ async fn a_table_that_changed_meanwhile_gets_nothing() {
                 let setup = format!(
                     "drop schema public cascade; create schema public;
                      create domain label as name; create domain words as text[];
+                     create domain amount as numeric(20,5); create domain stamp as timestamp;
                      create table other(a text); create table t(a {kind}, n text)"
                 );
                 client.batch_execute(&setup).await.unwrap();
@@ -1538,6 +1547,44 @@ async fn a_table_that_changed_meanwhile_gets_nothing() {
                 }
             }
         }
+    })
+    .await;
+}
+
+/// A table that is locked does not keep the names of types from changing.
+#[tokio::test]
+async fn a_type_that_changes_during_the_check_is_noticed() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create function slow(n numeric) returns bool language plpgsql
+                     as $$ begin perform pg_sleep(1); return true; end $$;
+                 create domain amount as numeric(9,3) check (slow(value));
+                 create table t(a amount)",
+            )
+            .await
+            .unwrap();
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1.55\n").await.unwrap();
+        let ((), finished) = tokio::join!(
+            async {
+                until(&client, &running("rustgres_import")).await;
+                until(
+                    &client,
+                    "(SELECT count(*) = 1 FROM pg_stat_activity
+                                 WHERE application_name = 'Rustgres' AND wait_event = 'PgSleep'
+                                   AND datname = current_database())",
+                )
+                .await;
+                let change = "alter domain amount rename to old;
+                              create domain amount as numeric(5,0)";
+                client.batch_execute(change).await.unwrap();
+            },
+            import.finish(1)
+        );
+        assert!(refused(finished).starts_with(CHANGED));
+        assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
     })
     .await;
 }
@@ -1617,6 +1664,81 @@ async fn an_import_waits_for_a_change_of_the_table() {
                 client.batch_execute(again).await.unwrap();
             }
         }
+    })
+    .await;
+}
+
+/// A table can be changed while an import that is about to begin waits for it.
+#[tokio::test]
+async fn an_import_begins_with_the_table_as_it_is() {
+    both(|db| async move {
+        let client = db.client().await;
+        let waiting = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                                AND wait_event_type = 'Lock')";
+        for level in ["read committed", "repeatable read", "serializable"] {
+            set_isolation(&db, &client, level).await;
+            let table = "drop table if exists t; create table t(a text)";
+            client.batch_execute(table).await.unwrap();
+            let changing = db.client().await;
+            changing.batch_execute("begin; alter table t alter a type name").await.unwrap();
+            let (import, ()) = tokio::join!(begin(&db, same("csv", "t", &["a"])), async {
+                until(&client, waiting).await;
+                changing.batch_execute("commit").await.unwrap();
+            });
+            let import = import.unwrap();
+            import.part(0, format!("a\nx\n{}\n", "x".repeat(70)).as_bytes()).await.unwrap();
+            assert_eq!(listed(&invalid(import.finish(1).await))[0].0, 2, "{level}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_locked_table_is_named() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a text)").await.unwrap();
+        client.batch_execute("begin; lock table t").await.unwrap();
+        let result = begin(&db, same("csv", "t", &["a"])).await;
+        let Err(ImportFail::Pg(fail)) = result else { panic!("not refused") };
+        let start = "Another session keeps the table t locked, so the import did not begin.";
+        assert!(fail.message.starts_with(start), "{}", fail.message);
+        client.batch_execute("rollback").await.unwrap();
+        assert_eq!(import(&db, same("csv", "t", &["a"]), "a\n1\n").await.unwrap(), outcome(1));
+    })
+    .await;
+}
+
+/// Trying again would not help, so nobody should be told to.
+#[tokio::test]
+async fn a_table_that_takes_no_rows_is_not_called_changed() {
+    both(|db| async move {
+        let client = db.client().await;
+        let setup = "create table t(a text); create table u(a text);
+                     create rule one as on insert to t do instead insert into u values (new.a);
+                     create rule two as on insert to u do instead insert into t values (new.a)";
+        client.batch_execute(setup).await.unwrap();
+        let result = import(&db, same("csv", "t", &["a"]), "a\n1\n").await;
+        let Err(ImportFail::Pg(fail)) = result else { panic!("{result:?}") };
+        assert_eq!(fail.sqlstate.as_deref(), Some("42P17"));
+        assert!(fail.message.contains("infinite recursion"), "{}", fail.message);
+    })
+    .await;
+}
+
+/// A trigger of the database can refuse a temporary table too.
+#[tokio::test]
+async fn a_refused_temporary_table_is_explained_by_who_refused_it() {
+    both(|db| async move {
+        let client = db.client().await;
+        let setup = "create table t(a text);
+                     create function no() returns event_trigger language plpgsql as $$ begin
+                         raise insufficient_privilege using message = 'No new tables today'; end $$;
+                     create event trigger no on ddl_command_start execute function no()";
+        client.batch_execute(setup).await.unwrap();
+        let result = begin(&db, same("csv", "t", &["a"])).await;
+        let Err(ImportFail::Pg(fail)) = result else { panic!("not refused") };
+        assert_eq!(fail.message, "No new tables today");
     })
     .await;
 }

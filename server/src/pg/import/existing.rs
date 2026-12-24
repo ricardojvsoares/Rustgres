@@ -1,6 +1,6 @@
 //! What happens to the rows that are in the table already, and the statements that write.
 
-use super::{CHANGED, Import, ImportFail, Target, insert_sql, unsuitable};
+use super::{CHANGED, Import, ImportFail, Layout, Target, insert_sql, unsuitable};
 use crate::pg::{catalog::TableMeta, edit};
 use serde::Deserialize;
 use tokio_postgres::{Client, types::Type};
@@ -135,6 +135,7 @@ impl Import {
         &self,
         client: &Client,
         plan: &Plan,
+        layout: &Layout,
         rows: u64,
     ) -> Result<Counts, ImportFail> {
         let mut deleted = 0;
@@ -146,6 +147,8 @@ impl Import {
             deleted = self.delete(client, plan).await?;
         }
         let insert = self.step(client.prepare(&plan.insert)).await.map_err(unsuitable)?;
+        // The names of types can change while the values are checked. Here the INSERT knows them.
+        self.keep_table(client, layout).await?;
         let inserted = self.step(client.execute(&insert, &[])).await?;
         if plan.existing == Existing::Replace && inserted == 0 {
             let message = "A trigger or rule of the table skipped every row of the file, so \

@@ -136,10 +136,10 @@ primary key or unique constraint, and either updates the row or leaves it.
   and read-only connections are refused.
 - The values are judged by the columns as they were when the import began. Before
   the check the table is locked as an `INSERT` locks it. The import is refused
-  when the name means another table or a view by then, or when a chosen column
-  is gone, was replaced, or has another type, length or precision. A change that
-  does not touch the chosen columns, such as a new one that may be NULL, is no
-  reason to stop.
+  when the name means another table or a view by then, when a chosen column is
+  gone, was replaced, or has another type, length or precision, or when the name
+  of its type means another type. A change that does not touch the chosen columns,
+  such as a new one that may be NULL, is no reason to stop.
 - An import that is idle for 10 minutes is undone. One that is being written
   finishes when the browser leaves, because the user has confirmed it.
 - An import is undone at once when its saved connection is deleted. When the
