@@ -1,0 +1,184 @@
+# Import, step 4: the screen
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Import a CSV, JSON or JSONL file into an existing table from one screen, and always know what will happen, what is happening and how it ended.
+
+**Architecture:** An import is a kind of `View`, downloaded when the first one is opened. Its state is an `ImportState` that belongs to the tab, not to the component, so it goes on while another tab is shown. Reading, matching and sending are plain modules without a page, each with unit tests. The rest of the page knows only the small interface `Importing`.
+
+**Tech stack:** Svelte 5, `Blob.slice`, `TextDecoder`, `fetch`.
+
+**Spec:** [2026-12-23-import-design.md](../specs/2026-12-23-import-design.md)
+
+## Global constraints
+
+- No new dependency. Only the entry points are in the first page load, which stays below 300 KB.
+- The server is not changed. What step 3 adds is used as its plan describes it.
+- `lib/api.ts` stays the only place that calls the server.
+- Memory: one part of the file, as bytes, as text and as UTF-8. Never the file.
+- Nothing that could write twice is ever repeated. Beginning an import is not repeated; a part and `finish` can be, because the server knows their numbers and its own answer.
+- A choice of the user is never replaced by a guess.
+- Creating a table is step 5.
+
+## Review focus
+
+- A part that ends inside a character, in every encoding (1).
+- The place of a wrong byte: line and byte, also when it is far into the file or at the start of a part (1).
+- A part whose answer was lost is neither lost nor sent twice (2).
+- Cancelling when it is too late says that the rows were saved (2, 4).
+- An uncertain end is never called a failure or a success (2, 4).
+- An answer that arrives late never replaces a newer one, and never leaves an import open on the server (3).
+- What was reviewed is what runs: every change of a choice drops the review (3).
+- A dropped file never makes the browser leave the page (5).
+
+## Files
+
+| File | What it does |
+|---|---|
+| `web/src/lib/import/decode.ts` | Encodings, guessing one, reading a file as UTF-8 parts |
+| `web/src/lib/import/match.ts` | Which column goes where, and what is left over |
+| `web/src/lib/import/transfer.ts` | Sending the parts, finishing, cancelling, lost answers |
+| `web/src/lib/import/state.svelte.ts` | `ImportState`: the choices, the preview, the review and the run |
+| `web/src/components/Import.svelte` | The screen, and the review, progress and result in its place |
+| `web/src/components/ImportPreview.svelte` | The rows, with a target for each column and warnings |
+| `web/src/components/ImportProblems.svelte` | A list of rows, lines, columns and messages |
+| `web/src/lib/files.ts` | Files dragged over the page |
+
+Changed: `api.ts` (bytes as a body), `tabs.svelte.ts` (`View`, closing, leaving), `table.svelte.ts` and `TableView.svelte` (rows that are out of date), `menus.ts`, `commands.ts`, `TabBar.svelte`, `Workspace.svelte`, `App.svelte`, `icons.ts`.
+
+## Interfaces
+
+```ts
+// lib/tabs.svelte.ts
+export type View = … | { kind: "import"; schema: string; object?: CatalogObject; file?: File };
+
+/** What the rest of the page needs to know about an import tab. */
+export interface Importing {
+  /** Whether rows are on their way. */
+  readonly busy: boolean;
+  /** Takes a file that was dropped. False when it is in the middle of something. */
+  take(file: File): boolean;
+  cancel(): Promise<void>;
+  /** Asks before something is lost. */
+  mayLeave(action: string): Promise<boolean>;
+  /** Undoes what is open on the server. `closing` when the page itself goes away. */
+  leave(closing?: boolean): Promise<void>;
+}
+
+// lib/import/decode.ts
+export class Unreadable extends Error { suggestion?: Encoding }
+export function guessEncoding(start: Uint8Array): { encoding: Encoding; sure: boolean };
+export function parts(file: Blob, encoding: Encoding, size?: number): AsyncGenerator<{ bytes: Uint8Array; read: number }>;
+
+// lib/import/match.ts
+export function match(names: string[], targets: TargetColumn[], chosen: Chosen): Map<string, string>;
+
+// lib/import/transfer.ts
+export type End =
+  | { kind: "saved"; outcome: Outcome; late: boolean }
+  | { kind: "cancelled" }
+  | { kind: "failed"; error: unknown }
+  | { kind: "unknown"; error: unknown };
+export class Transfer {
+  constructor(calls: Calls, source: AsyncIterable<Part>, tell: (now: Now) => void, wait?: Wait);
+  run(): Promise<End>;
+  cancel(): Promise<void>;
+  /** Tries again at once, after the automatic attempts were used up. */
+  retry(): void;
+}
+```
+
+## How it works
+
+- **Reading.** One slice of the file becomes one part. Slices are small enough that a part has at most 4 MB in UTF-8, whatever the encoding: a third of that for encodings in which one byte can become three. The decoder is strict and keeps an unfinished character for the next slice. When it fails, the longest beginning without an error is found by halving, from a place where a character is sure to start. Lines are counted as the server counts them.
+- **Encodings.** A byte order mark decides. Without one, zero bytes in every second place mean UTF-16, and everything else is UTF-8. When UTF-8 does not fit, the message offers Windows-1252, but does not choose it: every file fits that, right or wrong.
+- **Preview.** The first 256 KB, and up to 8 MB when these hold fewer than 100 rows. The first answer gives the names and the delimiter, and the next one, with `into`, the warnings. Each refresh has a number, and only the newest answer counts.
+- **Matching.** Exact names, then names that differ only in case, if there is exactly one of each. A target that the user gives to another column is taken from the first. Without names in the file, a button matches the columns in order.
+- **Review.** `POST …/imports` returns the SQL and an id. Going back undoes that import, so each change needs a new review. When it is replaced, the confirmation names the table.
+- **Lost answers.** A request that got no answer is repeated after 0.5, 1, 2, 4 and 8 seconds, then only when the user asks. `out_of_order` with the number after a repeated part means that it had arrived. `finish` can be asked again: the server gives the same answer. When it then says that the import has ended, nobody knows how.
+- **A connection that is lost during `finish`.** `finish` is asked once more. The same error means that it is uncertain, and `import_ended` that nothing was written.
+- **Cancel.** The upload stops and `DELETE` is sent. On 409 the answer of `finish` tells what was saved.
+- **Leaving.** Closing the tab, logging out and closing the page ask while rows are on their way. Then the import is undone, with `keepalive` when the page closes. Only when Postgres is already writing and the page closes, it finishes, as the spec says.
+
+## Task 1: reading and matching
+
+- [ ] Write `decode.test.ts` and `match.test.ts`, see them fail, implement, commit.
+
+| Test | What it proves |
+|---|---|
+| `a part never cuts a character` | UTF-8, UTF-16 in both orders and Windows-1252 with characters of 1 to 4 bytes, slices of every size from 1: each part is valid by itself, together they are the text |
+| `parts are never larger than asked` | the characters that grow most |
+| `a wrong byte is named with its place` | first and last byte, start of a part, after LF, CRLF and CR, a lone surrogate, a character cut by the end of the file; the suggestion |
+| `a byte order mark decides, and is not text` | all three marks, also when the slices are smaller than the mark |
+| `UTF-16 without a mark is recognised` | both orders; not for a file with a few zero bytes |
+| `an empty file has no parts` | also with nothing but a mark |
+| `the format follows the name, or else the content` | `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson`, upper case, none |
+| `names match exactly, then without case` | `ID` with `id` and `Id`; two that differ only in case; columns that Postgres fills in |
+| `a choice stays` | a chosen target is not matched to another; left out stays left out; a target taken from another column |
+| `what is left over is known` | left out, required, filled by default, incomplete keys |
+
+## Task 2: sending
+
+- [ ] Write `transfer.test.ts` with a pretend server, see it fail, implement, commit.
+
+| Test | What it proves |
+|---|---|
+| `parts go one after the other` | never two at once; numbers; the count given to `finish` |
+| `an answer that is lost does not lose or repeat rows` | the part arrived, and it did not; twice in a row |
+| `it waits for the user after a while` | nothing is sent until `retry`; cancel works there too |
+| `a lost answer to finish is asked for again` | the same outcome; `import_ended` is uncertain |
+| `a connection lost while writing` | uncertain, or surely nothing |
+| `cancel at every moment` | while reading, sending, waiting, writing; 204; 409 with the outcome; 409 when uncertain; 410 |
+| `a file that cannot be read ends it` | wrong byte, changed file: `DELETE` is sent, nothing is written |
+
+## Task 3: the state and the screen
+
+- [ ] Write `import.spec.ts` (server as it is, with the columns of the table answered by the test), see it fail, implement, commit.
+
+| Test | What it proves |
+|---|---|
+| `a file is imported from the menu of a table` | choices, preview, review with the SQL, counts, rows in the database, opening the table |
+| `from a schema, and from the palette` | the target is open |
+| `every option refreshes the preview` | delimiter, quote, escape, header, NULL text, encoding, format; a guess never replaces a choice |
+| `an old answer does not replace a newer one` | the first answer arrives last |
+| `columns can be changed and left out` | also with the keyboard; what is left out and required is said |
+| `a change after the review needs a new one` | the first import is undone on the server |
+| `what cannot be a target says why` | read-only, view |
+| `an empty file, a wrong byte and another encoding` | the words, the place, the suggestion |
+
+## Task 4: during and after
+
+- [ ] Write the tests, see them fail, implement, commit.
+
+| Test | What it proves |
+|---|---|
+| `a file of 50 MB arrives completely` | count and sum in the database; memory of the page stays bounded |
+| `a lost answer to a part` | count in the database |
+| `cancel while reading and while Postgres writes` | nothing written; no connection left; too late: the rows are there and it says so |
+| `closing the tab, logging out and closing the page` | asks; undone on the server |
+| `a constraint and a lost connection` | the message of Postgres; "may be in the table or not" |
+| `table tabs offer to reload` | staged changes stay until the user decides |
+| `it goes on in another tab` | the result is there on return |
+
+## Task 5: dropping files
+
+- [ ] Write the tests, see them fail, implement, commit.
+
+| Test | What it proves |
+|---|---|
+| `a file dropped on a table opens the import` | with a real drag of the browser |
+| `a file dropped elsewhere is refused` | sidebar, connection screen, dialog: the page stays |
+| `the editor still takes a dropped file` | as before |
+
+## Task 6: what needs step 3
+
+In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows `…/imports/target`. If not, the page gets answers written by the contract; if so, the same tests run against the server and also look into the database.
+
+- [ ] Write the tests, see them fail, implement, commit: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
+
+## Task 7: finish
+
+- [ ] Extend `a11y.spec.ts`: choices with warnings, review, progress, result, invalid rows.
+- [ ] Look at the screen in both themes, wide and narrow, and correct it.
+- [ ] Measure the first page load before and after.
+- [ ] Update `docs/ARCHITECTURE.md` and the roadmap.
