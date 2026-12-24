@@ -168,6 +168,8 @@
           {#if now.stuck}<button class="primary" onclick={() => { screen.retry(); focusFirst(); }}>Try again</button>{/if}
           <button data-first disabled={cancelling} onclick={() => report(screen.cancel())}>Cancel <kbd data-keys="Esc"></kbd></button>
         </div>
+        <!-- Nobody can see from here whether it does so now, and there is no limit to how long. -->
+        {#if now.saving}<p class="muted">Postgres waits when somebody else is changing the same rows{screen.existing === "replace" ? ", or a table that refers to them" : ""}.</p>{/if}
         <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
       </div>
     </div>

@@ -136,6 +136,55 @@ test("a table that cannot be replaced says so before the review, and only then",
 
 test("what is confirmed behind a question is what was reviewed", async ({ workspace: page, backend }) => {
   await start(page, backend, PEOPLE);
+test("a rule that is disabled is in nobody's way", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1);
+    create rule elsewhere as on insert to people do instead nothing; alter table people disable rule elsewhere`);
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await expect(radio(page, UPDATE)).toBeEnabled();
+  await expect(screen(page)).not.toContainText("rows can be matched by");
+  await radio(page, REPLACE).check();
+  await review(page);
+  await replace(page);
+  await expect(screen(page).getByRole("listitem")).toHaveText(["1 row deleted", "1 row added"]);
+  expect(await all(backend)).toEqual(["(1,Ann,)"]);
+});
+
+test("a replacement that waits for another table says so, and can be cancelled", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1);
+    create table orders(id int, person int references people on delete cascade); insert into orders values (1, 7)`);
+  const inDatabase = "from pg_stat_activity where datname = current_database()";
+  const locked = async () => {
+    const connectionId = await backend.connect({ name: "other" });
+    const script = "begin; lock table orders in access exclusive mode; select pg_sleep(60)";
+    void backend.api.post("/api/tabs/other/run", { data: { connectionId, script } }).catch(() => {});
+    await expect.poll(() => backend.sql(`select count(*) ${inDatabase} and wait_event = 'PgSleep'`)).toEqual([["1"]]);
+  };
+  const waits = () => expect.poll(() => backend.sql(`select count(*) ${inDatabase} and wait_event_type = 'Lock'`)).toEqual([["1"]]);
+  const waiting = screen(page).getByText("Postgres waits when somebody else is changing the same rows, or a table that refers to them.");
+  await locked();
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await radio(page, REPLACE).check();
+  await review(page);
+  await replace(page);
+  await waits();
+  await expect(waiting).toBeVisible();
+  await expect(screen(page).getByRole("progressbar", { name: "Import" })).not.toHaveAttribute("value");
+  await page.keyboard.press("Escape");
+  await expect(ended(page, "The import was cancelled")).toBeVisible();
+  // Nothing is left that waits, or that holds the table.
+  await expect.poll(() => backend.sql(`select count(*) ${inDatabase} and wait_event_type = 'Lock'`)).toEqual([["0"]]);
+  expect(await all(backend)).toEqual(["(7,old,1.00)"]);
+
+  await button(page, "Back to the choices").click();
+  await review(page);
+  await replace(page);
+  await waits();
+  await backend.sql(`select pg_terminate_backend(pid) ${inDatabase} and wait_event = 'PgSleep'`);
+  await expect(ended(page, SAVED)).toBeVisible();
+  expect(await all(backend)).toEqual(["(1,Ann,)"]);
+  expect(await all(backend, "orders")).toEqual([]);
+});
+
   await give(page, "people.csv", "id,name\n1,Ann\n");
   await radio(page, REPLACE).check();
   await review(page);
