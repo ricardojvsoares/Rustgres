@@ -25,6 +25,9 @@ pub struct Into {
     schema: String,
     table: String,
     columns: Vec<Mapped>,
+    /// Whether the import would create the table. A preview does not.
+    #[serde(default)]
+    create: bool,
     /// The choice of the user, when there is one already.
     #[serde(default)]
     existing: Existing,
@@ -59,11 +62,11 @@ pub async fn warnings(
     (text, last): (&[u8], bool),
     rows: u64,
 ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
-    let Into { schema, table, columns, existing } = into;
+    let Into { schema, table, columns, create, existing } = into;
     let request = Request {
         schema,
         table,
-        create: false,
+        create,
         format,
         columns,
         seen: Vec::new(),

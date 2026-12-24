@@ -849,3 +849,68 @@ async fn a_guessed_type_drops_nothing() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_preview_of_a_new_table() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create view taken as select 1").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let ask = async |wanted: &Value, file: &str| {
+            let mut into = wanted.clone();
+            into.as_object_mut().unwrap().retain(|name, _| name != "format" && name != "seen");
+            let body =
+                json!({ "format": wanted["format"], "text": file, "last": true, "into": into });
+            let path = format!("/api/connections/{id}/imports/preview");
+            app.post(&path, body).await.ok().json()
+        };
+        let columns = [("n", "n", "bigint"), ("d", "Day", "date"), ("j", "j", "jsonb")];
+        let mut wanted = new("csv", "t", &columns);
+        let file = "n,d,j\n1,2024-01-02,{}\nx,2024-01-02 03:04,{}\n007,,{\n";
+
+        // Somebody creates the same table meanwhile, and nobody waits.
+        let other = db.client().await;
+        other.batch_execute("begin; create table t(a int)").await.unwrap();
+        let answer = ask(&wanted, file).await;
+        other.batch_execute("rollback").await.unwrap();
+        assert_eq!(answer["reason"], Value::Null);
+        let warnings = answer["warnings"].as_array().unwrap();
+        assert!(warnings.iter().all(|warning| warning["kind"] == "invalid"));
+        let found: Vec<(u64, &str, &str)> = warnings
+            .iter()
+            .map(|w| {
+                let text = |name: &str| w[name].as_str().unwrap();
+                (w["row"].as_u64().unwrap(), text("column"), text("message"))
+            })
+            .collect();
+        let expected = [
+            (2, "d", "The time of day would be lost in a date."),
+            (3, "n", "The zeros at the start would be lost in a number."),
+        ];
+        assert_eq!(found, expected);
+        // The import says the same.
+        let problems = invalid(import(&db, wanted.clone(), file).await);
+        let listed: Vec<_> = listed(&problems).into_iter().map(|p| (p.0, p.2, p.3)).collect();
+        assert_eq!(listed, expected);
+        assert_eq!(names(&client).await, ["taken"]);
+
+        // The values are checked while the name is still wrong.
+        for (table, reason) in [
+            ("taken", "The schema public has a view with the name taken already."),
+            ("", "The new table needs a name."),
+        ] {
+            wanted["table"] = json!(table);
+            let answer = ask(&wanted, file).await;
+            assert_eq!(answer["reason"], reason);
+            assert_eq!(answer["warnings"], json!(warnings));
+        }
+        // A type is needed for that.
+        wanted["columns"][0]["kind"] = Value::Null;
+        let answer = ask(&wanted, file).await;
+        assert_eq!(answer["reason"], "The new column n needs a type.");
+        assert_eq!(answer["warnings"], json!([]));
+        assert_eq!(names(&client).await, ["taken"]);
+        until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}
