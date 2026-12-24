@@ -78,3 +78,41 @@ export function gate() {
   const opened = new Promise<void>((done) => (open = done));
   return { open, opened };
 }
+
+interface Problem { row: number; line: number; column: string | null; message: string }
+/** What a server with step 3 of importing would answer. */
+export interface Pretended {
+  sql?: string;
+  /** What differs from an outcome without any rows. */
+  outcome?: object;
+  failure?: { code: string; message: string; problems: { rows: number; first: Problem[] } };
+  warnings?: { row: number; column: string; kind: string; message: string }[];
+  reason?: string;
+}
+
+const NOTHING = { read: 0, inserted: 0, updated: 0, kept: 0, deleted: 0, invalid: { rows: 0, first: [] }, unexpected: [] };
+
+/**
+ * Answers in place of a server without step 3 of importing, as its plan describes it. Returns whether
+ * the server has it, and then does nothing.
+ */
+export async function pretend(page: Page, backend: Backend, pretended: Pretended) {
+  if (await hasRowsStep(backend)) return true;
+  await page.route("**/imports/preview", async (route) => {
+    const { into } = route.request().postDataJSON();
+    const response = await route.fetch();
+    if (!into || !response.ok()) return route.fulfill({ response });
+    const sent = new Set(into.columns.map(({ from }: { from: string }) => from));
+    const warnings = (pretended.warnings ?? []).filter(({ column }) => sent.has(column));
+    await route.fulfill({ json: { ...(await response.json()), warnings, reason: pretended.reason ?? null } });
+  });
+  await page.route(/\/api\/connections\/[^/]+\/imports$/, (route) => route.fulfill({ json: { id: "pretended", sql: pretended.sql ?? "INSERT" } }));
+  await page.route("**/imports/pretended/chunks/*", (route) => route.fulfill({ json: { rows: 1 } }));
+  await page.route("**/imports/pretended", (route) => route.fulfill({ status: 204 }));
+  await page.route("**/imports/pretended/finish", (route) => {
+    const { failure } = pretended;
+    if (!failure) return route.fulfill({ json: { ...NOTHING, ...pretended.outcome } });
+    return route.fulfill({ status: 422, json: { error: { code: failure.code, message: failure.message }, problems: failure.problems } });
+  });
+  return false;
+}

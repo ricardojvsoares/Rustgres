@@ -66,7 +66,8 @@ test("a file of 50 MB arrives completely, and is never held as a whole", async (
   let seen = 0;
   while (!(await ended(page, SAVED).isVisible())) {
     most = Math.max(most, await heap());
-    if (await progress(page).isVisible()) seen = Math.max(seen, Number(await progress(page).getAttribute("value").catch(() => 0)));
+    // It may be gone at any moment, and a single element would be waited for.
+    seen = Math.max(seen, ...(await progress(page).evaluateAll((bars) => bars.map((bar) => (bar as HTMLProgressElement).value))));
     await expect(ended(page, "Nothing was imported")).toHaveCount(0);
     await page.waitForTimeout(100);
   }
@@ -379,4 +380,21 @@ test("a table tab offers to load the new rows, and keeps staged changes until th
   await button(page, "Open table").click();
   await expect(cell(page, "Bob")).toBeVisible();
   await expect(offer).toHaveCount(0);
+});
+
+test("many invalid rows are listed, and the keyboard reaches the last", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await begin(page, "people.csv", `id,name\n1,Ann,more\n${"x,Bob\n".repeat(1500)}`);
+  await expect(ended(page, "Nothing was imported")).toBeFocused();
+  await expect(screen(page)).toContainText(/1,?501 rows are invalid, so nothing was imported\./);
+  await expect(screen(page)).toContainText("The first 1,000 of 1,501 invalid rows:");
+  await expect(screen(page)).toContainText("Correct the file, or go back and choose to skip invalid rows.");
+  const list = page.getByRole("region", { name: "Invalid rows" });
+  await expect(list.getByRole("row")).toHaveCount(1001);
+  await expect(list.getByRole("row").nth(1).getByRole("cell")).toHaveText(["1", "2", "whole row", "The row has 3 values instead of 2."]);
+  await expect(list.getByRole("row").nth(2)).toContainText('invalid input syntax for type integer: "x"');
+  await list.focus();
+  await page.keyboard.press("End");
+  await expect(list.getByRole("row").last()).toBeInViewport();
+  expect(await count(backend)).toBe(0);
 });

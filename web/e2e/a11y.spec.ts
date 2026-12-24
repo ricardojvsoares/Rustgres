@@ -2,6 +2,9 @@ import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
 import { button, menuItem, run, treeItem } from "./helpers";
+import {
+  ended, field, give, importButton, openImport, pretend, reviewButton, screen, target, targets, type Pretended,
+} from "./importing";
 
 // Colours are measured once nothing fades in any more.
 test.use({ contextOptions: { reducedMotion: "reduce" } });
@@ -122,5 +125,57 @@ for (const theme of ["dark", "light"] as const) {
     await page.keyboard.press("Enter");
     await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
     await check(page, "connections");
+  });
+
+  test(`importing a file has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {
+    test.setTimeout(60_000);
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await targets(page, backend);
+    await backend.sql("create table people(id int primary key, name text not null, price numeric(6, 2))");
+    const message = 'invalid input syntax for type integer: "x"';
+    const pretended: Pretended = {
+      warnings: [
+        { row: 1, column: "price", kind: "changed", message: "Will be rounded to 12.35." },
+        { row: 2, column: "id", kind: "invalid", message },
+      ],
+      failure: { code: "invalid_rows", message: "1 row is invalid.", problems: { rows: 1, first: [{ row: 2, line: 3, column: "id", message }] } },
+    };
+    await openImport(page, "people");
+    await pretend(page, backend, pretended);
+    await check(page, "import without a file");
+    await give(page, "people.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
+    await expect(screen(page).getByRole("alert")).toBeVisible();
+    await check(page, "import of a file that cannot be read");
+    await give(page, "people.csv", "id,name,price,color\n1,Ann,12.345,\nx,Bob,1,red\n3,Eve\n");
+    await screen(page).getByText("do not fit").click();
+    await screen(page).getByRole("radio", { name: "Update those with the same key" }).check();
+    await target(page, "name").selectOption("");
+    await expect(screen(page)).toContainText("needs a value and gets none");
+    await check(page, "import with warnings");
+    await target(page, "name").selectOption("name");
+    await screen(page).getByRole("radio", { name: "Delete them all first" }).check();
+    await reviewButton(page).click();
+    await expect(importButton(page)).toBeEnabled();
+    await check(page, "import review");
+    let lost = true;
+    await page.route("**/imports/*/chunks/*", (route) => (lost ? route.abort() : route.fallback()));
+    await importButton(page).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await check(page, "import question");
+    await button(page, "Replace all rows").click();
+    await expect(screen(page)).toContainText("Trying again…");
+    await check(page, "import progress");
+    lost = false;
+    await expect(ended(page, "Nothing was imported")).toBeVisible();
+    await check(page, "import that failed");
+    pretended.failure = undefined;
+    pretended.outcome = { read: 3, inserted: 1, deleted: 1, invalid: { rows: 1, first: [{ row: 2, line: 3, column: "id", message }] } };
+    await button(page, "Back to the choices").click();
+    await field(page, "Skip invalid rows, and list them at the end").check();
+    await reviewButton(page).click();
+    await importButton(page).click();
+    await button(page, "Replace all rows").click();
+    await expect(ended(page, "public.people has the rows of the file")).toBeVisible();
+    await check(page, "import that ended well");
   });
 }
