@@ -41,6 +41,8 @@ export function dragFile(event: DragEvent) {
   if (!place || event.type !== "drop") return;
   const tab = tabs.list.find((tab) => tab.id === place.dataset.takesFiles);
   if (data.files.length !== 1) app.notice = "Drop one file at a time.";
+  // It looks like a file, but cannot be read as one.
+  else if (data.items[0]?.webkitGetAsEntry()?.isDirectory) app.notice = "That is a folder. Drop a file.";
   else if (tab) take(tab, data.files[0]!);
 }
 
