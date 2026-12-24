@@ -916,13 +916,15 @@ async fn begin_unlimited(client: &Client, begin: &str) -> Result<(), tokio_postg
 }
 
 /// Opens the transaction of the import with the statement `begin`, and makes its temporary table.
+/// Default privileges can take the rights on it away, but its owner can always have them back.
 async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFail> {
     begin_unlimited(client, begin).await?;
     let right =
         "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
     let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));
     let create = "CREATE TEMPORARY TABLE rustgres_import
-                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP";
+                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP;
+                  GRANT ALL ON pg_temp.rustgres_import TO CURRENT_USER";
     client.batch_execute(create).await.map_err(|e| {
         let mut fail = PgFail::from(e);
         if !allowed && fail.is(&SqlState::INSUFFICIENT_PRIVILEGE) {

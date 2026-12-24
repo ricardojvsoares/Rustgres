@@ -197,7 +197,9 @@ other ones of the nine. All allow NULL, and there is no key and no default:
 - A file without valid rows leaves an empty table.
 - Default privileges, a default tablespace and event triggers work as for any
   `CREATE TABLE`. What they forbid is known only at the end. When an event trigger
-  changes one of the chosen columns, nothing is written.
+  changes one of the chosen columns, nothing is written. The same when the role may not
+  insert into its own new table. On the temporary table of an import it gives itself
+  the rights back.
 - The preview gives its warnings without creating the table. When the name cannot be
   used, the reason comes with them.
 

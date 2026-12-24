@@ -658,6 +658,43 @@ async fn a_role_that_may_not_create_is_told() {
     .await;
 }
 
+/// Default privileges can take rights on new tables away from the role that creates them, also on
+/// the temporary one of the import.
+#[tokio::test]
+async fn a_role_that_may_not_use_its_new_tables() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table old(a bigint)").await.unwrap();
+        let grants = "grant create on schema public to ROLE; grant select, insert on old to ROLE;
+                      alter default privileges for role ROLE revoke insert on tables from ROLE";
+        let limited = limited(&db, &client, grants).await;
+        let user = &limited.config.user;
+        let rights = async |change: &str| {
+            let sql = format!("alter default privileges for role {user} {change} {user}");
+            client.batch_execute(&sql).await.unwrap();
+        };
+
+        // The table of the import is nobody else's business.
+        let done = import(&limited, same("csv", "old", &["a"]), "a\n1\n").await.unwrap();
+        assert_eq!(done.inserted, 1);
+        let message = "This role may not insert into the new table, because default privileges or \
+                       an event trigger of this database took that right away. Nothing was \
+                       written.";
+        assert_eq!(refused(import(&limited, numbers("t"), "a\n1\n").await), message);
+        let problems = invalid(import(&limited, numbers("t"), "a\nx\n").await);
+        assert_eq!(listed(&problems), [(1, 2, "a", BIGINT)]);
+        assert_eq!(names(&client).await, ["old"]);
+
+        // Writing needs only this one.
+        rights("grant insert on tables to").await;
+        rights("revoke select, update, delete on tables from").await;
+        assert_eq!(import(&limited, numbers("t"), "a\n1\n").await.unwrap().inserted, 1);
+        assert_eq!(texts(&client, "select a from t").await, ["(1)"]);
+        client.batch_execute(&format!("drop owned by {user}; drop role {user}")).await.unwrap();
+    })
+    .await;
+}
+
 /// Everything that a database does with a new table happens here too.
 #[tokio::test]
 async fn a_new_table_is_made_as_postgres_does() {

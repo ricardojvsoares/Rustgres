@@ -22,6 +22,8 @@ const MAX_COLUMNS: usize = 1600;
 const HIDDEN: [&str; 6] = ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid"];
 const ALTERED: &str = "An event trigger of this database changed the new table, so its columns are \
                        not the chosen ones. Nothing was written.";
+const CLOSED: &str = "This role may not insert into the new table, because default privileges or \
+                      an event trigger of this database took that right away. Nothing was written.";
 
 /// The statement for a new table.
 pub(super) struct Create {
@@ -217,8 +219,8 @@ fn is_taken(e: &tokio_postgres::Error) -> bool {
 }
 
 impl Import {
-    /// Creates the table, and makes sure that its columns are the chosen ones. Returns what they
-    /// are now, and the table.
+    /// Creates the table, and makes sure that its columns are the chosen ones and that the role may
+    /// write to it. Returns what the columns are now, and the table.
     pub(super) async fn create(
         &self,
         client: &Client,
@@ -253,6 +255,11 @@ impl Import {
         })?;
         let oid = made.found.first().and_then(|found| found.0).filter(|_| made.agrees());
         let Some(oid) = oid else { return Err(ImportFail::Refused(ALTERED.into())) };
+        let right = "SELECT pg_catalog.has_table_privilege($1::pg_catalog.oid, 'INSERT')";
+        let rows = self.step(client.query_typed(right, &[(&oid, Type::OID)])).await?;
+        if !rows.first().is_some_and(|row| row.get(0)) {
+            return Err(ImportFail::Refused(CLOSED.into()));
+        }
         let (schema, name) = (schema.clone(), table.clone());
         let kind = "table";
         Ok((
