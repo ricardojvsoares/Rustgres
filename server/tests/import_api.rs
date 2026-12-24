@@ -90,7 +90,7 @@ async fn a_file_is_imported_over_http() {
         assert_eq!(part(&app, &import, 1, ";three\n").await.ok().json(), json!({ "rows": 3 }));
         assert_eq!(count(&db).await, 0);
         let done = finish(&app, &import, 2).await.ok().json();
-        assert_eq!(done, json!({ "read": 3, "inserted": 3, "unexpected": [] }));
+        assert_eq!(done, json!({ "read": 3, "inserted": 3, "deleted": 0, "unexpected": [] }));
         assert_eq!(count(&db).await, 3);
 
         // It cannot be undone any more, however often one asks.
