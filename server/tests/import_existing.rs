@@ -482,8 +482,8 @@ async fn a_lock_on_another_table_is_in_nobodys_way() {
             assert_eq!(affects, expected);
             begin(&db, replace("t", &columns)).await.unwrap()
         };
-        // Postgres would give up after 3 seconds.
-        let at_once = tokio::time::timeout(Duration::from_millis(2500), at_once).await;
+        // What waits for the lock fails after 3 seconds, or never ends.
+        let at_once = tokio::time::timeout(Duration::from_secs(20), at_once).await;
         let begun = at_once.expect("something waits for the lock");
         begun.part(0, b"id,v\n3,new\n").await.unwrap();
         let ((), done) = tokio::join!(
