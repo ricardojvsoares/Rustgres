@@ -90,7 +90,10 @@ async fn a_file_is_imported_over_http() {
         assert_eq!(part(&app, &import, 1, ";three\n").await.ok().json(), json!({ "rows": 3 }));
         assert_eq!(count(&db).await, 0);
         let done = finish(&app, &import, 2).await.ok().json();
-        assert_eq!(done, json!({ "read": 3, "inserted": 3, "deleted": 0, "unexpected": [] }));
+        let expected = json!({
+            "read": 3, "inserted": 3, "updated": 0, "kept": 0, "deleted": 0, "unexpected": [],
+        });
+        assert_eq!(done, expected);
         assert_eq!(count(&db).await, 3);
 
         // It cannot be undone any more, however often one asks.
@@ -485,6 +488,41 @@ async fn an_uncertain_end_stays_uncertain() {
         for _ in 0..2 {
             let again = finish(&app, &import, 1).await;
             assert_eq!((again.status, again.json()), (first.status, first.json()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repeated_keys_are_listed_over_http() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(id int primary key, a text)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        for (file, message, rows) in [
+            ("id,a\n1,x\n1,y\n", "1 row repeats a key, so nothing was imported.", vec![(2, 3)]),
+            (
+                "id,a\n1,x\n1,y\n01,z\n",
+                "2 rows repeat a key, so nothing was imported.",
+                vec![(2, 3), (3, 4)],
+            ),
+        ] {
+            let mut request = request("t", &["id", "a"]);
+            request["existing"] = json!({ "rows": "match", "key": ["id"], "update": true });
+            let import = begin(&app, &id, request).await;
+            part(&app, &import, 0, file).await.ok();
+            let answer = finish(&app, &import, 1).await;
+            let answer = failed(&answer, 422, "repeated_keys");
+            assert_eq!(answer["error"]["message"], message);
+            let first: Vec<Value> = rows
+                .iter()
+                .map(|(row, line)| {
+                    let message = "The same key is in line 2.";
+                    json!({ "row": row, "line": line, "column": "id", "message": message })
+                })
+                .collect();
+            assert_eq!(answer["problems"], json!({ "rows": rows.len(), "first": first }));
+            assert_eq!(count(&db).await, 0);
         }
     })
     .await;

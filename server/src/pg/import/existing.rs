@@ -1,9 +1,17 @@
 //! What happens to the rows that are in the table already, and the statements that write.
 
-use super::{CHANGED, Import, ImportFail, Layout, Target, insert_sql, unsuitable};
-use crate::pg::{catalog::TableMeta, edit};
-use serde::Deserialize;
-use tokio_postgres::{Client, types::Type};
+use super::{CHANGED, Import, ImportFail, Layout, Problems, Rows, Target, insert_sql, unsuitable};
+use crate::pg::{
+    catalog::TableMeta,
+    edit::{self, quote},
+    import::{MAX_PROBLEMS, STAGE, record},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, error::Error};
+use tokio_postgres::{
+    Client, Row,
+    types::{FromSql, Type, accepts},
+};
 
 const SAVEPOINT: &str = "rustgres_state";
 
@@ -14,6 +22,88 @@ pub enum Existing {
     #[default]
     Keep,
     Replace,
+    /// `key` holds the columns of a primary key or unique constraint. `update` says whether a row
+    /// with the same key is changed or left.
+    Match {
+        key: Vec<String>,
+        update: bool,
+    },
+}
+
+/// A unique index that `ON CONFLICT` can use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Key {
+    pub name: String,
+    pub primary: bool,
+    /// In the order of the index.
+    pub columns: Vec<String>,
+    /// What to write after a value of each column, so that it is compared as in the index.
+    #[serde(skip)]
+    collations: Vec<String>,
+    /// Whether NULL is a value like any other.
+    #[serde(skip)]
+    null_is_equal: bool,
+}
+
+/// The unique indexes that can tell whether a row is there already. Needs an empty search path.
+async fn keys(client: &Client, table: u32) -> Result<Vec<Key>, tokio_postgres::Error> {
+    // An index can compare values with other operators than its type usually does, and then nothing
+    // else would find the repeated ones. The strategy 3 of a B-tree is "equal".
+    let equal = |class: &str| {
+        format!(
+            "(SELECT amopopr FROM pg_catalog.pg_amop
+              WHERE amopfamily = {class}.opcfamily AND amoplefttype = {class}.opcintype
+                AND amoprighttype = {class}.opcintype AND amopstrategy = 3)"
+        )
+    };
+    let sql = format!(
+        "SELECT i.relname::text, x.indisprimary, x.indnullsnotdistinct, x.indimmediate,
+                ARRAY(SELECT a.attname::text
+                      FROM pg_catalog.unnest(x.indkey) WITH ORDINALITY AS k(attnum, place)
+                      JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid = x.indrelid AND a.attnum = k.attnum
+                      WHERE k.place <= x.indnkeyatts ORDER BY k.place),
+                ARRAY(SELECT coalesce((SELECT pg_catalog.format(' COLLATE %I.%I', n.nspname,
+                                                                c.collname)
+                                       FROM pg_catalog.pg_collation c
+                                       JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace
+                                       WHERE c.oid = k.rule), '')
+                      FROM pg_catalog.unnest(x.indcollation) WITH ORDINALITY
+                          AS k(rule, place)
+                      ORDER BY k.place)
+         FROM pg_catalog.pg_index x
+         JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+         JOIN pg_catalog.pg_am m ON m.oid = i.relam AND m.amname = 'btree'
+         WHERE x.indrelid = $1 AND x.indisunique AND x.indisvalid
+           AND x.indpred IS NULL AND x.indexprs IS NULL
+           AND NOT EXISTS (
+               SELECT FROM pg_catalog.pg_opclass c
+               WHERE c.oid = ANY (x.indclass) AND NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_opclass d
+                   WHERE d.opcdefault AND d.opcmethod = c.opcmethod AND d.opcintype = c.opcintype
+                     AND {} = {}))
+         ORDER BY NOT x.indisprimary, i.relname",
+        equal("c"),
+        equal("d")
+    );
+    let rows = client.query_typed(&sql, &[(&table, Type::OID)]).await?;
+    let sorted = |row: &Row| {
+        let mut columns: Vec<String> = row.get(4);
+        columns.sort_unstable();
+        columns
+    };
+    // `ON CONFLICT` uses every index on the same columns, and fails when one can be checked late.
+    let late = rows.iter().filter(|row| !row.get::<_, bool>(3));
+    let late: HashSet<Vec<String>> = late.map(sorted).collect();
+    let usable = rows.iter().filter(|row| !late.contains(&sorted(row)));
+    let key = |row: &Row| Key {
+        name: row.get(0),
+        primary: row.get(1),
+        null_is_equal: row.get(2),
+        columns: row.get(4),
+        collations: row.get(5),
+    };
+    Ok(usable.map(key).collect())
 }
 
 /// What decides how a table can be written to.
@@ -24,29 +114,85 @@ pub(super) struct State {
     hides_rows: bool,
     /// Whether other tables inherit from it. Their rows are not its own.
     has_heirs: bool,
+    /// Whether a trigger can skip a new row.
+    skips_new: bool,
+    /// Whether a trigger can keep a row from being changed.
+    skips_changed: bool,
+    /// The columns that the role may not read.
+    unreadable: Vec<String>,
+    /// The columns that the role may not change.
+    fixed: Vec<String>,
+    pub(super) keys: Vec<Key>,
 }
 
 impl State {
     /// Needs an empty search path.
     pub(super) async fn read(client: &Client, table: u32) -> Result<State, tokio_postgres::Error> {
-        let sql = "SELECT pg_catalog.has_table_privilege(oid, 'DELETE'),
-                          pg_catalog.has_any_column_privilege(oid, 'SELECT'),
-                          pg_catalog.row_security_active(oid),
-                          relkind <> 'p' AND EXISTS (SELECT FROM pg_catalog.pg_inherits
-                                                     WHERE inhparent = c.oid)
-                   FROM pg_catalog.pg_class c WHERE oid = $1";
-        let rows = client.query_typed(sql, &[(&table, Type::OID)]).await?;
+        // The bits of `tgtype` are 1 for each row, 2 for before, 4 for INSERT and 16 for UPDATE.
+        // The rows of a partitioned table meet the triggers of its partitions.
+        let skips = |bits: u8| {
+            format!(
+                "EXISTS (SELECT FROM pg_catalog.pg_trigger
+                         WHERE tgtype & {bits} = {bits} AND tgenabled <> 'D' AND (tgrelid = c.oid
+                             OR tgrelid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.oid))))"
+            )
+        };
+        let without = |right: &str| {
+            format!(
+                "ARRAY(SELECT attname::text FROM pg_catalog.pg_attribute
+                       WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+                         AND NOT pg_catalog.has_column_privilege(attrelid, attnum, '{right}'))"
+            )
+        };
+        let sql = format!(
+            "SELECT pg_catalog.has_table_privilege(oid, 'DELETE'),
+                    pg_catalog.has_any_column_privilege(oid, 'SELECT'),
+                    pg_catalog.row_security_active(oid),
+                    relkind <> 'p' AND EXISTS (SELECT FROM pg_catalog.pg_inherits
+                                               WHERE inhparent = c.oid),
+                    {}, {}, {}, {},
+                    EXISTS (SELECT FROM pg_catalog.pg_rewrite
+                            WHERE ev_class = c.oid AND ev_type IN ('2', '3'))
+             FROM pg_catalog.pg_class c WHERE oid = $1",
+            skips(7),
+            skips(19),
+            without("SELECT"),
+            without("UPDATE"),
+        );
+        let rows = client.query_typed(&sql, &[(&table, Type::OID)]).await?;
         // A table that is gone allows nothing.
         let is = |column: usize| rows.first().is_some_and(|row| row.get(column));
-        Ok(State { may_delete: is(0), may_read: is(1), hides_rows: is(2), has_heirs: is(3) })
+        let names = |column: usize| rows.first().map_or_else(Vec::new, |row| row.get(column));
+        // Postgres refuses `ON CONFLICT` for a table with rules for INSERT or UPDATE, even when
+        // they are disabled.
+        let keys = if is(8) { Vec::new() } else { keys(client, table).await? };
+        Ok(State {
+            may_delete: is(0),
+            may_read: is(1),
+            hides_rows: is(2),
+            has_heirs: is(3),
+            skips_new: is(4),
+            skips_changed: is(5),
+            unreadable: names(6),
+            fixed: names(7),
+            keys,
+        })
+    }
+
+    /// The indexes on exactly these columns.
+    fn keys_on<'a>(&'a self, columns: &'a [String]) -> impl Iterator<Item = &'a Key> {
+        self.keys.iter().filter(move |key| {
+            key.columns.len() == columns.len() && key.columns.iter().all(|c| columns.contains(c))
+        })
     }
 }
 
 impl Existing {
-    /// Says why this cannot work.
-    pub(super) fn check(&self, state: &State) -> Result<(), String> {
+    /// Says why this cannot work. `chosen` has the columns that get values from the file.
+    pub(super) fn check(&self, chosen: &[&str], state: &State) -> Result<(), String> {
         let problem = match self {
             Existing::Keep => return Ok(()),
+            Existing::Match { key, update } => return check_match(key, *update, chosen, state),
             Existing::Replace if !state.may_delete => {
                 "This role may not delete the rows of this table."
             }
@@ -63,12 +209,46 @@ impl Existing {
     }
 
     /// How the transaction begins. With a stricter level it would not see the rows that others
-    /// saved while the file was sent, and would leave them behind.
+    /// saved while the file was sent. A DELETE would leave them behind, and matching would fail.
     pub(super) fn begin(&self) -> &'static str {
         match self {
             Existing::Keep => "BEGIN",
-            Existing::Replace => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Existing::Replace | Existing::Match { .. } => "BEGIN ISOLATION LEVEL READ COMMITTED",
         }
+    }
+}
+
+fn check_match(key: &[String], update: bool, chosen: &[&str], state: &State) -> Result<(), String> {
+    if state.keys_on(key).next().is_none() {
+        return Err(format!(
+            "No primary key or unique constraint that can be used has exactly these columns: {}.",
+            key.join(", ")
+        ));
+    }
+    if let Some(name) = key.iter().find(|name| !chosen.contains(&name.as_str())) {
+        return Err(format!("Rows cannot be matched without a value for the column {name}."));
+    }
+    let is_in = |names: &[String], name: &str| names.iter().any(|other| other == name);
+    if let Some(name) = key.iter().find(|name| is_in(&state.unreadable, name)) {
+        return Err(format!(
+            "This role may not read the column {name}, which is needed to match rows."
+        ));
+    }
+    if !update {
+        return Ok(());
+    }
+    let others: Vec<&str> = chosen.iter().copied().filter(|name| !is_in(key, name)).collect();
+    if others.is_empty() {
+        return Err("There is no column to update besides the key.".into());
+    }
+    if let Some(name) = others.iter().find(|name| is_in(&state.fixed, name)) {
+        return Err(format!("This role may not update the column {name}."));
+    }
+    match others.iter().find(|name| is_in(&state.unreadable, name)) {
+        Some(name) => {
+            Err(format!("This role may not read the column {name}, which is needed to update it."))
+        }
+        None => Ok(()),
     }
 }
 
@@ -86,9 +266,11 @@ pub(super) struct Plan {
 }
 
 /// What became of the rows.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
     pub(super) inserted: u64,
+    pub(super) updated: u64,
+    pub(super) kept: u64,
     pub(super) deleted: u64,
 }
 
@@ -105,6 +287,11 @@ impl Plan {
             true => format!("ONLY {}", edit::target(meta)),
             false => edit::target(meta),
         };
+        let insert = insert_sql(meta, targets);
+        let insert = match &existing {
+            Existing::Keep | Existing::Replace => insert,
+            Existing::Match { key, update } => matching(&insert, key, *update, targets),
+        };
         Plan {
             existing,
             table: meta.oid,
@@ -112,7 +299,7 @@ impl Plan {
             lock: format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"),
             delete: format!("DELETE FROM {table}"),
             left: format!("SELECT EXISTS (SELECT FROM {table})"),
-            insert: insert_sql(meta, targets),
+            insert,
         }
     }
 
@@ -120,14 +307,67 @@ impl Plan {
     pub(super) fn sql(&self) -> String {
         let Plan { lock, delete, insert, .. } = self;
         match self.existing {
-            Existing::Keep => insert.clone(),
+            Existing::Keep | Existing::Match { .. } => insert.clone(),
             Existing::Replace => format!("{lock};\n{delete};\n{insert}"),
         }
     }
 }
 
+/// Makes an INSERT that updates or leaves the rows that are there, and counts both.
+///
+/// `RETURNING` could look at `xmax` instead, but not in a partitioned table, only with the right to
+/// read the whole table, and never for a row that is left. `EXPLAIN` always knows how many rows met
+/// another one.
+fn matching(insert: &str, key: &[String], update: bool, targets: &[Target]) -> String {
+    let columns = key.iter().map(|name| quote(name)).collect::<Vec<_>>().join(", ");
+    let others = targets.iter().map(|target| &target.to).filter(|name| !key.contains(name));
+    let action = match update {
+        true => {
+            let set = others.map(|name| format!("{0} = EXCLUDED.{0}", quote(name)));
+            format!("UPDATE SET {}", set.collect::<Vec<_>>().join(", "))
+        }
+        false => "NOTHING".to_owned(),
+    };
+    format!(
+        "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) \
+         -- ANALYZE runs the INSERT, and tells what became of the rows.\n\
+         {insert}\nON CONFLICT ({columns}) DO {action}\nRETURNING 1"
+    )
+}
+
+/// The answer of `EXPLAIN`.
+struct Json(serde_json::Value);
+
+impl FromSql<'_> for Json {
+    fn from_sql(_: &Type, raw: &[u8]) -> Result<Json, Box<dyn Error + Sync + Send>> {
+        Ok(Json(serde_json::from_slice(raw)?))
+    }
+
+    accepts!(JSON);
+}
+
+/// Reads from the answer of `EXPLAIN` what became of `rows` rows. Nothing when it does not say.
+fn count(explained: &serde_json::Value, rows: u64, update: bool, state: &State) -> Option<Counts> {
+    let plan = &explained[0]["Plan"];
+    // Both are whole numbers, but Postgres 18 and later write the first with decimals.
+    let number = |name: &str| format!("{:.0}", plan[name].as_f64()?).parse::<u64>().ok();
+    let written = number("Actual Rows")?;
+    // These include the ones that a trigger then did not let change.
+    let met = number("Conflicting Tuples")?;
+    let (inserted, updated) = match update {
+        false => return Some(Counts { inserted: written, kept: met, ..Counts::default() }),
+        true if written == rows || !state.skips_changed => (written.checked_sub(met)?, met),
+        true if !state.skips_new => {
+            let inserted = rows.checked_sub(met)?;
+            (inserted, written.checked_sub(inserted)?)
+        }
+        true => (0, written),
+    };
+    Some(Counts { inserted, updated, ..Counts::default() })
+}
+
 impl Import {
-    /// Writes `rows` rows that were checked.
+    /// Writes the rows, after all were checked.
     ///
     /// Until here the import has only the lock of a reader. It takes the strongest one that it
     /// needs first, because two transactions that both raise their lock wait for each other.
@@ -136,33 +376,47 @@ impl Import {
         client: &Client,
         plan: &Plan,
         layout: &Layout,
-        rows: u64,
+        rows: &Rows,
     ) -> Result<Counts, ImportFail> {
         let mut deleted = 0;
         if plan.existing == Existing::Replace {
             // A file without rows must not empty the table.
-            if rows == 0 {
+            if rows.read == 0 {
                 return Ok(Counts::default());
             }
-            deleted = self.delete(client, plan).await?;
+            deleted = self.delete(client, plan, rows).await?;
         }
         let insert = self.step(client.prepare(&plan.insert)).await.map_err(unsuitable)?;
         // The names of types can change while the values are checked. Here the INSERT knows them.
         self.keep_table(client, layout).await?;
+        if let Existing::Match { key, update } = &plan.existing {
+            let state = self.keep_state(client, plan, rows).await?;
+            for index in state.keys_on(key) {
+                self.check_keys(client, index, key, &rows.targets).await?;
+            }
+            let explained = self.step(client.query(&insert, &[])).await?;
+            let explained = explained.first().map(|row| row.try_get::<_, Json>(0)).transpose()?;
+            let counts = explained.and_then(|json| count(&json.0, rows.read, *update, &state));
+            return counts.ok_or_else(|| {
+                let message = "Postgres did not tell what became of the rows, so nothing was \
+                               written.";
+                ImportFail::Refused(message.into())
+            });
+        }
         let inserted = self.step(client.execute(&insert, &[])).await?;
         if plan.existing == Existing::Replace && inserted == 0 {
             let message = "A trigger or rule of the table skipped every row of the file, so \
                            nothing was replaced.";
             return Err(ImportFail::Refused(message.into()));
         }
-        Ok(Counts { inserted, deleted })
+        Ok(Counts { inserted, deleted, ..Counts::default() })
     }
 
     /// Deletes all rows, and makes sure that none is left.
-    async fn delete(&self, client: &Client, plan: &Plan) -> Result<u64, ImportFail> {
+    async fn delete(&self, client: &Client, plan: &Plan, rows: &Rows) -> Result<u64, ImportFail> {
         // Others can read, but nobody can write any more.
         self.step(client.batch_execute(&plan.lock)).await.map_err(unsuitable)?;
-        self.keep_state(client, plan).await?;
+        self.keep_state(client, plan, rows).await?;
         let deleted = self.step(client.execute(&plan.delete, &[])).await?;
         let left = self.step(client.query_typed(&plan.left, &[])).await?;
         if left.first().is_none_or(|row| row.get(0)) {
@@ -174,19 +428,84 @@ impl Import {
     }
 
     /// Makes sure that the statements still do to the table what they did when they were shown.
-    async fn keep_state(&self, client: &Client, plan: &Plan) -> Result<(), ImportFail> {
+    async fn keep_state(
+        &self,
+        client: &Client,
+        plan: &Plan,
+        rows: &Rows,
+    ) -> Result<State, ImportFail> {
         // Going back to the savepoint brings back the search path of the role.
         let empty = format!("SAVEPOINT {SAVEPOINT}; SET LOCAL search_path = ''");
         self.step(client.batch_execute(&empty)).await?;
         let state = self.step(State::read(client, plan.table)).await?;
         let back = format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}");
         self.step(client.batch_execute(&back)).await?;
-        if let Err(why) = plan.existing.check(&state) {
+        let chosen: Vec<&str> = rows.targets.iter().map(|target| target.to.as_str()).collect();
+        if let Err(why) = plan.existing.check(&chosen, &state) {
             return Err(ImportFail::Refused(format!("{CHANGED} ({why})")));
         }
-        match state.has_heirs == plan.only {
-            true => Ok(()),
-            false => Err(ImportFail::Refused(CHANGED.into())),
+        match plan.existing == Existing::Replace && state.has_heirs != plan.only {
+            true => Err(ImportFail::Refused(CHANGED.into())),
+            false => Ok(state),
+        }
+    }
+
+    /// Refuses a file that has a key twice. Postgres would stop at the second row without a word
+    /// about its place, or leave it out as if it had been in the table.
+    async fn check_keys(
+        &self,
+        client: &Client,
+        index: &Key,
+        key: &[String],
+        targets: &[Target],
+    ) -> Result<(), ImportFail> {
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        let mut names = Vec::new();
+        for name in key {
+            let place = index.columns.iter().position(|column| column == name);
+            let target = (1..).zip(targets).find(|(_, target)| target.to == *name);
+            let (Some(place), Some((n, target))) = (place, target) else { continue };
+            let column = format!("c{n}");
+            let collation = index.collations.get(place).map_or("", String::as_str);
+            values.push(format!("{}{collation}", target.value(&format!("r.{column}"))));
+            columns.push((column, target.read_as()));
+            names.push(target.from.as_str());
+        }
+        // Rows with a NULL are never the same, unless the index says so.
+        let compared = match index.null_is_equal {
+            true => "true".to_owned(),
+            false => {
+                format!("pg_catalog.num_nulls({}) OPERATOR(pg_catalog.=) 0", values.join(", "))
+            }
+        };
+        let sql = format!(
+            "SELECT k.\"row\", k.line, k.first, pg_catalog.count(*) OVER ()
+             FROM (SELECT i.\"row\", i.line, pg_catalog.first_value(i.line) OVER same AS first,
+                          pg_catalog.row_number() OVER same AS place
+                   FROM {STAGE} AS i CROSS JOIN LATERAL {}
+                   WHERE {compared}
+                   WINDOW same AS (PARTITION BY {} ORDER BY i.\"row\")) AS k
+             WHERE k.place OPERATOR(pg_catalog.>) 1
+             ORDER BY k.\"row\" LIMIT {MAX_PROBLEMS}",
+            record("i.data", "r", columns.into_iter()),
+            values.join(", ")
+        );
+        let found = self.step(client.query_typed(&sql, &[])).await?;
+        let mut problems = Problems::default();
+        for row in &found {
+            let (number, line, first): (i64, i64, i64) =
+                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+            let message = format!("The same key is in line {first}.");
+            let column = names.join(", ");
+            problems.add(number.unsigned_abs(), line.unsigned_abs(), Some(&column), &message);
+        }
+        match found.first() {
+            Some(row) => {
+                problems.rows = row.try_get::<_, i64>(3)?.unsigned_abs();
+                Err(ImportFail::Repeated(problems))
+            }
+            None => Ok(()),
         }
     }
 }

@@ -10,7 +10,7 @@ use common::{
 };
 use rustgres::pg::{
     event::PgFail,
-    import::{ImportFail, Outcome},
+    import::{ImportFail, Outcome, Problems},
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -22,6 +22,22 @@ fn replace(table: &str, columns: &[&str]) -> Value {
     let mut request = same("csv", table, columns);
     request["existing"] = json!({ "rows": "replace" });
     request
+}
+
+/// A CSV file whose rows meet those with the same key, which are changed or left.
+fn matching(table: &str, columns: &[&str], key: &[&str], update: bool) -> Value {
+    let mut request = same("csv", table, columns);
+    request["existing"] = json!({ "rows": "match", "key": key, "update": update });
+    request
+}
+
+/// Rows that repeat the key of another one in the same file.
+#[track_caller]
+fn repeated(result: Result<Outcome, ImportFail>) -> Problems {
+    match result {
+        Err(ImportFail::Repeated(problems)) => problems,
+        other => panic!("no repeated keys: {other:?}"),
+    }
 }
 
 fn replaced(rows: u64, deleted: u64) -> Outcome {
@@ -444,7 +460,8 @@ async fn the_shown_sql_is_what_runs() {
                 "create table t(id int primary key, v text); create table ran(n serial, sql text);
                  create function note() returns trigger language plpgsql
                      as $$ begin insert into ran(sql) values (current_query()); return null; end $$;
-                 create trigger note before insert or delete on t execute function note()",
+                 create trigger note before insert or delete on t execute function note();
+                 create trigger note_too before update on t execute function note()",
             )
             .await
             .unwrap();
@@ -453,8 +470,21 @@ async fn the_shown_sql_is_what_runs() {
                       FROM pg_temp.rustgres_import AS i\n\
                       CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) \
                       AS r(c1 integer, c2 pg_catalog.text)";
+        let explain = "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) \
+                       -- ANALYZE runs the INSERT, and tells what became of the rows.";
         let cases = [
             (json!(null), insert.to_owned()),
+            (
+                json!({ "rows": "match", "key": ["id"], "update": true }),
+                format!(
+                    "{explain}\n{insert}\nON CONFLICT (\"id\") DO UPDATE SET \"v\" = EXCLUDED.\"v\"\n\
+                     RETURNING 1"
+                ),
+            ),
+            (
+                json!({ "rows": "match", "key": ["id"], "update": false }),
+                format!("{explain}\n{insert}\nON CONFLICT (\"id\") DO NOTHING\nRETURNING 1"),
+            ),
             (json!({ "rows": "keep" }), insert.to_owned()),
             (
                 json!({ "rows": "replace" }),
@@ -488,10 +518,448 @@ async fn the_shown_sql_is_what_runs() {
             done.unwrap();
             let rows = client.query("select sql from ran order by n", &[]).await.unwrap();
             let mut ran: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+            // An INSERT that may update calls the triggers for both.
+            ran.dedup();
             if first != ran[0] {
                 ran.insert(0, first.to_owned());
             }
             assert_eq!(ran.join(";\n"), sql, "{existing}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_with_the_same_key_are_updated() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(id int primary key, a text, b text, c text default 'default');
+                 create table child(id int references t on delete cascade)",
+            )
+            .await
+            .unwrap();
+        for level in LEVELS {
+            set_isolation(&db, &client, level).await;
+            let start = "truncate t cascade; insert into t values (1, 'old', 'old', 'old'),
+                         (2, 'old', 'old', 'old'), (3, 'old', 'old', 'old');
+                         insert into child values (1)";
+            client.batch_execute(start).await.unwrap();
+            let request = matching("t", &["b", "id", "a"], &["id"], true);
+            let import = begin(&db, request).await.unwrap();
+            import.part(0, b"b,id,a\nnew,01,\nnew,4,new\nnew,5,new\n").await.unwrap();
+            let meanwhile = "insert into t values (5, 'meanwhile', 'meanwhile', 'meanwhile')";
+            client.batch_execute(meanwhile).await.unwrap();
+            let done = import.finish(1).await.unwrap();
+            let expected = Outcome { read: 3, inserted: 1, updated: 2, ..Outcome::default() };
+            assert_eq!(done, expected, "{level}");
+            let rows = texts(&client, "select * from t order by id").await;
+            let expected = [
+                "(1,,new,old)",
+                "(2,old,old,old)",
+                "(3,old,old,old)",
+                "(4,new,new,default)",
+                "(5,new,new,meanwhile)",
+            ];
+            assert_eq!(rows, expected, "{level}");
+            assert_eq!(texts(&client, "select * from child").await, ["(1)"]);
+        }
+        // A constraint undoes what was updated already.
+        client.batch_execute("alter table t add check (a <> 'bad')").await.unwrap();
+        let request = matching("t", &["id", "a"], &["id"], true);
+        let fail = postgres(import(&db, request, "id,a\n2,x\n3,bad\n").await);
+        assert_eq!(fail.sqlstate.as_deref(), Some("23514"));
+        let rows = texts(&client, "select a from t where id in (2, 3)").await;
+        assert_eq!(rows, ["(old)", "(old)"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_with_the_same_key_are_kept() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(id int primary key, a text)").await.unwrap();
+        for level in LEVELS {
+            set_isolation(&db, &client, level).await;
+            let start = "truncate t; insert into t values (1, 'old'), (2, 'old')";
+            client.batch_execute(start).await.unwrap();
+            let import = begin(&db, matching("t", &["id", "a"], &["id"], false)).await.unwrap();
+            import.part(0, b"id,a\n1,new\n4,new\n5,new\n").await.unwrap();
+            let meanwhile = "insert into t values (5, 'meanwhile')";
+            client.batch_execute(meanwhile).await.unwrap();
+            let done = import.finish(1).await.unwrap();
+            let expected = Outcome { read: 3, inserted: 1, kept: 2, ..Outcome::default() };
+            assert_eq!(done, expected, "{level}");
+            let rows = texts(&client, "select * from t order by id").await;
+            assert_eq!(rows, ["(1,old)", "(2,old)", "(4,new)", "(5,meanwhile)"], "{level}");
+        }
+        // Nothing but the key is enough here.
+        let request = matching("t", &["id"], &["id"], false);
+        let done = import(&db, request, "id\n1\n6\n").await.unwrap();
+        assert_eq!((done.inserted, done.kept), (1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keys_of_several_columns_in_any_order() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(a int, \"b \"\"c\" text, v text, unique (a, \"b \"\"c\"));
+                 insert into t values (1, 'x', 'old'), (1, 'y', 'old')",
+            )
+            .await
+            .unwrap();
+        for key in [["a", "b \"c"], ["b \"c", "a"]] {
+            let mut request = matching("t", &[], &key, true);
+            request["columns"] = json!([
+                { "from": "v", "to": "v" }, { "from": "B", "to": "b \"c" }, { "from": "A", "to": "a" }
+            ]);
+            let done = import(&db, request.clone(), "A,B,v\n1,x,new\n2,x,new\n").await.unwrap();
+            assert_eq!(done.read, done.inserted + done.updated);
+            let problems = repeated(import(&db, request, "A,B,v\n1,x,\n2,x,\n1,y,\n1,x,\n").await);
+            assert_eq!(listed(&problems), [(4, 5, "B, A", "The same key is in line 2.")]
+                .map(|(row, line, _, message)| {
+                    let names = if key[0] == "a" { "A, B" } else { "B, A" };
+                    (row, line, names, message)
+                }));
+        }
+        let rows = texts(&client, "select * from t order by a, 2").await;
+        assert_eq!(rows, ["(1,x,new)", "(1,y,old)", "(2,x,new)"]);
+        // Part of a key is no key.
+        for key in [&["a"][..], &["a", "a"], &["a", "b \"c", "v"], &[]] {
+            let message = refused(begin(&db, matching("t", &["a", "b \"c", "v"], key, true)).await);
+            assert_eq!(message, format!("{NO_KEY} {}.", key.join(", ")));
+        }
+    })
+    .await;
+}
+
+const NO_KEY: &str =
+    "No primary key or unique constraint that can be used has exactly these columns:";
+
+#[tokio::test]
+async fn a_key_twice_in_the_file_is_an_error() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create collation ci (provider = icu, locale = 'und-u-ks-level2',
+                                      deterministic = false);
+                 create domain label as text collate ci;
+                 create type pair as (a int, b int)",
+            )
+            .await
+            .unwrap();
+        // The definition of the key, a file, and the repeated rows with the first line of each.
+        let cases = [
+            ("k int primary key", "1\n01\n2\n+1\n", vec![(2, 2), (4, 2)]),
+            ("k numeric(3,1) unique", "1.51\n1.5\n1.6\n", vec![(2, 2)]),
+            ("k char(3) unique", "a\n\"a \"\nb\n", vec![(2, 2)]),
+            ("k text unique", "a\nA\n\"a \"\n", vec![]),
+            ("k text collate ci unique", "b\na\nA\nB\n", vec![(3, 3), (4, 2)]),
+            ("k label unique", "a\nA\n", vec![(2, 2)]),
+            // The index can have another collation than the column, and a column two indexes.
+            ("k text); create unique index on t(k collate ci", "a\nA\n", vec![(2, 2)]),
+            ("k text unique); create unique index on t(k collate ci", "a\nA\n", vec![(2, 2)]),
+            (
+                "k text collate ci unique); create unique index on t(k collate \"C\"",
+                "a\nA\n",
+                vec![(2, 2)],
+            ),
+            ("k text); create unique index on t(k text_pattern_ops", "a\na\n", vec![(2, 2)]),
+            ("k jsonb unique", "\"{\"\"a\"\":1}\"\n\"{ \"\"a\"\": 1 }\"\n", vec![(2, 2)]),
+            ("k int[] unique", "{1}\n[1:1]={1}\n[2:2]={1}\n{ 1 }\n", vec![(2, 2), (4, 2)]),
+            ("k int unique", "1\n\n\n", vec![]),
+            ("k int unique nulls not distinct", "1\n\n\n1\n", vec![(3, 3), (4, 2)]),
+            // A pair of nothing is something.
+            ("k pair unique", "\"(,)\"\n\"(,)\"\n\n\n", vec![(2, 2)]),
+        ];
+        for (key, lines, expected) in cases {
+            for update in [true, false] {
+                let setup = format!("drop table if exists t; create table t(v text, {key})");
+                client.batch_execute(&setup).await.unwrap();
+                let rows: String = lines.lines().map(|line| format!("x,{line}\n")).collect();
+                let request = matching("t", &["v", "k"], &["k"], update);
+                let done = import(&db, request, &format!("v,k\n{rows}")).await;
+                let count = texts(&client, "select count(*) from t").await.concat();
+                if expected.is_empty() {
+                    assert_eq!(done.unwrap(), outcome(lines.lines().count() as u64), "{key}");
+                    continue;
+                }
+                let problems = repeated(done);
+                let messages: Vec<_> = expected
+                    .iter()
+                    .map(|(row, line)| (*row, row + 1, format!("The same key is in line {line}.")))
+                    .collect();
+                let messages: Vec<_> =
+                    messages.iter().map(|(row, line, m)| (*row, *line, "k", m.as_str())).collect();
+                assert_eq!(listed(&problems), messages, "{key}");
+                assert_eq!(problems.rows, expected.len() as u64, "{key}");
+                assert_eq!(count, "(0)", "{key}");
+            }
+        }
+
+        let file: String = (0..3000).map(|n| format!("x,{}\n", n % 1500)).collect();
+        client.batch_execute("drop table t; create table t(v text, k int unique)").await.unwrap();
+        let request = matching("t", &["v", "k"], &["k"], true);
+        let problems = repeated(import(&db, request, &format!("v,k\n{file}")).await);
+        assert_eq!((problems.rows, problems.first.len()), (1500, 1000));
+        assert_eq!(listed(&problems)[999], (2500, 2501, "k", "The same key is in line 1001."));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_real_keys_are_offered() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                // An index that takes values for equal that are not equal for anybody else.
+                "create function near(int, int) returns bool language sql immutable
+                     as 'select $1 / 10 = $2 / 10';
+                 create function compare(int, int) returns int language sql immutable
+                     as 'select $1 / 10 - $2 / 10';
+                 create operator ~= (leftarg = int, rightarg = int, function = near);
+                 create operator class tens for type int using btree
+                     as operator 3 ~=, function 1 compare(int, int)",
+            )
+            .await
+            .unwrap();
+        let good = [
+            "alter table t add primary key (k)",
+            "alter table t add unique (k)",
+            "create unique index on t(k)",
+            "create unique index on t(k desc) include (v)",
+            "alter table t add unique (k); create unique index on t(k) where k > 1",
+        ];
+        let bad = [
+            "create index on t(k)",
+            "create unique index on t(k) where k > 1",
+            "create unique index on t((k + 1))",
+            "create unique index on t(k, (v || 'x'))",
+            "alter table t add unique (k) deferrable",
+            "alter table t add unique (k) deferrable initially deferred",
+            // Postgres would use both, and fail.
+            "alter table t add unique (k); alter table t add unique (k) deferrable",
+            "create unique index on t(k, v)",
+            "create unique index on t(k tens)",
+            "alter table t add exclude using btree (k with =)",
+            // Left behind by a CREATE INDEX that failed.
+            "create unique index on t(k); update pg_index set indisvalid = false
+             where indrelid = 't'::regclass",
+            // Postgres refuses to match rows then.
+            "alter table t add primary key (k); create rule r as on update to t do also select 1",
+            "alter table t add primary key (k); create rule r as on insert to t do also select 1;
+             alter table t disable rule r",
+        ];
+        for (index, expected) in good.map(|i| (i, true)).into_iter().chain(bad.map(|i| (i, false)))
+        {
+            let setup = format!("drop table if exists t; create table t(k int, v text); {index}");
+            client.batch_execute(&setup).await.unwrap();
+            for update in [true, false] {
+                let begun = begin(&db, matching("t", &["k", "v"], &["k"], update)).await;
+                if expected {
+                    begun.unwrap().part(0, b"k,v\n").await.unwrap();
+                } else {
+                    assert_eq!(refused(begun), format!("{NO_KEY} k."), "{index}");
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_key_must_be_imported() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table t(a int, b int, v text, unique (a, b))";
+        client.batch_execute(create).await.unwrap();
+        let why = async |columns: &[&str], update| {
+            refused(begin(&db, matching("t", columns, &["a", "b"], update)).await)
+        };
+        for update in [true, false] {
+            let message = "Rows cannot be matched without a value for the column b.";
+            assert_eq!(why(&["a", "v"], update).await, message);
+        }
+        let message = "There is no column to update besides the key.";
+        assert_eq!(why(&["a", "b"], true).await, message);
+    })
+    .await;
+}
+
+/// The rows that a trigger skips are in none of the numbers.
+#[tokio::test]
+async fn counts_are_exact() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create function skip() returns trigger language plpgsql as
+                     $$ begin if new.v = 'skip' then return null; end if; return new; end $$;
+                 create function change() returns trigger language plpgsql as
+                     $$ begin new.v = new.v || '!'; return new; end $$;
+                 create function move() returns trigger language plpgsql as
+                     $$ begin new.id = new.id + 5; return new; end $$",
+            )
+            .await
+            .unwrap();
+        let tables = [
+            "create table t(id int primary key, v text);",
+            "create table t(id int primary key, v text) partition by range (id);
+             create table low partition of t for values from (0) to (3);
+             create table high(v text, id int not null);
+             alter table t attach partition high for values from (3) to (90);",
+        ];
+        // What happens, then the numbers of rows inserted and updated, or inserted and kept.
+        let cases = [
+            ("", (2, 3), (2, 3)),
+            ("before insert or update on t for each row execute function change()", (2, 3), (2, 3)),
+            ("after insert or update on t for each row execute function change()", (2, 3), (2, 3)),
+            ("before insert on t for each row execute function move()", (5, 0), (5, 0)),
+            ("before insert on t for each row execute function skip()", (1, 2), (1, 2)),
+            ("before update on t for each row execute function skip()", (2, 2), (2, 3)),
+            // Nobody can tell which of the two a skipped row would have been, so `updated` has
+            // both.
+            ("before insert or update on t for each row execute function skip()", (0, 3), (1, 2)),
+        ];
+        let file = "id,v\n1,new\n2,skip\n3,new\n4,new\n5,skip\n";
+        for create in tables {
+            for (trigger, updating, keeping) in cases {
+                // Postgres does not let a trigger send a row to another partition.
+                if create.contains("partition") && trigger.contains("move") {
+                    continue;
+                }
+                for update in [true, false] {
+                    let trigger = match trigger {
+                        "" => String::new(),
+                        _ => format!("create trigger a {trigger}"),
+                    };
+                    let setup = format!(
+                        "drop table if exists t; {create} {trigger};
+                         alter table t disable trigger all;
+                         insert into t select n, 'old' from generate_series(1, 3) n;
+                         alter table t enable trigger all"
+                    );
+                    client.batch_execute(&setup).await.unwrap();
+                    let request = matching("t", &["id", "v"], &["id"], update);
+                    let done = import(&db, request, file).await.unwrap();
+                    let (inserted, updated, kept) = match update {
+                        true => (updating.0, updating.1, 0),
+                        false => (keeping.0, 0, keeping.1),
+                    };
+                    let expected =
+                        Outcome { read: 5, inserted, updated, kept, ..Outcome::default() };
+                    assert_eq!(done, expected, "{create} {trigger} {update}");
+                }
+            }
+        }
+
+        // A trigger of a partition alone counts too.
+        let setup = format!(
+            "drop table t; {} insert into t select n, 'old' from generate_series(1, 3) n;
+             create trigger a before update on high for each row execute function skip()",
+            tables[1]
+        );
+        client.batch_execute(&setup).await.unwrap();
+        let request = matching("t", &["id", "v"], &["id"], true);
+        let done = import(&db, request, "id,v\n1,new\n3,skip\n4,new\n").await.unwrap();
+        let expected = Outcome { read: 3, inserted: 1, updated: 1, ..Outcome::default() };
+        assert_eq!(done, expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_role_without_update_is_told() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table t(id int primary key, a text, b text);
+                      insert into t values (1, 'old', 'old')";
+        client.batch_execute(create).await.unwrap();
+        let limited = role(&db, &client, "grant insert on t to ROLE").await;
+        let grant = async |what: &str| {
+            let sql = format!("grant {what} on t to {}", limited.config.user);
+            client.batch_execute(&sql).await.unwrap();
+        };
+        let request = |update| matching("t", &["id", "a", "b"], &["id"], update);
+        let why = async |update| refused(begin(&limited, request(update)).await);
+        let unreadable = "This role may not read the column id, which is needed to match rows.";
+        assert_eq!(why(false).await, unreadable);
+        assert_eq!(why(true).await, unreadable);
+        grant("select (id)").await;
+        let file = "id,a,b\n1,new,new\n2,new,new\n";
+        let done = import(&limited, request(false), file).await.unwrap();
+        assert_eq!((done.inserted, done.kept), (1, 1));
+        assert_eq!(why(true).await, "This role may not update the column a.");
+        grant("update (a)").await;
+        assert_eq!(why(true).await, "This role may not update the column b.");
+        grant("update (b)").await;
+        // Postgres asks for this too, because the new values are read.
+        let message = "This role may not read the column a, which is needed to update it.";
+        assert_eq!(why(true).await, message);
+        grant("select (a, b)").await;
+        let done = import(&limited, request(true), file).await.unwrap();
+        assert_eq!((done.inserted, done.updated), (0, 2));
+        drop_role(&client, &limited).await;
+    })
+    .await;
+}
+
+/// Without its index, Postgres could not match the rows, or would match others.
+#[tokio::test]
+async fn a_key_that_changed_meanwhile_is_noticed() {
+    both(|db| async move {
+        let client = db.client().await;
+        let collation = "create collation ci (provider = icu, locale = 'und-u-ks-level2',
+                                              deterministic = false)";
+        client.batch_execute(collation).await.unwrap();
+        let changes = [
+            "drop index k",
+            "drop index k; create unique index k on t(k) where v is null",
+            "drop index k; alter table t add constraint k unique (k) deferrable",
+            "drop index k; create unique index k on t(k, v)",
+            "drop index k; create index k on t(k)",
+            "alter table t add constraint late unique (k) deferrable",
+            "create rule r as on update to t do also select 1",
+        ];
+        for level in LEVELS {
+            set_isolation(&db, &client, level).await;
+            for update in [true, false] {
+                let begun = async |file: &str| {
+                    let create = "drop table if exists t; create table t(k text, v text);
+                                  create unique index k on t(k); insert into t values ('a', 'old')";
+                    client.batch_execute(create).await.unwrap();
+                    let request = matching("t", &["k", "v"], &["k"], update);
+                    let import = begin(&db, request).await.unwrap();
+                    import.part(0, file.as_bytes()).await.unwrap();
+                    import
+                };
+                for change in changes {
+                    let import = begun("k,v\na,new\nb,new\n").await;
+                    client.batch_execute(change).await.unwrap();
+                    let message = refused(import.finish(1).await);
+                    let expected = format!("{CHANGED} Import the file again. ({NO_KEY} k.)");
+                    assert_eq!(message, expected, "{level}: {change}");
+                    assert_eq!(texts(&client, "select * from t").await, ["(a,old)"]);
+                }
+                // The key means something else now, so other rows repeat it.
+                let import = begun("k,v\nb,new\nB,new\n").await;
+                let change = "drop index k; create unique index k on t(k collate ci)";
+                client.batch_execute(change).await.unwrap();
+                assert_eq!(repeated(import.finish(1).await).rows, 1, "{level}");
+                // Another index on the same column works as well.
+                let import = begun("k,v\nb,new\nB,new\n").await;
+                let change = "drop index k; alter table t add constraint other primary key (k)";
+                client.batch_execute(change).await.unwrap();
+                assert_eq!(import.finish(1).await.unwrap(), outcome(2), "{level}");
+            }
         }
     })
     .await;

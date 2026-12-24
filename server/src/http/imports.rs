@@ -254,6 +254,12 @@ fn failure(fail: ImportFail) -> Response {
             let error = ApiError::new(unprocessable, "invalid_rows", message);
             (error, Some(("problems", json!(problems))))
         }
+        ImportFail::Repeated(problems) => {
+            let rows = if problems.rows == 1 { "row repeats" } else { "rows repeat" };
+            let message = format!("{} {rows} a key, so nothing was imported.", problems.rows);
+            let error = ApiError::new(unprocessable, "repeated_keys", message);
+            (error, Some(("problems", json!(problems))))
+        }
         ImportFail::OutOfOrder { expected } => {
             let message = format!("Part {expected} of the file must come next.");
             let error = ApiError::new(StatusCode::CONFLICT, "out_of_order", message);

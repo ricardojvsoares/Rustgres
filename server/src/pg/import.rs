@@ -128,6 +128,12 @@ pub struct Outcome {
     pub read: u64,
     /// Fewer than were read when a trigger or rule of the table skipped some.
     pub inserted: u64,
+    /// Rows of the table that have the values of the file now. When triggers skipped rows, and
+    /// there are such triggers for new rows and for changed ones, this includes the inserted ones,
+    /// because nobody can tell them apart then.
+    pub updated: u64,
+    /// Rows of the file that were left out because the table has their key.
+    pub kept: u64,
     /// Without the rows of other tables that a foreign key deleted with them.
     pub deleted: u64,
     pub unexpected: Vec<Unexpected>,
@@ -138,6 +144,8 @@ pub enum ImportFail {
     Pg(PgFail),
     Broken(Broken),
     Invalid(Problems),
+    /// Rows with the key of another row in the same file.
+    Repeated(Problems),
     Refused(String),
     /// Nothing happened, and the import is still open.
     OutOfOrder {
@@ -299,8 +307,10 @@ impl Import {
         if rows.problems.rows > 0 {
             return Err(ImportFail::Invalid(rows.problems));
         }
-        let Counts { inserted, deleted } = self.write(&client, &plan, &layout, rows.read).await?;
-        let outcome = Outcome { read: rows.read, inserted, deleted, unexpected: rows.unexpected() };
+        let Counts { inserted, updated, kept, deleted } =
+            self.write(&client, &plan, &layout, &rows).await?;
+        let unexpected = rows.unexpected();
+        let outcome = Outcome { read: rows.read, inserted, updated, kept, deleted, unexpected };
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
         *stage = Stage::Unknown(PgFail::new(FailKind::Connection, UNKNOWN));
@@ -616,6 +626,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     }
     let shapes = shapes(client, meta.oid).await?;
     let state = State::read(client, meta.oid).await?;
+    let chosen = request.columns.iter().map(|column| column.to.as_str());
     // New in Postgres 16.
     let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
                IS NOT NULL";
@@ -657,7 +668,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     if !layout.agrees() {
         return Err(ImportFail::Refused(CHANGED.into()));
     }
-    request.existing.check(&state).map_err(ImportFail::Refused)?;
+    request.existing.check(&chosen.collect::<Vec<_>>(), &state).map_err(ImportFail::Refused)?;
     client.batch_execute("COMMIT").await?;
     Ok(Described { meta, layout, state, targets, quick })
 }
@@ -967,8 +978,8 @@ impl Rows {
         }
     }
 
-    fn unexpected(self) -> Vec<Unexpected> {
-        self.unexpected.into_iter().map(|(_, unexpected)| unexpected).collect()
+    fn unexpected(&mut self) -> Vec<Unexpected> {
+        mem::take(&mut self.unexpected).into_iter().map(|(_, unexpected)| unexpected).collect()
     }
 }
 
