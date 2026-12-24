@@ -49,14 +49,28 @@ pub struct Connected {
 pub struct Canceller {
     token: CancelToken,
     tls: MakeRustlsConnect,
+    address: String,
 }
 
 impl Canceller {
     /// Asks Postgres to stop the running statement. That may come too late, and Postgres does not
-    /// say whether it did.
+    /// say whether it did. Fails when the server does not answer in time, because the caller may
+    /// hold a tab meanwhile.
     pub async fn cancel(&self) -> Result<(), PgFail> {
-        Ok(self.token.cancel_query(self.tls.clone()).await?)
+        in_time(&self.address, self.token.cancel_query(self.tls.clone())).await
     }
+}
+
+/// Limits all of the work. The library's own limit covers only the TCP connection, and a server
+/// that accepts it can still be silent.
+async fn in_time<T>(
+    address: &str,
+    work: impl Future<Output = Result<T, tokio_postgres::Error>>,
+) -> Result<T, PgFail> {
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, work).await;
+    Ok(result.map_err(|_| {
+        PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
+    })??)
 }
 
 impl ConnConfig {
@@ -131,12 +145,8 @@ impl ConnConfig {
             config.options(options.join(" "));
         }
         let tls = MakeRustlsConnect::new(self.tls_config()?);
-        // connect_timeout covers only the TCP connection, so also limit login.
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, config.connect(tls.clone()));
-        let (client, mut connection) = connect.await.map_err(|_| {
-            let address = format!("{}:{}", self.host, self.port);
-            PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
-        })??;
+        let address = format!("{}:{}", self.host, self.port);
+        let (client, mut connection) = in_time(&address, config.connect(tls.clone())).await?;
 
         let (sender, notices) = mpsc::channel(NOTICE_LIMIT);
         let lost = Arc::new(Mutex::new(None));
@@ -159,7 +169,7 @@ impl ConnConfig {
                 }
             }
         });
-        let canceller = Canceller { token: client.cancel_token(), tls };
+        let canceller = Canceller { token: client.cancel_token(), tls, address };
         Ok(Connected { client, canceller, notices, lost })
     }
 
