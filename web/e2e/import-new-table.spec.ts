@@ -161,7 +161,7 @@ test("a mark is always about the type that is shown", async ({ workspace: page }
   await typeOf(page, "name").selectOption("date");
   await expect(row(page, 1).locator(".invalid")).toHaveCount(0);
   go();
-  await expect(row(page, 1).locator(".invalid")).toContainText("date");
+  await expect(row(page, 1).locator(".invalid")).toContainText("Dates must be written like 2024-01-31");
   await typeOf(page, "name").selectOption("text");
   await settled(page);
   await expect(row(page, 1).locator(".invalid")).toHaveCount(0);
@@ -264,7 +264,7 @@ test("later values that do not fit lead back to their type", async ({ workspace:
   await nameOf(page, "amount").fill("total");
   await run(page);
   await expect(ended(page, "Nothing was imported")).toBeVisible();
-  await expect(screen(page)).toContainText("The zeros at the start would be lost in a number.");
+  await expect(screen(page)).toContainText("Whole numbers must be written like 1234 here, without zeros or a plus sign at the start, or import the column as text.");
   await expect(screen(page)).toContainText("Go back to choose another type for amount, code, or to skip invalid rows.");
   expect(await backend.sql("select to_regclass('sums')")).toEqual([[null]]);
   await button(page, "Back to the choices").click();
