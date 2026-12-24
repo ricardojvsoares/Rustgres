@@ -45,6 +45,12 @@ pub enum Existing {
 pub struct Outcome { pub read: u64, pub inserted: u64, pub updated: u64, pub kept: u64, pub deleted: u64, pub invalid: Problems, pub unexpected: Vec<Unexpected> }
 ```
 
+While building this, three things turned out otherwise:
+
+- `RETURNING (xmax = 0)` cannot be used in a partitioned table on Postgres 15 or 19, needs the right to read the whole table, and tells nothing about rows that are left. `EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) INSERT … RETURNING 1` gives the number of written rows and of rows that met another one. It is part of the SQL that is shown.
+- Row security is not found by `row_security = off`, which would have to be put back, but by `row_security_active`, at the beginning and again under the lock.
+- Every strategy but "keep" runs as `READ COMMITTED`. Otherwise "replace" could not see rows that were saved after the import began.
+
 | Route | Body | Answer |
 |---|---|---|
 | `GET /connections/{id}/imports/target?schema=…&table=…` | none | `{ columns: [{ name, typeName, writable, required }], keys: [{ name, primary, columns }], reason }`. `required`: NOT NULL, without a default, and not filled in by Postgres. `reason`: why nothing can be imported here, or null |
