@@ -123,6 +123,8 @@ test("a table that cannot be replaced says so before the review, and only then",
   await expect(screen(page)).toContainText(`Values were not checked: ${why}`);
   await reviewButton(page).click();
   await expect(screen(page).getByRole("alert")).toContainText(why);
+  // Once is enough.
+  await expect(screen(page).getByText(why)).toHaveCount(1);
   // It was about this choice and this table, and is gone before the next answer.
   const release = await holdPreviews(page);
   await radio(page, KEEP).check();
@@ -134,8 +136,6 @@ test("a table that cannot be replaced says so before the review, and only then",
   expect(await all(backend)).toEqual(["(7,old,1.00)"]);
 });
 
-test("what is confirmed behind a question is what was reviewed", async ({ workspace: page, backend }) => {
-  await start(page, backend, PEOPLE);
 test("a rule that is disabled is in nobody's way", async ({ workspace: page, backend }) => {
   await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1);
     create rule elsewhere as on insert to people do instead nothing; alter table people disable rule elsewhere`);
@@ -185,6 +185,8 @@ test("a replacement that waits for another table says so, and can be cancelled",
   expect(await all(backend, "orders")).toEqual([]);
 });
 
+test("what is confirmed behind a question is what was reviewed", async ({ workspace: page, backend }) => {
+  await start(page, backend, PEOPLE);
   await give(page, "people.csv", "id,name\n1,Ann\n");
   await radio(page, REPLACE).check();
   await review(page);
@@ -437,6 +439,25 @@ test("the words of the preview are true when not every warning is there", async 
   await screen(page).getByText("At least 91 rows do not fit, which would stop the import").click();
   await expect(screen(page)).toContainText("The first 1,000 of 10,000:");
   await expect(page.getByRole("region", { name: "What does not fit" }).getByRole("row")).toHaveCount(1001);
+});
+
+test("a column that needs a value is said once, beside the warnings of the others", async ({ workspace: page, backend }) => {
+  const names = Array.from({ length: 110 }, (_, i) => `c${i}`);
+  await start(page, backend, `create table people(${names.map((name) => `${name} int`).join()}, needed int not null)`);
+  await give(page, "people.csv", `other,${names.join()}\n${`1,${names.map(() => "x").join()}\n`.repeat(100)}`);
+  const needed = screen(page).getByText("needed needs a value and gets none, so nothing can be imported.");
+  await expect(needed).toBeVisible();
+  // The server gives both reasons in one text.
+  await expect(screen(page)).toContainText("At least 91 rows do not fit, which would stop the import");
+  await expect(screen(page)).not.toContainText("Every new row needs");
+  // What the last answer was about is over at once.
+  const release = await holdPreviews(page);
+  await target(page, "other").selectOption("needed");
+  await expect(needed).toHaveCount(0);
+  await expect(screen(page)).not.toContainText("Every new row needs", { timeout: 1_000 });
+  await expect(screen(page)).toContainText("At least 91 rows do not fit");
+  await release();
+  await expect(screen(page).getByText("More than 10,000 values do not fit. The first ones are shown.", { exact: true })).toBeVisible();
 });
 
 test("what the preview says is what the import does", async ({ workspace: page, backend }) => {

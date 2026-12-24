@@ -49,8 +49,7 @@
   });
   const invalid = $derived(new Set(screen.misfits.filter(({ kind }) => kind === "invalid").map(({ row }) => row)).size);
   const changed = $derived(screen.misfits.filter(({ kind }) => kind === "changed").length);
-  /** The server stops counting at some point, and says so. */
-  const least = $derived(screen.unchecked && screen.warnings.length ? "At least " : "");
+  const least = $derived(screen.isCut ? "At least " : "");
   const names = (list: string[]) => (list.length > 12 ? `${list.slice(0, 12).join(", ")} and ${list.length - 12} more` : list.join(", "));
   const values = (count: number) => (count === 1 ? "1 value" : `${count.toLocaleString("en")} values`);
 
@@ -168,9 +167,9 @@
           {#if now.stuck}<button class="primary" onclick={() => { screen.retry(); focusFirst(); }}>Try again</button>{/if}
           <button data-first disabled={cancelling} onclick={() => report(screen.cancel())}>Cancel <kbd data-keys="Esc"></kbd></button>
         </div>
+        <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
         <!-- Nobody can see from here whether it does so now, and there is no limit to how long. -->
         {#if now.saving}<p class="muted">Postgres waits when somebody else is changing the same rows{screen.existing === "replace" ? ", or a table that refers to them" : ""}.</p>{/if}
-        <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
       </div>
     </div>
   {:else}

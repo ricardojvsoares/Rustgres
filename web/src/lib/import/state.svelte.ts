@@ -13,6 +13,8 @@ const STARTS = [256 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024];
 const ROWS = 100;
 /** The most bytes that the server takes as JSON in one request. */
 const MOST = 16 * 1024 * 1024;
+/** The most warnings that the server gives for one preview. */
+const MOST_WARNINGS = 10_000;
 /** While a text is typed. */
 const TYPING = 150;
 /** The longest that leaving waits for the server. */
@@ -417,11 +419,19 @@ export class ImportState implements Importing {
 
   /** Why the values were not checked, or not all of them. */
   unchecked = $derived.by(() => {
-    if (!this.preview?.reason || this.preview.target !== this.target) return null;
-    // A column without a value is said by itself.
-    if (this.rest.required.length || JSON.stringify(this.preview.strategy) !== JSON.stringify(this.strategy)) return null;
-    return this.preview.warnings.length ? this.preview.reason : `Values were not checked: ${this.preview.reason}`;
+    const { reason, target, strategy, sent, warnings } = this.preview ?? {};
+    if (!reason || target !== this.target || JSON.stringify(strategy) !== JSON.stringify(this.strategy)) return null;
+    // It may be about a column that was not chosen then.
+    if (JSON.stringify([...sent!]) !== JSON.stringify([...this.mapping])) return null;
+    // A column without a value is said by itself, and so is what the review was refused for.
+    if (this.rest.required.length || (this.refused && errorText(this.refused) === reason)) return null;
+    return warnings!.length ? reason : `Values were not checked: ${reason}`;
   });
+
+  /** Whether the server left warnings out, so that nobody knows how many there are. */
+  get isCut() {
+    return !!this.preview?.reason && this.preview.warnings.length >= MOST_WARNINGS;
+  }
 
   /** The rows that cannot be read, and the warnings, in the order of the file. */
   misfits = $derived.by((): Misfit[] => {
