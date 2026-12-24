@@ -480,8 +480,8 @@ async fn rows_that_a_trigger_keeps_stop_it() {
         let client = db.client().await;
         let kept = "A trigger or rule of the table kept rows from being deleted, so nothing was \
                     replaced.";
-        let skipped = "A trigger or rule of the table skipped every row of the file, so nothing \
-                       was replaced.";
+        let skipped = "A trigger of the table skipped every row of the file, so nothing was \
+                       replaced.";
         let function = |body: &str| {
             format!(
                 "create or replace function f() returns trigger language plpgsql
@@ -505,7 +505,6 @@ async fn rows_that_a_trigger_keeps_stop_it() {
                     + "create trigger f before insert on t for each row execute function f()",
                 skipped,
             ),
-            ("create rule r as on insert to t do instead nothing".to_owned(), skipped),
         ];
         for (setup, expected) in cases {
             let create = "drop table if exists t; create table t(a text);
@@ -527,6 +526,63 @@ async fn rows_that_a_trigger_keeps_stop_it() {
         let message = refused(import(&db, replace("t", &["a"]), "a\nnew\n").await);
         assert_eq!(message, skipped);
         assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// The old rows would be gone for new ones that are somewhere else, or stay beside them.
+#[tokio::test]
+async fn a_table_whose_rows_go_elsewhere_is_not_replaced() {
+    both(|db| async move {
+        let client = db.client().await;
+        let name = &db.config.database;
+        client
+            .batch_execute(&format!(
+                "create extension postgres_fdw;
+                 create server far foreign data wrapper postgres_fdw
+                     options (host '127.0.0.1', dbname '{name}');
+                 create user mapping for postgres server far
+                     options (user 'postgres', password 'test')"
+            ))
+            .await
+            .unwrap();
+        let create = "drop table if exists t cascade; drop table if exists far, log, spare;
+                      create table log(a int); create table far(a int);
+                      create table t(a int) partition by range (a);
+                      create table t1 partition of t for values from (0) to (10);
+                      create table t2 partition of t for values from (10) to (20)
+                          partition by range (a);
+                      insert into t values (1), (2);";
+        let rule = "This table has a rule for INSERT, which could send the new rows elsewhere, so \
+                    the table cannot be replaced.";
+        let foreign = "A partition of this table is a foreign table. Nobody can lock its rows from \
+                       here, so the table cannot be replaced.";
+        let changes = [
+            ("create rule r as on insert to t do instead insert into log values (new.a)", rule),
+            ("create rule r as on insert to t do also insert into log values (new.a)", rule),
+            (
+                "create foreign table t3 partition of t2 for values from (10) to (20)
+                     server far options (table_name 'far')",
+                foreign,
+            ),
+        ];
+        for level in LEVELS {
+            set_isolation(&db, &client, level).await;
+            for (change, reason) in changes {
+                client.batch_execute(create).await.unwrap();
+                let begun = begin(&db, replace("t", &["a"])).await.unwrap();
+                begun.part(0, b"a\n3\n4\n").await.unwrap();
+                client.batch_execute(change).await.unwrap();
+                let message = refused(begun.finish(1).await);
+                assert_eq!(message, format!("{CHANGED} Import the file again. ({reason})"));
+                assert_eq!(refused(begin(&db, replace("t", &["a"])).await), reason);
+                let rows = texts(&client, "select * from t order by a").await;
+                assert_eq!(rows, ["(1)", "(2)"], "{level}: {change}");
+                // Appending takes nothing away.
+                let done = import(&db, same("csv", "t", &["a"]), "a\n5\n").await;
+                assert_eq!(done.unwrap().inserted, 1, "{change}");
+            }
+        }
     })
     .await;
 }

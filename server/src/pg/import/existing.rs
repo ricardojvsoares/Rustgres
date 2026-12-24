@@ -176,6 +176,10 @@ pub(super) struct State {
     hides_rows: bool,
     /// Whether other tables inherit from it. Their rows are not its own.
     has_heirs: bool,
+    /// Whether a rule can send new rows elsewhere.
+    has_insert_rule: bool,
+    /// Whether a partition is on another server, which commits first and knows no locks of ours.
+    has_foreign_part: bool,
     /// Whether a trigger can skip or change a new row.
     pub(super) skips_new: bool,
     /// Whether a trigger can keep a row from being changed.
@@ -217,7 +221,11 @@ impl State {
                     {}, {}, {}, {},
                     EXISTS (SELECT FROM pg_catalog.pg_rewrite
                             WHERE ev_class = c.oid AND ev_type IN ('2', '3')),
-                    pg_catalog.has_any_column_privilege(oid, 'INSERT')
+                    pg_catalog.has_any_column_privilege(oid, 'INSERT'),
+                    EXISTS (SELECT FROM pg_catalog.pg_rewrite
+                            WHERE ev_class = c.oid AND ev_type = '3'),
+                    EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid) p
+                            JOIN pg_catalog.pg_class f ON f.oid = p.relid AND f.relkind = 'f')
              FROM pg_catalog.pg_class c WHERE oid = $1",
             skips(7),
             skips(19),
@@ -237,6 +245,8 @@ impl State {
             may_read: is(1),
             hides_rows: is(2),
             has_heirs: is(3),
+            has_insert_rule: is(10),
+            has_foreign_part: is(11),
             skips_new: is(4),
             skips_changed: is(5),
             unreadable: names(6),
@@ -269,6 +279,14 @@ impl Existing {
             Existing::Replace if state.hides_rows => {
                 "Row security applies to this role in this table. The rows that it hides would \
                  stay, so the table cannot be replaced."
+            }
+            Existing::Replace if state.has_insert_rule => {
+                "This table has a rule for INSERT, which could send the new rows elsewhere, so the \
+                 table cannot be replaced."
+            }
+            Existing::Replace if state.has_foreign_part => {
+                "A partition of this table is a foreign table. Nobody can lock its rows from here, \
+                 so the table cannot be replaced."
             }
             Existing::Replace => return Ok(()),
         };
@@ -475,8 +493,8 @@ impl Import {
         }
         let inserted = self.step(client.execute(&insert, &[])).await?;
         if plan.existing == Existing::Replace && inserted == 0 {
-            let message = "A trigger or rule of the table skipped every row of the file, so \
-                           nothing was replaced.";
+            let message = "A trigger of the table skipped every row of the file, so nothing was \
+                           replaced.";
             return Err(ImportFail::Refused(message.into()));
         }
         Ok(Counts { inserted, deleted, ..Counts::default() })

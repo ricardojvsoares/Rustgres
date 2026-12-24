@@ -123,7 +123,11 @@ request that names none of them appends.
   works with `repeatable read` or `serializable`.
 - It is refused when row security applies to the role, because hidden rows would
   stay, and when the role may not read the table.
-- It stops when a trigger or rule keeps a row, or skips every new one.
+- It is refused when the table has a rule for `INSERT`, which could send the new
+  rows elsewhere, and when a partition is a foreign table. No lock reaches the
+  other server, and that server commits before this one.
+- It stops when a trigger or rule keeps an old row, or a trigger skips every new
+  one.
 - A file without valid rows deletes nothing.
 - Tables that inherit from the target keep their rows.
 - Foreign keys can delete rows of other tables, or set their columns to NULL or
