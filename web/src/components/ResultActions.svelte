@@ -1,5 +1,6 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
+  import { exportResult } from "../lib/export";
   import type { Result, Tab } from "../lib/tabs.svelte";
   import Icon from "./Icon.svelte";
 
@@ -16,8 +17,8 @@
 <button class="icon" aria-label="Copy row" title="Copy the selected rows" disabled={empty} onclick={() => result.grid?.copyRow()}><Icon name="rows" /></button>
 <button class="icon" aria-label="Refresh results" title="Read the rows again" disabled={busy} onclick={refresh}><Icon name="refresh" /></button>
 {#if result.end}
-  <button class="quiet" aria-label="Export CSV" title="Export as CSV" disabled={busy} onclick={() => report(tab.export("csv"))}><Icon name="download" />CSV</button>
-  <button class="quiet" aria-label="Export JSON" title="Export as JSON" disabled={busy} onclick={() => report(tab.export("json"))}><Icon name="download" />JSON</button>
+  <button class="quiet" aria-label="Export CSV" title="Export as CSV" disabled={busy} onclick={() => report(exportResult(tab, "csv"))}><Icon name="download" />CSV</button>
+  <button class="quiet" aria-label="Export JSON" title="Export as JSON" disabled={busy} onclick={() => report(exportResult(tab, "json"))}><Icon name="download" />JSON</button>
 {/if}
 
 <style>

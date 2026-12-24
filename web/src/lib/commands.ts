@@ -3,6 +3,7 @@ import {
   app, ask, currentConnection, logOut, nextTheme, refreshConnections, report, selectConnection,
 } from "./app.svelte";
 import { catalog } from "./catalog.svelte";
+import { exportResult } from "./export";
 import { history } from "./history.svelte";
 import { showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
@@ -88,8 +89,8 @@ const WORKSPACE: Command[] = [
   { id: "analyze", title: "Explain analyze", shortcut: "Alt+Shift+E", enabled: idle, run: () => explain(true) },
   { id: "commit", title: "Commit", enabled: () => tabs.active?.tx === "open" && !tabs.active.running, run: () => report(tabs.active!.run("commit")) },
   { id: "rollback", title: "Roll back", enabled: () => !!tabs.active && tabs.active.tx !== "auto" && !tabs.active.running, run: () => report(tabs.active!.run("rollback")) },
-  { id: "export-csv", title: "Export CSV", enabled: () => !!grid() && !tabs.active!.running, run: () => report(tabs.active!.export("csv")) },
-  { id: "export-json", title: "Export JSON", enabled: () => !!grid() && !tabs.active!.running, run: () => report(tabs.active!.export("json")) },
+  { id: "export-csv", title: "Export CSV", enabled: () => !!grid() && !tabs.active!.running, run: () => report(exportResult(tabs.active!, "csv")) },
+  { id: "export-json", title: "Export JSON", enabled: () => !!grid() && !tabs.active!.running, run: () => report(exportResult(tabs.active!, "json")) },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
