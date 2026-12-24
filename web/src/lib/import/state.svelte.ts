@@ -42,18 +42,21 @@ interface Answer {
   rows: { row: number; line: number; values: Cell[] | null; error: string | null }[];
   broken: { line: number; message: string } | null;
   delimiter: string | null;
-  warnings?: Warning[];
-  /** Why there are no warnings. */
-  reason?: string | null;
+  warnings: Warning[];
+  /** Why there are no warnings, or not all of them. */
+  reason: string | null;
 }
 
 interface Target {
   columns: TargetColumn[];
   keys: { name: string; primary: boolean; columns: string[] }[];
   reason: string | null;
-  /** Other tables that change when all rows are deleted. A server that does not say so leaves it out. */
-  affects?: Affected[];
+  /** Other tables that change when all rows are deleted. */
+  affects: Affected[];
 }
+
+/** What happens to the rows that are there, as the server wants to hear it. */
+type Strategy = { rows: "keep" | "replace" } | { rows: "match"; key: string[]; update: boolean };
 
 /** Which part of the screen is shown. */
 export type Step =
@@ -97,8 +100,8 @@ export class ImportState implements Importing {
   /** Where the columns go, for each table that was looked at. */
   private chosen = $state.raw<ReadonlyMap<number, Chosen>>(new Map());
 
-  /** `target` is what the values were checked for. `read` is how much of the file was, unless it was all of it. */
-  preview = $state.raw<Answer & { how: string; sent: ReadonlyMap<string, string>; target?: Target; read?: number }>();
+  /** `target` and `strategy` are what the values were checked for. `read` is how much of the file was, unless it was all of it. */
+  preview = $state.raw<Answer & { how: string; sent: ReadonlyMap<string, string>; target?: Target; strategy?: Strategy; read?: number }>();
   loading = $state(false);
   /** Why the file cannot be read. */
   problem = $state.raw<{ message: string; suggestion?: Encoding }>();
@@ -222,7 +225,7 @@ export class ImportState implements Importing {
         if (!opened.text) throw new Unreadable("The file is empty, so there is nothing to import.");
         // The names are known only when the file was read in this way before.
         const sent = this.preview?.how === how ? this.mapping : new Map<string, string>();
-        const { target } = this;
+        const { target, strategy } = this;
         const answer = await this.ask(opened, sent).catch((e) => {
           // A proxy may take less than the server.
           if (current() && this.size && e instanceof ApiFail && e.status === 413) return null;
@@ -241,7 +244,7 @@ export class ImportState implements Importing {
           this.size++;
           continue;
         }
-        this.preview = { ...answer, how, sent, target, read: opened.last ? undefined : opened.read };
+        this.preview = { ...answer, how, sent, target, strategy, read: opened.last ? undefined : opened.read };
         this.problem = undefined;
         // Once more with the names, for the warnings.
         if (JSON.stringify([...sent]) === JSON.stringify([...this.mapping])) break;
@@ -277,7 +280,7 @@ export class ImportState implements Importing {
   private async ask({ text, last }: { text: string; last: boolean }, sent: ReadonlyMap<string, string>): Promise<Answer | null> {
     const { object, target } = this;
     const into = object && target && !this.reason && sent.size
-      ? { schema: object.schema, table: object.name, columns: [...sent].map(([from, to]) => ({ from, to })) }
+      ? { schema: object.schema, table: object.name, columns: [...sent].map(([from, to]) => ({ from, to })), existing: this.strategy }
       : undefined;
     const body = { format: this.format, text, last, into };
     // As JSON, some characters take six bytes. The server may hang up on too many without a word.
@@ -367,6 +370,16 @@ export class ImportState implements Importing {
     return this.target?.reason ?? (this.connection?.readOnly ? "This connection is read-only." : null);
   }
 
+  setExisting(existing: Existing) {
+    this.existing = existing;
+    this.refresh();
+  }
+
+  setKey(key: string) {
+    this.key = key;
+    this.refresh();
+  }
+
   /** Whether rows with the same key are looked for. */
   get matches() {
     return this.existing === "update" || this.existing === "leave";
@@ -395,13 +408,20 @@ export class ImportState implements Importing {
 
   /** The warnings that still belong to what is chosen. */
   warnings = $derived.by(() => {
-    if (this.preview?.target !== this.target) return [];
+    // Only when rows are updated, a JSON object has to name every column.
+    const updates = (strategy?: Strategy) => strategy?.rows === "match" && strategy.update;
+    if (this.preview?.target !== this.target || updates(this.preview?.strategy) !== updates(this.strategy)) return [];
     const sent = this.preview?.sent;
     return (this.preview?.warnings ?? []).filter(({ column }) => sent?.get(column) === this.mapping.get(column));
   });
 
-  /** Why the values were not checked. */
-  unchecked = $derived(this.preview?.target === this.target ? this.preview?.reason : null);
+  /** Why the values were not checked, or not all of them. */
+  unchecked = $derived.by(() => {
+    if (!this.preview?.reason || this.preview.target !== this.target) return null;
+    // A column without a value is said by itself.
+    if (this.rest.required.length || JSON.stringify(this.preview.strategy) !== JSON.stringify(this.strategy)) return null;
+    return this.preview.warnings.length ? this.preview.reason : `Values were not checked: ${this.preview.reason}`;
+  });
 
   /** The rows that cannot be read, and the warnings, in the order of the file. */
   misfits = $derived.by((): Misfit[] => {
@@ -414,11 +434,29 @@ export class ImportState implements Importing {
   });
 
   /** Columns of the key that nothing fills. */
-  missingKey = $derived.by(() => {
+  private missingKey = $derived.by(() => {
     if (!this.matches) return [];
     const filled = new Set(this.mapping.values());
-    return this.target?.keys.find((key) => key.name === this.key)?.columns.filter((name) => !filled.has(name)) ?? [];
+    return this.keyColumns.filter((name) => !filled.has(name));
   });
+
+  get keyColumns() {
+    return this.target?.keys.find((key) => key.name === this.key)?.columns ?? [];
+  }
+
+  /** Why rows cannot be matched with these columns. */
+  private get mismatch(): string | null {
+    if (this.missingKey.length) return `Rows cannot be matched without ${this.missingKey.join(", ")}.`;
+    if (this.existing === "update" && this.mapping.size === this.keyColumns.length) return "There is nothing to update besides the key.";
+    return null;
+  }
+
+  /** Absent while it cannot work. The preview then speaks for adding rows. */
+  private get strategy(): Strategy | undefined {
+    if (this.existing === "keep" || this.existing === "replace") return { rows: this.existing };
+    if (!this.keyColumns.length || this.mismatch) return undefined;
+    return { rows: "match", key: this.keyColumns, update: this.existing === "update" };
+  }
 
   /** What replacing the rows does to other tables. */
   get sideEffects() {
@@ -432,10 +470,9 @@ export class ImportState implements Importing {
     if (this.reason || this.targetProblem || this.problem || (this.isCurrent && this.preview!.broken)) return "This cannot be imported.";
     if (!this.target || !this.isCurrent) return "Reading…";
     if (!this.mapping.size) return "Choose where at least one column goes.";
-    if (this.missingKey.length) return `Rows cannot be matched without ${this.missingKey.join(", ")}.`;
-    const key = this.target.keys.find((key) => key.name === this.key);
-    if (this.existing === "update" && key && this.mapping.size === key.columns.length) return "There is nothing to update besides the key.";
-    return null;
+    const { required } = this.rest;
+    if (required.length) return required.length === 1 ? `${required[0]} needs a value.` : `${required.length} columns need a value.`;
+    return this.mismatch;
   }
 
   // The review
@@ -447,12 +484,9 @@ export class ImportState implements Importing {
     const step: Step = { name: "review" };
     this.step = step;
     this.refused = undefined;
-    const existing = this.matches
-      ? { rows: "match", key: this.target!.keys.find((key) => key.name === this.key)!.columns, update: this.existing === "update" }
-      : { rows: this.existing };
     try {
       const { id, sql } = await api<{ id: string; sql: string }>("POST", `${this.path}/imports`, {
-        schema, table, format: this.format, seen: this.names, existing, skipInvalid: this.skipInvalid,
+        schema, table, format: this.format, seen: this.names, existing: this.strategy, skipInvalid: this.skipInvalid,
         columns: [...this.mapping].map(([from, to]) => ({ from, to })),
       });
       if (this.step === step && !this.left) this.step = { name: "review", id, sql };
@@ -517,7 +551,6 @@ export class ImportState implements Importing {
       // The connection may have been changed behind the question.
       if (!sure || this.step !== step) return;
     }
-    const none = { updated: 0, kept: 0, deleted: 0, invalid: { rows: 0, first: [] } };
     const calls = {
       part: async (number: number, text: string, signal: AbortSignal) => {
         const taken = await api<{ rows: number }>("PUT", `/imports/${id}/chunks/${number}`, text, { signal });
@@ -527,7 +560,7 @@ export class ImportState implements Importing {
       finish: async (count: number): Promise<Outcome> => {
         const outcome = await api<Outcome>("POST", `/imports/${id}/finish`, { parts: count });
         if (typeof outcome?.inserted !== "number") throw wordless(200);
-        return { ...none, ...outcome };
+        return outcome;
       },
       undo: () => this.undo(id),
     };

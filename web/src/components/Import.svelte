@@ -49,6 +49,8 @@
   });
   const invalid = $derived(new Set(screen.misfits.filter(({ kind }) => kind === "invalid").map(({ row }) => row)).size);
   const changed = $derived(screen.misfits.filter(({ kind }) => kind === "changed").length);
+  /** The server stops counting at some point, and says so. */
+  const least = $derived(screen.unchecked && screen.warnings.length ? "At least " : "");
   const names = (list: string[]) => (list.length > 12 ? `${list.slice(0, 12).join(", ")} and ${list.length - 12} more` : list.join(", "));
   const values = (count: number) => (count === 1 ? "1 value" : `${count.toLocaleString("en")} values`);
 
@@ -176,7 +178,7 @@
   {const { nowhere, required, unfilled } = $derived(screen.rest)}
   {#if required.length}
     <p class="warning"><Icon name="alert" />
-      <span><strong>{names(required)}</strong> {required.length === 1 ? "needs a value and gets" : "need values and get"} none, so the import will probably fail.</span>
+      <span><strong>{names(required)}</strong> {required.length === 1 ? "needs a value and gets" : "need values and get"} none, so nothing can be imported.</span>
     </p>
   {/if}
   {#if nowhere.length}<p>Not imported from the file: <span class="names">{names(nowhere)}</span></p>{/if}
@@ -278,18 +280,18 @@
             {#each EXISTING as [value, label] (value)}
               {const byKey = $derived(value === "update" || value === "leave")}
               <label class="choice">
-                <input type="radio" name="{uid}-existing" checked={screen.existing === value} disabled={byKey && !screen.target?.keys.length} onchange={() => (screen.existing = value)} />{label}
+                <input type="radio" name="{uid}-existing" checked={screen.existing === value} disabled={byKey && !screen.target?.keys.length} onchange={() => screen.setExisting(value)} />{label}
               </label>
               {#if byKey && screen.existing === value && screen.target}
                 <label class="key">Key
-                  <select bind:value={screen.key}>
+                  <select value={screen.key} onchange={(event) => screen.setKey(event.currentTarget.value)}>
                     {#each screen.target.keys as key (key.name)}<option value={key.name}>{key.columns.join(", ")}{key.primary ? " (primary key)" : ""}</option>{/each}
                   </select>
                 </label>
               {/if}
             {/each}
             {#if screen.target && !screen.target.keys.length}
-              <p class="muted">Rows can be matched only in a table with a primary key or a unique constraint.</p>
+              <p class="muted">This table has no primary key or unique constraint that rows can be matched by.</p>
             {/if}
           </div>
           <label class="choice">
@@ -317,15 +319,16 @@
             <p>The file has no names. <button class="small" onclick={() => screen.sendInOrder()}>Match the columns in order</button></p>
           {/if}
           {@render leftOver()}
-          {#if screen.unchecked}<p class="muted">Values were not checked yet: {screen.unchecked}</p>{/if}
+          {#if screen.unchecked}<p class="muted">{screen.unchecked}</p>{/if}
         {/if}
         {#if screen.misfits.length}
           <details>
             <summary>
-              {#if invalid}<strong class="error">{rowCount(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? " and would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{values(changed)} would be changed</strong>{/if}
+              {#if invalid}<strong class="error">{least}{rowCount(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? " and would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{least}{values(changed)} would be changed</strong>{/if}
             </summary>
             <div class="list"><ImportProblems problems={screen.misfits.slice(0, 1000)} label="What does not fit" /></div>
           </details>
+            {#if screen.misfits.length > 1000}<p class="muted">The first 1,000 of {screen.misfits.length.toLocaleString("en")}:</p>{/if}
         {/if}
       </div>
       <div class="preview"><ImportPreview {screen} /></div>
