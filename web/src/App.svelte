@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app, start } from "./lib/app.svelte";
   import { handleShortcut } from "./lib/commands";
+  import { dragFile } from "./lib/files";
   import { menu } from "./lib/menu.svelte";
   import { saved } from "./lib/saved.svelte";
   import ConnectionForm from "./components/ConnectionForm.svelte";
@@ -18,7 +19,7 @@
   start();
 </script>
 
-<svelte:window onkeydowncapture={handleShortcut} />
+<svelte:window onkeydowncapture={handleShortcut} ondragover={dragFile} ondragleave={dragFile} ondrop={dragFile} />
 
 {#if app.loggedIn === false}
   <Login />

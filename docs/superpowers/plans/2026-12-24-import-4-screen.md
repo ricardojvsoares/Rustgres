@@ -102,7 +102,9 @@ export class Transfer {
 
 ## Task 1: reading and matching
 
-- [ ] Write `decode.test.ts` and `match.test.ts`, see them fail, implement, commit.
+**State on 2026-12-24:** done.
+
+- [x] Write `decode.test.ts` and `match.test.ts`, see them fail, implement, commit.
 
 | Test | What it proves |
 |---|---|
@@ -119,7 +121,9 @@ export class Transfer {
 
 ## Task 2: sending
 
-- [ ] Write `transfer.test.ts` with a pretend server, see it fail, implement, commit.
+**State on 2026-12-24:** done.
+
+- [x] Write `transfer.test.ts` with a pretend server, see it fail, implement, commit.
 
 | Test | What it proves |
 |---|---|
@@ -133,7 +137,9 @@ export class Transfer {
 
 ## Task 3: the state and the screen
 
-- [ ] Write `import.spec.ts` (server as it is, with the columns of the table answered by the test), see it fail, implement, commit.
+**State on 2026-12-24:** done. The browser tests answer `target` themselves while the server does not know it.
+
+- [x] Write `import.spec.ts` (server as it is, with the columns of the table answered by the test), see it fail, implement, commit.
 
 | Test | What it proves |
 |---|---|
@@ -147,6 +153,8 @@ export class Transfer {
 | `an empty file, a wrong byte and another encoding` | the words, the place, the suggestion |
 
 ## Task 4: during and after
+
+**State on 2026-12-24:** the code is written, but no browser test exists. That includes cancelling, closing a tab or the page, logging out, lost answers, the 50 MB file and reloading table tabs.
 
 - [ ] Write the tests, see them fail, implement, commit.
 
@@ -162,6 +170,8 @@ export class Transfer {
 
 ## Task 5: dropping files
 
+**State on 2026-12-24:** the code is written (`lib/files.ts`) and was never tried. No test exists.
+
 - [ ] Write the tests, see them fail, implement, commit.
 
 | Test | What it proves |
@@ -172,13 +182,17 @@ export class Transfer {
 
 ## Task 6: what needs step 3
 
+**State on 2026-12-24:** the choices, the requests and the warnings are written by the contract and were never tried. `import-rows.spec.ts` does not exist. In the note above the preview, rows of the wrong length are not counted yet.
+
 In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows `…/imports/target`. If not, the page gets answers written by the contract; if so, the same tests run against the server and also look into the database.
 
 - [ ] Write the tests, see them fail, implement, commit: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
 
 ## Task 7: finish
 
+**State on 2026-12-24:** only the first page load was measured: 181.0 KB of script, style and page before, 181.8 KB after, without fonts. Nobody has looked at the screen yet. Accessibility, screenshots and documents are open.
+
 - [ ] Extend `a11y.spec.ts`: choices with warnings, review, progress, result, invalid rows.
 - [ ] Look at the screen in both themes, wide and narrow, and correct it.
-- [ ] Measure the first page load before and after.
+- [ ] Measure the first page load before and after, with `scripts/budgets.mjs`.
 - [ ] Update `docs/ARCHITECTURE.md` and the roadmap.

@@ -166,6 +166,9 @@ kbd { padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; backg
 kbd[data-keys]::after { content: attr(data-keys) / ""; }
 .primary kbd { border-color: color-mix(in srgb, currentColor 35%, transparent); background: transparent; color: inherit; }
 
+/* Where a dragged file would be dropped. */
+[data-dropping] { outline: 2px dashed var(--ring); outline-offset: -4px; }
+
 dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--popover); color: var(--text); box-shadow: var(--shadow); }
 dialog::backdrop { background: var(--backdrop); }
 dialog[open] { animation: rise var(--calm); }

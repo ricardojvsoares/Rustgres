@@ -1,5 +1,6 @@
 <script lang="ts">
   import { currentConnection, report } from "../lib/app.svelte";
+  import { takesFiles } from "../lib/files";
   import type { IconName } from "../lib/icons";
   import { openMenu } from "../lib/menu.svelte";
   import { tabs, type Tab } from "../lib/tabs.svelte";
@@ -44,7 +45,7 @@
     {#each tabs.visible as tab (tab.id)}
       <!-- The keyboard has commands for closing and opening again. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <span class={["tab", { active: tab === tabs.active }]} oncontextmenu={(event) => actions(event, tab)}>
+      <span class={["tab", { active: tab === tabs.active }]} data-takes-files={takesFiles(tab)} oncontextmenu={(event) => actions(event, tab)}>
         <button
           id="tab-{tab.id}"
           role="tab"
