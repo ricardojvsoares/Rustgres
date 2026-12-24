@@ -309,6 +309,7 @@
 {/snippet}
 
 {#snippet result(end: End)}
+  {const repeated = $derived(end.kind === "failed" && end.error instanceof ApiFail && end.error.code === "repeated_keys")}
   {const problems = $derived(end.kind === "saved" ? end.outcome.invalid : end.kind === "failed" ? problemsOf(end.error) : undefined)}
   <header>
     <h2 tabindex="-1" data-first>{heading(end)}</h2>
@@ -323,8 +324,8 @@
     {#if end.kind === "saved"}
       {const missing = $derived(notWritten(end.outcome))}
       {#if end.late}<p class="warning"><Icon name="info" />It was too late to cancel: the rows had been saved already.</p>{/if}
-      {#if screen.existing === "replace" && !end.outcome.deleted && !end.outcome.inserted}
-        <p>The file has no rows to write, so the table was left as it was.</p>
+      {#if screen.existing === "replace" && end.outcome.read === end.outcome.invalid.rows}
+        <p>{end.outcome.read ? "No row of the file is valid" : "The file has no rows to write"}, so the table was left as it was.</p>
       {:else}
         <ul>{#each summary(end.outcome, screen.existing) as line (line)}<li class="numeric">{line}</li>{/each}</ul>
       {/if}
@@ -338,14 +339,14 @@
       <p>Nothing was written to {place}.</p>
     {:else}
       <Failure {tab} text={errorText(end.error)} error={postgres(end.error)} />
-      {#if end.kind === "failed" && problems && !screen.skipInvalid}<p class="muted">Correct the file, or go back and choose to skip invalid rows.</p>{/if}
+      {#if end.kind === "failed" && problems && !repeated && !screen.skipInvalid}<p class="muted">Correct the file, or go back and choose to skip invalid rows.</p>{/if}
       {#if end.kind === "unknown"}<p>Look into the table before you import the file again. Otherwise its rows could be there twice.</p>{/if}
     {/if}
     {#if problems?.rows}
       {#if problems.rows > problems.first.length}
-        <p class="muted">The first {problems.first.length.toLocaleString("en")} of {problems.rows.toLocaleString("en")} invalid rows:</p>
+        <p class="muted">The first {problems.first.length.toLocaleString("en")} of {problems.rows.toLocaleString("en")} {repeated ? "rows that repeat a key" : "invalid rows"}:</p>
       {/if}
-      <div class="preview"><ImportProblems problems={problems.first} label="Invalid rows" /></div>
+      <div class="preview"><ImportProblems problems={problems.first} label={repeated ? "Rows that repeat a key" : "Invalid rows"} /></div>
     {/if}
   </div>
 {/snippet}

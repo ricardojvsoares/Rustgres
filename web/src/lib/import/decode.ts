@@ -32,11 +32,17 @@ export class Unreadable extends Error {
   }
 }
 
-/** Goes by a byte order mark, or else by the zero bytes that UTF-16 has beside each simple character. */
-export function guessEncoding(bytes: Uint8Array): Encoding {
-  const [a, b] = bytes;
+/** The encoding that a byte order mark names. */
+export function markedEncoding([a, b, c]: Uint8Array): Encoding | undefined {
+  if (a === 0xef && b === 0xbb && c === 0xbf) return "utf-8";
   if (a === 0xff && b === 0xfe) return "utf-16le";
   if (a === 0xfe && b === 0xff) return "utf-16be";
+}
+
+/** Goes by a byte order mark, or else by the zero bytes that UTF-16 has beside each simple character. */
+export function guessEncoding(bytes: Uint8Array): Encoding {
+  const marked = markedEncoding(bytes);
+  if (marked) return marked;
   const zeros = [0, 0];
   const looked = bytes.subarray(0, LOOK);
   looked.forEach((byte, i) => byte === 0 && zeros[i % 2]!++);
@@ -90,9 +96,9 @@ export async function* parts(file: Blob, encoding: Encoding, size = PART): Async
 }
 
 /** The beginning of a file, and whether that is all of it. */
-export async function start(file: Blob, encoding: Encoding, size: number): Promise<{ text: string; last: boolean }> {
-  for await (const { text, read } of parts(file, encoding, size)) return { text, last: read === file.size };
-  return { text: "", last: true };
+export async function start(file: Blob, encoding: Encoding, size: number): Promise<Part & { last: boolean }> {
+  for await (const { text, read } of parts(file, encoding, size)) return { text, read, last: read === file.size };
+  return { text: "", read: file.size, last: true };
 }
 
 async function load(file: Blob, from: number, to: number): Promise<Uint8Array<ArrayBuffer>> {

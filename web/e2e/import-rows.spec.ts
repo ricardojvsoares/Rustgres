@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, test, type Backend } from "./fixtures";
+import { expect, server, test, type Backend } from "./fixtures";
 import { button, cell } from "./helpers";
 import {
   ended, field, gate, give, importButton, openImport, pretend, reviewButton, rows, screen, target, targets, type Pretended,
@@ -23,6 +23,7 @@ const radio = (page: Page, name: string) => screen(page).getByRole("radio", { na
 const UPDATE = "Update those with the same key, and add the others";
 const LEAVE = "Keep those with the same key, and add the others";
 const REPLACE = "Delete them all first";
+const KEEP = "Keep them, and add the rows of the file";
 
 /** Presses "Review import", and returns what was asked for. */
 async function review(page: Page) {
@@ -48,6 +49,7 @@ test("replacing the rows asks for a confirmation that names the table", async ({
   const question = page.getByRole("dialog", { name: "Replace all rows of people?" });
   await importButton(page).click();
   await expect(question).toContainText("Every row that is in public.people now is deleted, and the rows of people.csv take their place.");
+  await expect(question).toContainText(`This is the database ${backend.database} on ${server.host}, the connection shop.`);
   await question.getByRole("button", { name: "Cancel" }).click();
   await expect(importButton(page)).toBeVisible();
   expect(await backend.sql("select count(*) from people")).toEqual([["2"]]);
@@ -56,6 +58,37 @@ test("replacing the rows asks for a confirmation that names the table", async ({
   await expect(ended(page, SAVED)).toBeVisible();
   await expect(screen(page).getByRole("listitem")).toHaveText(["2 rows deleted", "1 row added"]);
   if (real) expect(await backend.sql("select id, name from people")).toEqual([["1", "Ann"]]);
+  // The next file starts with the choice that deletes nothing.
+  await button(page, "Import another file").click();
+  await expect(radio(page, KEEP)).toBeChecked();
+});
+
+test("a trigger that skips every row of a replacement is not called an empty file", async ({ workspace: page, backend }) => {
+  const real = await start(page, backend, PEOPLE, { outcome: { read: 2 } });
+  test.skip(real, "The server refuses this itself.");
+  await give(page, "people.csv", "id,name\n1,Ann\n2,Bob\n");
+  await radio(page, REPLACE).check();
+  await review(page);
+  await importButton(page).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Replace all rows" }).click();
+  await expect(screen(page)).toContainText("2 rows of the file were skipped by a trigger or rule of the table.");
+  await expect(screen(page)).not.toContainText("The file has no rows");
+});
+
+test("a replacement by invalid rows only says that nothing was deleted", async ({ workspace: page, backend }) => {
+  const message = 'invalid input syntax for type integer: "x"';
+  const real = await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1)`, {
+    outcome: { read: 1, invalid: { rows: 1, first: [{ row: 1, line: 2, column: "id", message }] } },
+  });
+  await give(page, "people.csv", "id,name\nx,Ann\n");
+  await radio(page, REPLACE).check();
+  await field(page, "Skip invalid rows, and list them at the end").check();
+  await review(page);
+  await importButton(page).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Replace all rows" }).click();
+  await expect(screen(page)).toContainText("No row of the file is valid, so the table was left as it was.");
+  await expect(page.getByRole("region", { name: "Invalid rows" })).toContainText(message);
+  if (real) expect(await backend.sql("select count(*) from people")).toEqual([["1"]]);
 });
 
 test("a file without rows does not empty the table", async ({ workspace: page, backend }) => {
@@ -131,7 +164,9 @@ test("a key that is twice in the file is listed", async ({ workspace: page, back
   await review(page);
   await importButton(page).click();
   await expect(ended(page, "Nothing was imported")).toBeVisible();
-  await expect(page.getByRole("region", { name: "Invalid rows" }).getByRole("row").nth(1)).toContainText("3");
+  await expect(page.getByRole("region", { name: "Rows that repeat a key" }).getByRole("row").nth(1)).toContainText("3");
+  // Skipping invalid rows would not help.
+  await expect(screen(page)).not.toContainText("skip invalid rows");
   if (real) expect(await backend.sql("select count(*) from people")).toEqual([["0"]]);
 });
 
@@ -212,6 +247,8 @@ test("the screen fits a narrow window, with the button for the next step on top"
     warnings: [{ row: 1, column: "price", kind: "changed", message: "Will be rounded to 12.35." }],
   });
   await page.setViewportSize({ width: 420, height: 800 });
+  // Until the page knows that the window is narrow.
+  await expect(page.getByRole("separator", { name: "Tree width" })).toHaveCount(0);
   await give(page, "people.csv", "id,name,price\n1,Ann,12.345\n");
   await expect(rows(page)).toContainText("Will be rounded to 12.35.");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(420);

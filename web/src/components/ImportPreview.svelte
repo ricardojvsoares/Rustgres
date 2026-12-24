@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { cellText } from "../lib/grid/text";
   import type { ImportState, Warning } from "../lib/import/state.svelte";
+  import { fileSize } from "../lib/import/words";
   import { preferences } from "../lib/preferences.svelte";
   import Icon from "./Icon.svelte";
 
@@ -22,6 +24,13 @@
   const shown = $derived(total > MANY ? preview.columns.slice(first, first + Math.ceil(width / WIDTH) + 5) : preview.columns);
   const after = $derived(total - first - shown.length);
 
+  /** The column that has the focus may be scrolled away. Then the preview takes it, so that it is not lost. */
+  function scroll({ currentTarget: box }: Event & { currentTarget: HTMLElement }) {
+    const inside = box.contains(document.activeElement);
+    left = box.scrollLeft;
+    if (inside) void tick().then(() => box.contains(document.activeElement) || box.focus({ preventScroll: true }));
+  }
+
   const key = (row: number, column: string) => `${row} ${column}`;
   const warned = $derived(new Map<string, Warning>(screen.warnings.map((warning) => [key(warning.row, warning.column), warning])));
 </script>
@@ -35,7 +44,7 @@
   aria-busy={screen.loading}
   tabindex="0"
   bind:clientWidth={width}
-  onscroll={(event) => (left = event.currentTarget.scrollLeft)}
+  onscroll={scroll}
 >
   <table aria-label="First rows of the file" aria-colcount={total + 1} style:width="{total * WIDTH + 52}px">
     <colgroup>
@@ -98,7 +107,12 @@
       {/each}
     </tbody>
   </table>
-  {#if !preview.rows.length}<p class="muted">The file has no rows{total ? ", only names" : ""}.</p>{/if}
+  {#if !preview.rows.length && !preview.broken}
+    <p class="muted">
+      {#if preview.read}No row ends in the first {fileSize(preview.read)} of the file, so none can be shown.
+      {:else}The file has no rows{total ? ", only names" : ""}.{/if}
+    </p>
+  {/if}
 </div>
 
 <style>

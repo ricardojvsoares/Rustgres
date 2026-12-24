@@ -323,6 +323,68 @@ test("a file with very many columns stays usable", async ({ workspace: page, bac
   expect(await backend.sql("select sum(c999), count(*) from wide")).toEqual([["119880", "120"]]);
 });
 
+test("a byte order mark counts more than a choice for another file", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "a.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
+  await button(page, "Read it as Windows-1252, Western European").click();
+  await expect(line(page, 1)).toContainText("Zoë");
+  await give(page, "b.csv", "\ufeffid,name\n1,Zoë é\n");
+  await expect(line(page, 1)).toContainText("Zoë é");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(field(page, "Encoding")).toHaveValue("utf-8");
+  // For this file the choice of the user counts.
+  await field(page, "Encoding").selectOption("Windows-1252, Western European");
+  await expect(line(page, 1)).toContainText("ZoÃ«");
+  // Also when the mark is wrong, and the file could not even be opened as it says.
+  await give(page, "c.csv", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("id,name\n1,Zo\xeb\n", "latin1")]));
+  await button(page, "Read it as Windows-1252, Western European").click();
+  await expect(line(page, 1)).toContainText("Zoë");
+});
+
+test("a first row that is too long for the preview is not called no rows", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  await give(page, "people.csv", `id,name\n1,"${"x".repeat(9_000_000)}"\n`);
+  const preview = page.getByRole("region", { name: "Preview" });
+  await expect(preview).toContainText("No row ends in the first 8.4 MB of the file, so none can be shown.", { timeout: 30_000 });
+  await expect(preview).not.toContainText("The file has no rows");
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(screen(page)).toContainText("1 row added", { timeout: 30_000 });
+  expect(await backend.sql("select length(name) from people")).toEqual([["9000000"]]);
+});
+
+test("a preview that is too long for one request reads less", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  // Each of these is written as six characters in JSON.
+  await give(page, "people.csv", `id,name\n${Array.from({ length: 40 }, (_, i) => `${i},${"\u0001".repeat(300_000)}`).join("\n")}\n`);
+  await expect(rows(page).getByRole("row")).toHaveCount(7, { timeout: 30_000 });
+  await expect(page.getByRole("region", { name: "Preview" })).toHaveAttribute("aria-busy", "false");
+  await expect(screen(page).getByRole("alert")).toHaveCount(0);
+  await expect(reviewButton(page)).toBeEnabled();
+
+  // A proxy may take less than Rustgres does.
+  await page.route("**/imports/preview", (route) =>
+    route.request().postDataBuffer()!.length > 1_000_000 ? route.fulfill({ status: 413, body: "too large" }) : route.fallback());
+  await give(page, "people.csv", `id,name\n${"1,xxxxxxxxxx\n".repeat(5)}2,"${"x".repeat(1_500_000)}"\n`);
+  await expect(rows(page).getByRole("row")).toHaveCount(6);
+  await expect(reviewButton(page)).toBeEnabled();
+});
+
+test("the focus stays when the column that has it is scrolled away", async ({ workspace: page, backend }) => {
+  const names = Array.from({ length: 300 }, (_, i) => `c${i}`);
+  await start(page, backend, `create table wide(${names.map((name) => `${name} int`).join()})`, "wide");
+  await give(page, "wide.csv", `${names.join()}\n${names.map((_, i) => i).join()}\n`);
+  await target(page, "c0").focus();
+  const preview = page.getByRole("region", { name: "Preview" });
+  await preview.evaluate((element) => (element.scrollLeft = 20_000));
+  await expect(target(page, "c0")).toHaveCount(0);
+  await expect(preview).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.locator(":focus")).toHaveAttribute("aria-label", /^Column for c1\d\d$/);
+});
+
 test("a window that becomes narrow loses no file and no choice", async ({ workspace: page, backend }) => {
   await start(page, backend);
   const wide = page.getByRole("separator", { name: "Tree width" });

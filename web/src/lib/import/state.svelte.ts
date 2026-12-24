@@ -3,7 +3,7 @@ import { api, ApiFail, errorText, request, wordless, type Cell } from "../api";
 import { app, ask, report } from "../app.svelte";
 import type { CatalogObject } from "../catalog.svelte";
 import { tabs, type Importing, type Tab, type View } from "../tabs.svelte";
-import { guessEncoding, guessFormat, parts, start, Unreadable, type Encoding, type FileType } from "./decode";
+import { guessEncoding, guessFormat, markedEncoding, parts, start, Unreadable, type Encoding, type FileType } from "./decode";
 import { choose, inOrder, leftOver, match, type Chosen, type TargetColumn } from "./match";
 import { Transfer, type End, type Now, type Outcome, type Problem } from "./transfer";
 import type { Existing } from "./words";
@@ -11,6 +11,8 @@ import type { Existing } from "./words";
 /** How much of a file a preview reads: more and more until there are enough rows. */
 const STARTS = [256 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024];
 const ROWS = 100;
+/** The most bytes that the server takes as JSON in one request. */
+const MOST = 16 * 1024 * 1024;
 /** While a text is typed. */
 const TYPING = 150;
 /** The longest that leaving waits for the server. */
@@ -72,6 +74,10 @@ export class ImportState implements Importing {
   csv = $state.raw<Csv>({ delimiter: ",", quote: '"', escape: null, header: true, nullText: "" });
   /** What the user chose, so that no guess changes it any more. */
   private decided = new Set<"encoding" | "type" | "delimiter">();
+  /** Whether the encoding was chosen while another file was open. */
+  private chosenBefore = false;
+  /** The ending of the last file. */
+  private ending?: string;
 
   schema = $state("");
   object = $state.raw<CatalogObject>();
@@ -84,14 +90,15 @@ export class ImportState implements Importing {
   /** Where the columns go, for each table that was looked at. */
   private chosen = $state.raw<ReadonlyMap<number, Chosen>>(new Map());
 
-  preview = $state.raw<Answer & { how: string; sent: ReadonlyMap<string, string> }>();
+  /** `target` is what the values were checked for. `read` is how much of the file was, unless it was all of it. */
+  preview = $state.raw<Answer & { how: string; sent: ReadonlyMap<string, string>; target?: Target; read?: number }>();
   loading = $state(false);
   /** Why the file cannot be read. */
   problem = $state.raw<{ message: string; suggestion?: Encoding }>();
   private previews = 0;
   private stopPreview = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private opened?: { how: string; text: string; last: boolean };
+  private opened?: { how: string; text: string; read: number; last: boolean };
   /** Which of `STARTS` the preview needs. */
   private size = 0;
 
@@ -148,17 +155,24 @@ export class ImportState implements Importing {
     return JSON.stringify([this.encoding, this.format]);
   }
 
-  setFile(file: File) {
-    if (this.file && ending(this.file) !== ending(file)) this.decided.clear();
+  setFile(file: File | undefined) {
+    if (file) {
+      if (this.ending !== ending(file)) this.decided.clear();
+      this.ending = ending(file);
+    }
+    this.chosenBefore = true;
     this.file = file;
     this.opened = undefined;
     this.size = 0;
     this.preview = undefined;
+    this.problem = undefined;
+    this.refused = undefined;
     this.refresh();
   }
 
   setEncoding(encoding: Encoding) {
     this.decided.add("encoding");
+    this.chosenBefore = false;
     this.encoding = encoding;
     this.refresh();
   }
@@ -183,8 +197,8 @@ export class ImportState implements Importing {
     this.stopPreview.abort();
     this.stopPreview = new AbortController();
     clearTimeout(this.timer);
+    this.loading = !!this.file;
     if (!this.file) return;
-    this.loading = true;
     this.timer = setTimeout(() => void this.read(this.file!, turn), typing ? TYPING : 0);
   }
 
@@ -200,8 +214,9 @@ export class ImportState implements Importing {
         if (!opened.text) throw new Unreadable("The file is empty, so there is nothing to import.");
         // The names are known only when the file was read in this way before.
         const sent = this.preview?.how === how ? this.mapping : new Map<string, string>();
+        const { target } = this;
         const answer = await this.ask(opened, sent).catch((e) => {
-          // Written as JSON, the text can become too long for one request.
+          // A proxy may take less than the server.
           if (current() && this.size && e instanceof ApiFail && e.status === 413) return null;
           throw e;
         });
@@ -218,7 +233,7 @@ export class ImportState implements Importing {
           this.size++;
           continue;
         }
-        this.preview = { ...answer, how, sent };
+        this.preview = { ...answer, how, sent, target, read: opened.last ? undefined : opened.read };
         this.problem = undefined;
         // Once more with the names, for the warnings.
         if (JSON.stringify([...sent]) === JSON.stringify([...this.mapping])) break;
@@ -235,7 +250,10 @@ export class ImportState implements Importing {
   private async guess(file: File, current: () => boolean) {
     const bytes = await file.slice(0, 1024).arrayBuffer().catch(() => new ArrayBuffer());
     if (!current()) return;
-    if (!this.decided.has("encoding")) this.encoding = guessEncoding(new Uint8Array(bytes));
+    const marked = markedEncoding(new Uint8Array(bytes));
+    // What was chosen for another file does not count against what this one says of itself.
+    if (marked && this.chosenBefore) this.decided.delete("encoding");
+    if (!this.decided.has("encoding")) this.encoding = marked ?? guessEncoding(new Uint8Array(bytes));
     if (!this.decided.has("type")) this.type = guessFormat(file.name, new TextDecoder(this.encoding).decode(bytes));
   }
 
@@ -247,13 +265,16 @@ export class ImportState implements Importing {
     return (this.opened = { how, ...read });
   }
 
-  private async ask({ text, last }: { text: string; last: boolean }, sent: ReadonlyMap<string, string>): Promise<Answer> {
+  /** Returns null when the text is too long for one request. */
+  private async ask({ text, last }: { text: string; last: boolean }, sent: ReadonlyMap<string, string>): Promise<Answer | null> {
     const { object, target } = this;
     const into = object && target && !this.reason && sent.size
       ? { schema: object.schema, table: object.name, columns: [...sent].map(([from, to]) => ({ from, to })) }
       : undefined;
-    const reply = await request("POST", `${this.path}/imports/preview`, { format: this.format, text, last, into }, { signal: this.stopPreview.signal });
-    return reply.json();
+    const body = { format: this.format, text, last, into };
+    // As JSON, some characters take six bytes. The server may hang up on too many without a word.
+    if (this.size && new Blob([JSON.stringify(body)]).size > MOST) return null;
+    return api<Answer>("POST", `${this.path}/imports/preview`, body, { signal: this.stopPreview.signal });
   }
 
   /** Whether the names on screen are those of the file as it would be read now. */
@@ -490,7 +511,6 @@ export class ImportState implements Importing {
   take(file: File) {
     if (this.busy) return false;
     this.back();
-    this.refused = undefined;
     this.setFile(file);
     return true;
   }

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { guessEncoding, guessFormat, PART, parts, start, Unreadable, type Encoding } from "./decode";
+import { guessEncoding, guessFormat, markedEncoding, PART, parts, start, Unreadable, type Encoding } from "./decode";
 
 /** Characters of 1, 2, 3 and 4 bytes in UTF-8, and of 2 and 4 in UTF-16. */
 const TEXT = "id,né€\r\n1,😀x\n2,ß\r3,𝄞";
@@ -121,19 +121,24 @@ test("UTF-16 without a mark is recognised by its zero bytes", () => {
   expect(guessEncoding(utf8("id,name\n1,a\0b\n"))).toBe("utf-8");
   expect(guessEncoding(western("né"))).toBe("utf-8");
   expect(guessEncoding(new Uint8Array())).toBe("utf-8");
+  // Only a mark says so for sure.
+  expect(markedEncoding(utf8("\ufeffid"))).toBe("utf-8");
+  expect(markedEncoding(utf16("\ufeffid", true))).toBe("utf-16le");
+  expect(markedEncoding(utf16("\ufeffid", false))).toBe("utf-16be");
+  expect(markedEncoding(utf16("id", true))).toBeUndefined();
 });
 
 test("an empty file has no parts", async () => {
   for (const bytes of [[], [0xef, 0xbb, 0xbf]]) {
     expect(await read(file(bytes), "utf-8")).toEqual([]);
-    expect(await start(file(bytes), "utf-8", 100)).toEqual({ text: "", last: true });
+    expect(await start(file(bytes), "utf-8", 100)).toMatchObject({ text: "", last: true });
   }
 });
 
 test("the start of a file ends with a whole character", async () => {
   const blob = file(utf8("a€b"));
-  expect(await start(blob, "utf-8", 6)).toEqual({ text: "a", last: false });
-  expect(await start(blob, "utf-8", 100)).toEqual({ text: "a€b", last: true });
+  expect(await start(blob, "utf-8", 6)).toEqual({ text: "a", read: 3, last: false });
+  expect(await start(blob, "utf-8", 100)).toEqual({ text: "a€b", read: 5, last: true });
 });
 
 test("the format follows the name, or else the content", () => {
