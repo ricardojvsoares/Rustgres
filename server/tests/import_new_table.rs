@@ -6,11 +6,17 @@ use common::{
     TestDb,
     app::{connected, until},
     both,
-    importing::{NO_CONNECTION, begin, import, invalid, listed, refused, request, texts},
+    importing::{NO_CONNECTION, begin, import, invalid, listed, refused, request, same, texts},
 };
-use rustgres::pg::import::{ImportFail, Outcome};
+use rustgres::{
+    import::{Value as Cell, detect::Detector},
+    pg::import::{ImportFail, Outcome},
+};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use tokio_postgres::Client;
 
 /// A request for a new table in `public`. Each column has its name in the file, its own and a type.
@@ -282,6 +288,70 @@ async fn names_that_cannot_be_are_refused() {
         let message = refused(begin(&read_only, numbers("t")).await);
         assert_eq!(message, "This connection is read-only.");
         assert_eq!(names(&client).await, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// Postgres converts names to the encoding of the database, and not every one has all characters.
+#[tokio::test]
+async fn a_name_that_the_database_cannot_store_is_refused() {
+    both(|db| async move {
+        let client = db.client().await;
+        let mut latin = db.clone();
+        latin.config.database += "_names";
+        let name = latin.config.database.clone();
+        let create =
+            format!("create database {name} encoding 'LATIN1' locale 'C' template template0");
+        client.batch_execute(&create).await.unwrap();
+        let inside = latin.client().await;
+        inside.batch_execute("create table old(a text)").await.unwrap();
+        let message = |name: &str, character: &str| {
+            format!(
+                "The name \"{name}\" has the character {character}, which this database cannot \
+                 store."
+            )
+        };
+
+        let table = message("x😀 €", "\"😀\" (U+1F600)");
+        assert_eq!(refused(begin(&latin, numbers("x😀 €")).await), table);
+        let columns = [("a", "é", "text"), ("b", "b€", "text"), ("c", "c😀", "text")];
+        let column = message("b€", "\"€\" (U+20AC)");
+        let wanted = new("csv", "t", &columns);
+        assert_eq!(refused(begin(&latin, wanted).await), column);
+        let mut wanted = numbers("t");
+        wanted["schema"] = json!("s\u{200b}");
+        let schema = message("s\u{200b}", "\"\\u{200b}\" (U+200B)");
+        assert_eq!(refused(begin(&latin, wanted).await), schema);
+
+        // The preview still says what is wrong with the values.
+        let (app, id) = connected(&latin).await;
+        let columns = json!([{ "from": "a", "to": "b€", "kind": "bigint" }]);
+        let body = json!({
+            "format": numbers("t")["format"], "text": "a\nx\n", "last": true,
+            "into": { "schema": "public", "table": "t", "create": true, "columns": columns },
+        });
+        let path = format!("/api/connections/{id}/imports/preview");
+        let answer = app.post(&path, body).await.ok().json();
+        assert_eq!(answer["reason"], column);
+        assert_eq!(answer["warnings"][0]["message"], BIGINT);
+
+        // No table that exists has such a name.
+        assert_eq!(refused(begin(&latin, same("csv", "x😀 €", &["a"])).await), table);
+        let mut wanted = same("csv", "old", &["a"]);
+        wanted["schema"] = json!("s\u{200b}");
+        assert_eq!(refused(begin(&latin, wanted).await), schema);
+        let target = format!("/api/connections/{id}/imports/target?schema=public&table=%E2%82%AC");
+        let answer = app.get(&target).await;
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.json()["error"]["message"], message("€", "\"€\" (U+20AC)"));
+        let missing = refused(begin(&latin, same("csv", "old", &["b€"])).await);
+        assert!(missing.contains("b€") && !missing.contains("encoding"), "{missing}");
+
+        // The names in the file may have any character, and other names work.
+        let wanted = new("csv", "tä", &[("a😀", "é", "text")]);
+        assert_eq!(import(&latin, wanted, "a😀\nü\n").await.unwrap().inserted, 1);
+        assert_eq!(texts(&inside, "select \"é\" from \"tä\"").await, ["(ü)"]);
+        client.batch_execute(&format!("drop database {name} with (force)")).await.unwrap();
     })
     .await;
 }
@@ -588,6 +658,43 @@ async fn a_role_that_may_not_create_is_told() {
     .await;
 }
 
+/// Default privileges can take rights on new tables away from the role that creates them, also on
+/// the temporary one of the import.
+#[tokio::test]
+async fn a_role_that_may_not_use_its_new_tables() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table old(a bigint)").await.unwrap();
+        let grants = "grant create on schema public to ROLE; grant select, insert on old to ROLE;
+                      alter default privileges for role ROLE revoke insert on tables from ROLE";
+        let limited = limited(&db, &client, grants).await;
+        let user = &limited.config.user;
+        let rights = async |change: &str| {
+            let sql = format!("alter default privileges for role {user} {change} {user}");
+            client.batch_execute(&sql).await.unwrap();
+        };
+
+        // The table of the import is nobody else's business.
+        let done = import(&limited, same("csv", "old", &["a"]), "a\n1\n").await.unwrap();
+        assert_eq!(done.inserted, 1);
+        let message = "This role may not insert into the new table, because default privileges or \
+                       an event trigger of this database took that right away. Nothing was \
+                       written.";
+        assert_eq!(refused(import(&limited, numbers("t"), "a\n1\n").await), message);
+        let problems = invalid(import(&limited, numbers("t"), "a\nx\n").await);
+        assert_eq!(listed(&problems), [(1, 2, "a", BIGINT)]);
+        assert_eq!(names(&client).await, ["old"]);
+
+        // Writing needs only this one.
+        rights("grant insert on tables to").await;
+        rights("revoke select, update, delete on tables from").await;
+        assert_eq!(import(&limited, numbers("t"), "a\n1\n").await.unwrap().inserted, 1);
+        assert_eq!(texts(&client, "select a from t").await, ["(1)"]);
+        client.batch_execute(&format!("drop owned by {user}; drop role {user}")).await.unwrap();
+    })
+    .await;
+}
+
 /// Everything that a database does with a new table happens here too.
 #[tokio::test]
 async fn a_new_table_is_made_as_postgres_does() {
@@ -751,104 +858,365 @@ async fn invalid_rows_are_skipped_in_a_new_table_too() {
         let columns = [("n", "n", "bigint"), ("d", "d", "date"), ("u", "u", "uuid")];
         let mut request = new("csv", "t", &columns);
         let good = "1,2024-01-02,00112233-4455-6677-8899-aabbccddeeff\n";
-        let file = format!("n,d,u\n{}1.5,2024-02-30,x\n1\n{good}", good.repeat(150));
+        let file = format!("n,d,u\n{}1.5,2024-02-30,\n1,2024-01-02,x\n1\n{good}", good.repeat(150));
         let problems = invalid(import(&db, request.clone(), &file).await);
         let expected = [
-            (151, 152, "n", "invalid input syntax for type bigint: \"1.5\""),
-            (151, 152, "d", "date/time field value out of range: \"2024-02-30\""),
-            (151, 152, "u", "invalid input syntax for type uuid: \"x\""),
-            (152, 153, "-", "The row has 1 value, but the first one has 3."),
+            (151, 152, "n", WHOLE),
+            (151, 152, "d", DATE),
+            (152, 153, "u", "invalid input syntax for type uuid: \"x\""),
+            (153, 154, "-", "The row has 1 value, but the first one has 3."),
         ];
-        assert_eq!(problems.rows, 2);
+        assert_eq!(problems.rows, 3);
         assert_eq!(listed(&problems)[..3], expected[..3]);
-        assert_eq!(listed(&problems)[3].0, 152);
+        assert_eq!(listed(&problems)[3].0, 153);
         assert_eq!(names(&client).await, Vec::<String>::new());
         request["skipInvalid"] = json!(true);
         let done: Outcome = import(&db, request, &file).await.unwrap();
-        assert_eq!((done.read, done.inserted, &done.invalid), (153, 151, &problems));
+        assert_eq!((done.read, done.inserted, &done.invalid), (154, 151, &problems));
         assert_eq!(texts(&client, "select count(*) from t").await, ["(151)"]);
     })
     .await;
 }
 
-/// A type, values that it would change with the message for each, and values that are fine.
-type Case = (&'static str, &'static [(&'static str, &'static str)], &'static [&'static str]);
+const WHOLE: &str = "Whole numbers must be written like 1234 here and fit into 64 bits, or import \
+                     the column as numeric.";
+const BIGINT: &str = "Whole numbers must be written like 1234 here, without zeros or a plus sign \
+                      at the start, or import the column as text.";
+const NUMERIC: &str = "Numbers must be written like 1234.5 here, without zeros or a plus sign at \
+                       the start, or import the column as text.";
+const DATE: &str = "Dates must be written like 2024-01-31 here, or import the column as text.";
+const HAS_TIME: &str = "This value has a time, so import the column as timestamp or text.";
+const HAS_BOTH: &str =
+    "This value has a time and a time zone, so import the column as timestamptz or text.";
+const TIMESTAMP: &str = "Times must be written like 2024-01-31 10:30:00 here, with at most six \
+                         decimals, or import the column as text.";
+const HAS_ZONE: &str = "This value has a time zone, so import the column as timestamptz or text.";
+const TIMESTAMPTZ: &str = "Times must be written like 2024-01-31 10:30:00+02 here, with at most \
+                           six decimals, or import the column as text.";
+const NO_ZONE: &str = "This value has no time zone, so import the column as timestamp or text.";
 
-/// The types come from the first rows. Postgres would read these later values, and drop a part.
+/// A type, values that it does not take with the message for each, and values that it takes with
+/// what Postgres then writes.
+type Case = (
+    &'static str,
+    &'static [(&'static str, &'static [&'static str])],
+    &'static [(&'static str, &'static str)],
+);
+
+const CASES: [Case; 5] = [
+    (
+        "bigint",
+        &[
+            (WHOLE, &["1.0", "1e3", "9223372036854775808"]),
+            (
+                BIGINT,
+                &[
+                    "007",
+                    "-01",
+                    " 00",
+                    "+49301234",
+                    "0x1F",
+                    "infinity",
+                    "0b1",
+                    "0o7",
+                    "12_34",
+                    "0_7",
+                    "x",
+                    "- 1",
+                ],
+            ),
+        ],
+        &[
+            ("0", "0"),
+            ("-10", "-10"),
+            (" 7 ", "7"),
+            ("-9223372036854775808", "-9223372036854775808"),
+        ],
+    ),
+    (
+        "numeric",
+        &[(
+            NUMERIC,
+            &["01.5", "+1.5", ".5", "5.", "0x1F", "1_000.5", "1e200000", "inf", "1,5", "$1", "x"],
+        )],
+        &[
+            ("7", "7"),
+            ("0.05", "0.05"),
+            ("-1.50", "-1.50"),
+            ("1e3", "1000"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-infinity", "-Infinity"),
+        ],
+    ),
+    (
+        "date",
+        &[
+            (
+                HAS_TIME,
+                &["2024-01-02 03:04", "2024-01-02 00:00:00.0000000", "2024-01-02T03:04:05 BC"],
+            ),
+            (HAS_BOTH, &["2024-01-02T03:04:05Z", "2024-01-02 03:04+02"]),
+            (
+                DATE,
+                &[
+                    "2/1/2024",
+                    "1/2/2024",
+                    "2/1/2024 10:30",
+                    "2024-1-2",
+                    "2024-1-2 10:30",
+                    "20240102",
+                    "20240102 10:30",
+                    "20240102T103000",
+                    "2024/01/02",
+                    "2024.01.02",
+                    "Jan 2 2024",
+                    "Jan 2 2024 10:30",
+                    "2024-02-30",
+                    "2024-01-02 24:00",
+                    "2024-01-02 03:04 PM",
+                    "2024-01-02 Tue",
+                    "J2451187",
+                    "today",
+                    "now",
+                    "yesterday",
+                    "tomorrow",
+                    "epoch",
+                    "NaN",
+                    "2024",
+                    "x",
+                ],
+            ),
+        ],
+        &[
+            ("2024-01-02", "2024-01-02"),
+            (" 2024-01-02 ", "2024-01-02"),
+            ("2024-01-02 BC", "2024-01-02 BC"),
+            ("0001-02-29 bc", "0001-02-29 BC"),
+            ("infinity", "infinity"),
+            ("-Infinity", "-infinity"),
+        ],
+    ),
+    (
+        "timestamp",
+        &[
+            (
+                HAS_ZONE,
+                &[
+                    "2024-01-02 03:04Z",
+                    "2024-01-02T03:04:05.123+02",
+                    "2024-01-02 03:04:05-02:30 BC",
+                ],
+            ),
+            (
+                TIMESTAMP,
+                &[
+                    "2024-1-2 03:04+05",
+                    "1/2/2024 03:04+05",
+                    "20240102T030405Z",
+                    "20240102T030405",
+                    "2024/01/02 03:04",
+                    "Jan 2 2024 03:04 PST",
+                    "2024-01-02 03:04 UTC",
+                    "2024-01-02 03:04 am BC",
+                    "2024-01-02t03:04",
+                    "2024-01-02, 03:04",
+                    "2024-01-02 03:04 PM",
+                    "2024-01-02 Tue 03:04",
+                    "2024-01-02 24:00:00",
+                    "2024-01-02 03:04:60",
+                    "2024-01-02 03:04:05.9999999",
+                    "now",
+                    "today",
+                    "x",
+                ],
+            ),
+        ],
+        &[
+            ("2024-01-02", "2024-01-02 00:00:00"),
+            ("2024-01-02 BC", "2024-01-02 00:00:00 BC"),
+            ("2024-01-02 03:04", "2024-01-02 03:04:00"),
+            ("2024-01-02T03:04:05.123456", "2024-01-02 03:04:05.123456"),
+            ("2024-01-02 03:04:05.1234560", "2024-01-02 03:04:05.123456"),
+            ("2024-01-02 03:04:05.000000000", "2024-01-02 03:04:05"),
+            ("2024-01-02 03:04:05.5 BC", "2024-01-02 03:04:05.5 BC"),
+            ("infinity", "infinity"),
+            ("-infinity", "-infinity"),
+        ],
+    ),
+    (
+        "timestamptz",
+        &[
+            (NO_ZONE, &["2024-01-02", "2024-01-02 03:04", "2024-01-02 BC"]),
+            (
+                TIMESTAMPTZ,
+                &[
+                    "2/1/2024 03:04+02",
+                    "20240102T030405Z",
+                    "2024-01-02 03:04 UTC",
+                    "2024-01-02 03:04 Europe/Berlin",
+                    "2024-01-02 03:04:05.9999999Z",
+                    "2024-01-02 03:04+16",
+                    "now",
+                    "x",
+                ],
+            ),
+        ],
+        &[
+            ("2024-01-02 03:04:05Z", "2024-01-02 03:04:05+00"),
+            ("2024-01-02T03:04:05.123456+02:30", "2024-01-02 00:34:05.123456+00"),
+            ("2024-01-02 03:04:05.0000000-0500", "2024-01-02 08:04:05+00"),
+            // The longest that is suggested.
+            (
+                "2024-01-02T03:04:05.123456000000000000000000000000+15:59",
+                "2024-01-01 11:05:05.123456+00",
+            ),
+            ("0044-03-15 12:00:00+00 BC", "0044-03-15 12:00:00+00 BC"),
+            ("infinity", "infinity"),
+        ],
+    ),
+];
+
+/// The types come from the first rows. How Postgres would read a later value that is written in
+/// another way depends on its settings and version, or a part is lost.
 #[tokio::test]
-async fn a_guessed_type_drops_nothing() {
+async fn a_new_table_takes_only_clear_values() {
     both(|db| async move {
         let client = db.client().await;
-        const ZEROS: &str = "The zeros at the start would be lost in a number.";
-        const PLUS: &str = "The plus sign would be lost in a number.";
-        const TIME: &str = "The time of day would be lost in a date.";
-        const ZONE: &str = "The time zone would be lost in a timestamp.";
-        let cases: [Case; 6] = [
-            (
-                "bigint",
-                &[("007", ZEROS), ("-01", ZEROS), (" 00", ZEROS), ("+49301234", PLUS)],
-                &["0", "-10", "100", " 7 "],
-            ),
-            (
-                "numeric",
-                &[("01.5", ZEROS), ("+1.5", PLUS)],
-                &["0", "0.05", "-0.5", "1e3", "NaN", "1.50"],
-            ),
-            (
-                "date",
-                &[
-                    ("2024-01-02 03:04", TIME),
-                    ("2024-01-02T03:04:05Z", TIME),
-                    ("2024-01-02 00:00:00.0000000", TIME),
-                    (" 2024-01-02 24:00:00", TIME),
-                ],
-                &["2024-01-02", " 2024-01-02 ", "2024-01-02 BC", "infinity", "20240102"],
-            ),
-            (
-                "timestamp",
-                &[
-                    ("2024-01-02 03:04Z", ZONE),
-                    ("2024-01-02T03:04:05.123+02", ZONE),
-                    ("2024-01-02 03:04:05-02:30", ZONE),
-                    ("2024-01-02 03:04:05 UTC", ZONE),
-                    ("2024-01-02 03:04 PM CET", ZONE),
-                ],
-                &["2024-01-02", "2024-01-02 03:04", "2024-01-02 03:04 pm", "2024-01-02T03:04:05"],
-            ),
-            ("timestamptz", &[], &["2024-01-02 03:04:05 UTC", "2024-01-02T03:04:05+02"]),
-            ("text", &[], &["007", "+1", "2024-01-02 03:04Z"]),
-        ];
-        for (kind, bad, good) in cases {
-            for format in ["csv", "jsonl"] {
-                let line = |text: &&str| match format {
-                    "csv" => format!("\"{text}\"\n"),
-                    _ => format!("{{\"a\":\"{text}\"}}\n"),
-                };
-                let texts = good.iter().copied().chain(bad.iter().map(|(text, _)| *text));
-                let head = if format == "csv" { "a\n" } else { "" };
-                let file = head.to_owned() + &texts.map(|text| line(&text)).collect::<String>();
-                let mut wanted = new(format, "t", &[("a", "a", kind)]);
-                wanted["skipInvalid"] = json!(true);
-                let done = import(&db, wanted, &file).await.unwrap();
-                let found: Vec<(u64, &str)> = listed(&done.invalid)
-                    .into_iter()
-                    .map(|(row, _, column, message)| {
-                        assert_eq!(column, "a");
-                        (row, message)
-                    })
-                    .collect();
-                let rows = good.len() as u64 + 1..;
-                let expected: Vec<(u64, &str)> =
-                    rows.zip(bad.iter().map(|(_, message)| *message)).collect();
-                assert_eq!(found, expected, "{kind} from {format}");
-                assert_eq!(done.inserted, good.len() as u64, "{kind}");
+        client.batch_execute("set datestyle = 'ISO'; set timezone = 'UTC'").await.unwrap();
+        for (style, zone) in [("SQL, DMY", "Asia/Kolkata"), ("Postgres, MDY", "UTC")] {
+            let name = &db.config.database;
+            let settings = format!(
+                "alter database {name} set datestyle = '{style}';
+                 alter database {name} set timezone = '{zone}'"
+            );
+            client.batch_execute(&settings).await.unwrap();
+            for (kind, bad, good) in CASES {
+                for format in ["csv", "jsonl"] {
+                    let line = |text: &str| match format {
+                        "csv" => format!("\"{text}\"\n"),
+                        _ => format!("{{\"a\":\"{text}\"}}\n"),
+                    };
+                    let bad: Vec<(&str, &str)> = bad
+                        .iter()
+                        .flat_map(|(message, texts)| texts.iter().map(|text| (*text, *message)))
+                        .collect();
+                    let texts = good.iter().chain(&bad).map(|(text, _)| line(text));
+                    let head = if format == "csv" { "a\n" } else { "" };
+                    let file = head.to_owned() + &texts.collect::<String>();
+                    let mut wanted = new(format, "t", &[("a", "a", kind)]);
+                    wanted["skipInvalid"] = json!(true);
+                    let done = import(&db, wanted, &file).await.unwrap();
+                    let found: Vec<(u64, &str, &str)> = listed(&done.invalid)
+                        .into_iter()
+                        .map(|(row, _, column, message)| (row, column, message))
+                        .collect();
+                    let rows = good.len() as u64 + 1..;
+                    let expected: Vec<(u64, &str, &str)> =
+                        rows.zip(&bad).map(|(row, (_, message))| (row, "a", *message)).collect();
+                    assert_eq!(found, expected, "{kind} from {format}");
+                    let written = client.query("select a::text from t", &[]).await.unwrap();
+                    let written: Vec<&str> = written.iter().map(|row| row.get(0)).collect();
+                    let expected: Vec<&str> = good.iter().map(|(_, written)| *written).collect();
+                    assert_eq!(written, expected, "{kind} from {format}");
+                    client.batch_execute("drop table t").await.unwrap();
+                }
+            }
+        }
 
-                // In a table that was there before, somebody chose the type.
-                let done = import(&db, request(format, "t", &[("a", "a")]), &file).await.unwrap();
-                assert_eq!(done.inserted, (good.len() + bad.len()) as u64, "{kind}");
+        // The other types take what Postgres takes, and so does every type of a table that exists.
+        let kinds = [("b", "b", "boolean"), ("j", "j", "jsonb"), ("t", "t", "text")];
+        let file = "b,j,t\nyes, 1 ,007\n1,\"\"\"2/1/2024\"\"\",now\n";
+        assert_eq!(import(&db, new("csv", "u", &kinds), file).await.unwrap().inserted, 2);
+        client.batch_execute("create table old(n bigint, d date, s timestamp)").await.unwrap();
+        let file = "n,d,s\n007,2/1/2024 10:30,2024-01-02 03:04:05.9999999Z\n";
+        let done = import(&db, same("csv", "old", &["n", "d", "s"]), file).await.unwrap();
+        assert_eq!(done.inserted, 1);
+        // Numbers of a JSON file are written in the same ways.
+        let wanted = new("jsonl", "v", &[("a", "a", "date")]);
+        let problems = invalid(import(&db, wanted, "{\"a\":20240102}\n{\"a\":true}").await);
+        assert_eq!(listed(&problems), [(1, 1, "a", DATE), (2, 2, "a", DATE)]);
+    })
+    .await;
+}
+
+/// Whatever two rows lead to a type, an import with that type takes both.
+#[tokio::test]
+async fn a_suggested_type_takes_its_own_rows() {
+    both(|db| async move {
+        let client = db.client().await;
+        let texts: Vec<&str> = CASES
+            .iter()
+            .flat_map(|(_, bad, good)| {
+                let bad = bad.iter().flat_map(|(_, texts)| texts.iter().copied());
+                bad.chain(good.iter().map(|(text, _)| *text))
+            })
+            .collect();
+        for format in ["csv", "jsonl"] {
+            let mut suggested: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+            for (n, one) in texts.iter().enumerate() {
+                for other in &texts[n..] {
+                    let mut detector = Detector::new(format == "jsonl");
+                    detector.add(&Cell::Text((*one).into()));
+                    detector.add(&Cell::Text((*other).into()));
+                    let kind = json!(detector.kind()).as_str().unwrap().to_owned();
+                    suggested.entry(kind).or_default().extend([*one, *other]);
+                }
+            }
+            // Texts of a JSON file are no numbers.
+            assert_eq!(suggested.len(), if format == "csv" { 6 } else { 4 });
+            for (kind, texts) in suggested {
+                let (head, line): (&str, fn(&str) -> String) = match format {
+                    "csv" => ("a\n", |text| format!("\"{text}\"\n")),
+                    _ => ("", |text| format!("{}\n", json!({ "a": text }))),
+                };
+                let file = texts.iter().fold(head.to_owned(), |file, text| file + &line(text));
+                let done = import(&db, new(format, "t", &[("a", "a", &kind)]), &file).await;
+                assert_eq!(done.unwrap().inserted, texts.len() as u64, "{kind}");
                 client.batch_execute("drop table t").await.unwrap();
             }
         }
+    })
+    .await;
+}
+
+/// The preview marks each cell, so no mistake may hide another one.
+#[tokio::test]
+async fn every_mistake_of_a_row_is_listed() {
+    both(|db| async move {
+        let columns = [("n", "n", "bigint"), ("d", "d", "date"), ("s", "s", "timestamp")];
+        let file = "s,d,n\nx,x,x\n2024-01-02,2024-01-02,1\nx,2024-01-02,x\n";
+        let problems = invalid(import(&db, new("csv", "t", &columns), file).await);
+        assert_eq!(problems.rows, 2);
+        let expected = [
+            (1, 2, "s", TIMESTAMP),
+            (1, 2, "d", DATE),
+            (1, 2, "n", BIGINT),
+            (3, 4, "s", TIMESTAMP),
+            (3, 4, "n", BIGINT),
+        ];
+        assert_eq!(listed(&problems), expected);
+
+        // Also when there are more than an import lists.
+        let (app, id) = connected(&db).await;
+        let ask = async |columns: usize| {
+            let names: Vec<String> = (1..=columns).map(|n| format!("c{n}")).collect();
+            let kinds: Vec<_> = names.iter().map(|name| (&**name, &**name, "bigint")).collect();
+            let file = names.join(",") + &format!("\n{}", vec!["x"; columns].join(",")).repeat(100);
+            let wanted = new("csv", "t", &kinds);
+            let into = json!({
+                "schema": "public", "table": "t", "create": true, "columns": wanted["columns"],
+            });
+            let body = json!({
+                "format": wanted["format"], "text": file, "last": true, "into": into,
+            });
+            let path = format!("/api/connections/{id}/imports/preview");
+            let answer = app.post(&path, body).await.ok().json();
+            (answer["warnings"].as_array().unwrap().len(), answer["reason"].clone())
+        };
+        assert_eq!(ask(100).await, (10_000, Value::Null));
+        let many = "More than 10,000 values do not fit. The first ones are shown.";
+        assert_eq!(ask(101).await, (10_000, json!(many)));
     })
     .await;
 }
@@ -886,10 +1254,7 @@ async fn a_preview_of_a_new_table() {
                 (w["row"].as_u64().unwrap(), text("column"), text("message"))
             })
             .collect();
-        let expected = [
-            (2, "d", "The time of day would be lost in a date."),
-            (3, "n", "The zeros at the start would be lost in a number."),
-        ];
+        let expected = [(2, "n", BIGINT), (2, "d", HAS_TIME), (3, "n", BIGINT)];
         assert_eq!(found, expected);
         // The import says the same.
         let problems = invalid(import(&db, wanted.clone(), file).await);

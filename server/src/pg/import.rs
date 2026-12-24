@@ -19,7 +19,7 @@ pub use existing::{Affected, Existing};
 pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
-    catalog::{self, Object},
+    catalog::{self, Object, TableMeta},
     connect::{ConnConfig, Connected},
     edit::{self, quote},
     event::{FailKind, PgFail},
@@ -117,10 +117,10 @@ pub struct Problems {
 }
 
 impl Problems {
-    /// Adds a row with one mistake.
-    fn add(&mut self, row: u64, line: u64, column: Option<&str>, message: &str) {
+    /// Adds a row with its mistakes, each with the name of its column. Keeps at most `limit`.
+    fn add(&mut self, row: u64, line: u64, mistakes: &[(Option<&str>, String)], limit: usize) {
         self.rows += 1;
-        if self.first.len() < MAX_PROBLEMS {
+        for (column, message) in mistakes.iter().take(limit.saturating_sub(self.first.len())) {
             let column = column.map(shorten);
             self.first.push(Problem { row, line, column, message: shorten(message) });
         }
@@ -526,10 +526,8 @@ impl Import {
             && let Some(c) = named_character(&fail.message)
         {
             fail.message = format!(
-                "This database cannot store the character \"{}\" (U+{:04X}), so nothing was \
-                 imported. ({})",
-                c.escape_debug(),
-                u32::from(c),
+                "This database cannot store the character {}, so nothing was imported. ({})",
+                shown(c),
                 fail.message
             );
         }
@@ -555,6 +553,31 @@ fn named_character(message: &str) -> Option<char> {
     let byte = |word: &str| u8::from_str_radix(word.strip_prefix("0x")?, 16).ok();
     let bytes: Vec<u8> = message.split_whitespace().filter_map(byte).collect();
     std::str::from_utf8(&bytes).ok()?.chars().next()
+}
+
+fn shown(c: char) -> String {
+    format!("\"{}\" (U+{:04X})", c.escape_debug(), u32::from(c))
+}
+
+/// Says which of these names the encoding of the database cannot store, when Postgres said that
+/// about one.
+fn strange_name<'a>(fail: &PgFail, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let message = fail.is(&SqlState::UNTRANSLATABLE_CHARACTER).then_some(&fail.message)?;
+    let character = named_character(message)?;
+    let name = shorten(names.into_iter().find(|name| name.contains(character))?);
+    Some(format!(
+        "The name \"{name}\" has the character {}, which this database cannot store.",
+        shown(character)
+    ))
+}
+
+/// Finds a table that exists.
+async fn find_table(client: &Client, schema: &str, table: &str) -> Result<TableMeta, ImportFail> {
+    let found = catalog::table_meta(client, schema, table).await;
+    found.map_err(|fail| match strange_name(&fail, [schema, table]) {
+        Some(message) => ImportFail::Refused(message),
+        None => fail.into(),
+    })
 }
 
 /// Says which table was meant when somebody else keeps it locked.
@@ -715,7 +738,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
 }
 
 async fn describe_existing(client: &Client, request: &Request) -> Result<Described, ImportFail> {
-    let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
+    let meta = find_table(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
         return Err(ImportFail::Refused(no_table(meta.kind)));
     }
@@ -893,13 +916,15 @@ async fn begin_unlimited(client: &Client, begin: &str) -> Result<(), tokio_postg
 }
 
 /// Opens the transaction of the import with the statement `begin`, and makes its temporary table.
+/// Default privileges can take the rights on it away, but its owner can always have them back.
 async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFail> {
     begin_unlimited(client, begin).await?;
     let right =
         "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
     let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));
     let create = "CREATE TEMPORARY TABLE rustgres_import
-                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP";
+                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP;
+                  GRANT ALL ON pg_temp.rustgres_import TO CURRENT_USER";
     client.batch_execute(create).await.map_err(|e| {
         let mut fail = PgFail::from(e);
         if !allowed && fail.is(&SqlState::INSUFFICIENT_PRIVILEGE) {
@@ -954,8 +979,8 @@ struct Target {
     unrounded: Option<&'static str>,
     /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
     required: bool,
-    /// The type of a new column. It was suggested for the first rows, so it must lose nothing of
-    /// a later one.
+    /// The type of a new column. It was suggested for the first rows, so later ones have to be
+    /// written in the same way.
     guessed: Option<Kind>,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
@@ -986,12 +1011,7 @@ impl Target {
 
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
-        if let (Some(kind), Value::Text(text)) = (self.guessed, &value)
-            && let Some(loss) = kind.loss(text)
-        {
-            return Err(loss.into());
-        }
-        Ok(Some(match (value, self.list) {
+        let text = match (value, self.list) {
             (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
                 let mut out = String::new();
@@ -1004,7 +1024,11 @@ impl Target {
             // An array that was written as a text, as Postgres does.
             (Value::Text(text), Some(_)) => text,
             (value, _) => self.plain(value),
-        }))
+        };
+        match self.guessed.and_then(|kind| kind.refuses(&text)) {
+            Some(message) => Err(message.into()),
+            None => Ok(Some(text)),
+        }
     }
 
     fn plain(&self, value: Value) -> String {
@@ -1077,7 +1101,7 @@ struct Rows {
     unexpected: Vec<(usize, Unexpected)>,
     read: u64,
     problems: Problems,
-    /// How many mistakes the check of the values lists.
+    /// How many mistakes are listed.
     limit: usize,
 }
 
@@ -1093,8 +1117,11 @@ impl Rows {
         self.read = number;
         let mut values = match values {
             Ok(values) => values,
-            Err(message) => return self.problems.add(number, line, None, &message),
+            Err(message) => {
+                return self.problems.add(number, line, &[(None, message)], self.limit);
+            }
         };
+        let mut mistakes = Vec::new();
         let mut texts = Vec::with_capacity(self.targets.len());
         for (n, target) in (1..).zip(&self.targets) {
             // Nothing else needs the value.
@@ -1106,16 +1133,23 @@ impl Rows {
                     false => "and updating would clear it. Write null to do that.",
                 };
                 let message = format!("The row has no \"{}\", {why}", shorten(&target.from));
-                return self.problems.add(number, line, Some(&target.from), &message);
+                mistakes.push((target.place, (Some(&*target.from), message)));
+                continue;
             }
             match target.text(value) {
                 // A name that is left out is NULL.
                 Ok(None) => {}
                 Ok(Some(text)) => texts.push((n, text)),
                 Err(message) => {
-                    return self.problems.add(number, line, Some(&target.from), &message);
+                    mistakes.push((target.place, (Some(&*target.from), message)));
                 }
             }
+        }
+        if !mistakes.is_empty() {
+            // In the order of the file, as the check lists them.
+            mistakes.sort_by_key(|(place, _)| *place);
+            let mistakes: Vec<_> = mistakes.into_iter().map(|(_, mistake)| mistake).collect();
+            return self.problems.add(number, line, &mistakes, self.limit);
         }
         lines.add(number, line, texts);
         for (place, unexpected) in &mut self.unexpected {

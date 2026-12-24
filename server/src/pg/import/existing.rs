@@ -698,7 +698,8 @@ impl Import {
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
             let message = format!("The same key is in line {first}.");
             let column = names.join(", ");
-            problems.add(number.unsigned_abs(), line.unsigned_abs(), Some(&column), &message);
+            let mistake = (Some(&*column), message);
+            problems.add(number.unsigned_abs(), line.unsigned_abs(), &[mistake], MAX_PROBLEMS);
         }
         match found.first() {
             Some(row) => {

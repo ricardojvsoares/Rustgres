@@ -182,21 +182,31 @@ other ones of the nine. All allow NULL, and there is no key and no default:
 - Refused at the beginning: a name that a table, view, sequence, index or type of
   the schema has; a schema that belongs to Postgres or in which the role may not
   create tables; a name that is empty or longer than 63 bytes, which Postgres would
-  cut; and one that every table has already, such as `ctid`.
+  cut, or that the encoding of the database cannot store; and one that every table
+  has already, such as `ctid`.
 - When somebody else takes the name while the file is sent, nothing is written. It
   is never `CREATE TABLE IF NOT EXISTS`, which would add to the table of somebody
   else.
-- The types come from the first 100 rows. A later value that does not fit is an
-  invalid row, and so is one of which Postgres would drop a part: zeros at the
-  start or a plus sign for a number, the time of day for `date`, the zone for
-  `timestamp`. In a table that exists somebody chose the type, so there the import
-  does what an `INSERT` does. A name that appears twice inside a JSON value is lost
-  in `jsonb` either way, and a time without a zone is taken in the time zone of the
-  role when the column is a `timestamptz`.
+- The types come from the first 100 rows. For numbers, dates and times a later value
+  must be written in a way that would have led to the same type, or to one that fits
+  into it, such as a whole number in a `numeric` or a date in a `timestamp`. The same
+  code decides both, so a suggestion never refuses the rows that it comes from.
+  Anything else is an invalid row, also when Postgres could read it. What it makes of
+  `1/2/2024` depends on `DateStyle`, of `0x1F` on the version, and of `today` on the
+  day. Of others it drops a part: zeros at the start or a plus sign, the time of day
+  for `date`, the zone for `timestamp`, and more than six decimals of a second. These
+  are fine, because they always mean the same: spaces around the value, `infinity`,
+  `NaN` for `numeric`, `BC` after a date or time, and more decimals that are zeros.
+- `boolean`, `uuid`, `jsonb` and `text` take what Postgres takes. A name that appears
+  twice inside a JSON value is therefore lost in `jsonb`.
+- In a table that exists somebody chose the type, so there the import does what an
+  `INSERT` does.
 - A file without valid rows leaves an empty table.
 - Default privileges, a default tablespace and event triggers work as for any
   `CREATE TABLE`. What they forbid is known only at the end. When an event trigger
-  changes one of the chosen columns, nothing is written.
+  changes one of the chosen columns, nothing is written. The same when the role may not
+  insert into its own new table. On the temporary table of an import it gives itself
+  the rights back.
 - The preview gives its warnings without creating the table. When the name cannot be
   used, the reason comes with them.
 
