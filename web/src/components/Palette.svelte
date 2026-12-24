@@ -5,6 +5,7 @@
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
   import { commands, shortcutText } from "../lib/commands";
+  import { closing } from "../lib/dialog";
   import { openPast } from "../lib/run.svelte";
   import { tabs } from "../lib/tabs.svelte";
 
@@ -24,7 +25,6 @@
   const uid = $props.id();
   let dialog: HTMLDialogElement;
   let list: HTMLUListElement;
-  let chosen = false;
   let q = $state("");
   let active = $state(0);
   let loaded = $state.raw<Item[] | null>(null);
@@ -98,13 +98,12 @@
     }));
   }
 
+  const { close, events } = closing(() => dialog, () => (app.palette = null));
+
   function choose(item: Item | undefined) {
     if (!item || item.disabled) return;
-    // The close event comes later, when the command may have opened another list.
-    chosen = true;
     // Close first, so that the focus is back before the command moves it.
-    app.palette = null;
-    dialog.close();
+    close();
     item.choose();
   }
 
@@ -122,8 +121,8 @@
 <dialog
   bind:this={dialog}
   aria-label={labels[mode]}
-  onclose={() => chosen || (app.palette = null)}
-  onclick={(event) => event.target === dialog && dialog.close()}
+  {...events}
+  onclick={(event) => event.target === dialog && close()}
 >
   <input
     type="text"

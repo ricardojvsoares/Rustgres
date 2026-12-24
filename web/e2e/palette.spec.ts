@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { justBeforeClosed } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const options = (page: Page) => page.getByRole("listbox").getByRole("option");
@@ -29,6 +30,29 @@ test("commands are found, run and left with the keyboard", async ({ workspace: p
   await page.keyboard.press("Control+k");
   await page.keyboard.type("zzz");
   await expect(page.getByText("No matches")).toBeVisible();
+});
+
+test("the palette opens again right after it was closed", async ({ workspace: page }) => {
+  await editor(page).fill("select 1");
+  await page.keyboard.press("Control+k");
+  const search = page.getByRole("combobox", { name: "Search commands" });
+  await expect(search).toBeFocused();
+  await justBeforeClosed(page.getByRole("dialog", { name: "Search commands" }), { code: "KeyK", ctrlKey: true });
+  await page.keyboard.press("Escape");
+  await expect(search).toBeFocused();
+  await page.keyboard.type("new");
+  await expect(search).toHaveValue("new");
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveCount(0);
+  await expect(editor(page)).toBeFocused();
+  await expect(editor(page)).toHaveText("select 1");
+});
+
+test("the palette can be chosen in the palette", async ({ workspace: page }) => {
+  await command(page, "Search commands");
+  const search = page.getByRole("combobox", { name: "Search commands" });
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("");
 });
 
 test("every shortcut is listed", async ({ workspace: page }) => {

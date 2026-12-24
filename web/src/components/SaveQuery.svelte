@@ -1,6 +1,7 @@
 <script lang="ts">
   import { errorText } from "../lib/api";
   import { app } from "../lib/app.svelte";
+  import { closing } from "../lib/dialog";
   import { saved, type Draft } from "../lib/saved.svelte";
   import { tabs } from "../lib/tabs.svelte";
 
@@ -14,6 +15,8 @@
   let dialog: HTMLDialogElement;
   let name: HTMLInputElement;
 
+  const { close, events } = closing(() => dialog, () => (saved.draft = null));
+
   $effect(() => {
     dialog.showModal();
     name.select();
@@ -25,7 +28,7 @@
     busy = true;
     try {
       await saved.store({ ...fields, id: asNew ? undefined : fields.id }, tabs.active);
-      dialog.close();
+      close();
     } catch (e) {
       failure = errorText(e);
     } finally {
@@ -34,7 +37,7 @@
   }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="save-title" onclose={() => (saved.draft = null)}>
+<dialog bind:this={dialog} aria-labelledby="save-title" {...events}>
   <form
     novalidate
     onsubmit={(event) => {
@@ -69,7 +72,7 @@
     <label class="choice"><input type="checkbox" bind:checked={fields.favorite} />Favourite</label>
     {#if failure}<p class="error" role="alert">{failure}</p>{/if}
     <div class="actions">
-      <button type="button" onclick={() => dialog.close()}>Cancel</button>
+      <button type="button" onclick={close}>Cancel</button>
       {#if fields.id !== undefined}<button type="button" disabled={busy} onclick={() => store(true)}>Save as new</button>{/if}
       <button class="primary" disabled={busy}>Save</button>
     </div>

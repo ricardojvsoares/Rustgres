@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app, setTheme, type Category, type Theme } from "../lib/app.svelte";
   import { shortcuts, shortcutText } from "../lib/commands";
+  import { closing } from "../lib/dialog";
   import type { IconName } from "../lib/icons";
   import { resetLayout } from "../lib/layout.svelte";
   import { DEFAULTS, FONT_SIZES, isValid, NULL_LENGTH, type Preferences } from "../lib/options";
@@ -10,6 +11,7 @@
 
   const uid = $props.id();
   let dialog: HTMLDialogElement;
+  const { close, events } = closing(() => dialog, () => (app.settings = null));
   $effect(() => dialog.showModal());
 
   const CATEGORIES: { value: Category; label: string; icon: IconName }[] = [
@@ -51,7 +53,7 @@
 
   function edit(id: string) {
     const connection = app.connections.find((c) => c.id === id)!;
-    dialog.close();
+    close();
     app.form = connection;
   }
 </script>
@@ -125,7 +127,7 @@
   </fieldset>
 {/snippet}
 
-<dialog bind:this={dialog} aria-label="Settings" onclose={() => (app.settings = null)} onclick={(event) => event.target === dialog && dialog.close()}>
+<dialog bind:this={dialog} aria-label="Settings" {...events} onclick={(event) => event.target === dialog && close()}>
   <div class="box">
     <nav>
       <h2>Settings</h2>
@@ -136,7 +138,7 @@
     <div class="panel" role="tabpanel" aria-label={CATEGORIES.find((c) => c.value === category)!.label}>
       <header>
         <h2>{CATEGORIES.find((c) => c.value === category)!.label}</h2>
-        <button class="icon" aria-label="Close" title="Close (Esc)" onclick={() => dialog.close()}><Icon name="close" /></button>
+        <button class="icon" aria-label="Close" title="Close (Esc)" onclick={close}><Icon name="close" /></button>
       </header>
       <!-- Focusable, so that the keyboard can scroll it. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

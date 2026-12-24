@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { button, cell, editor, menuItem } from "./helpers";
+import { button, cell, editor, justBeforeClosed, menuItem } from "./helpers";
 
 const list = (page: Page) => page.getByRole("region", { name: "Saved queries" });
 const dialog = (page: Page) => page.getByRole("dialog");
@@ -31,6 +31,19 @@ test("queries are saved, found, opened and run", async ({ workspace: page }) => 
   await menuItem(page, "Run").click();
   await expect(cell(page, "revenue")).toBeVisible();
   await page.reload();
+  await expect(list(page).getByRole("listitem")).toHaveCount(2);
+});
+
+test("a shortcut works right after a query was saved", async ({ workspace: page }) => {
+  await editor(page).fill("select 'first'");
+  await page.keyboard.press("Control+s");
+  await dialog(page).getByLabel("Name").fill("First");
+  await justBeforeClosed(dialog(page), { code: "KeyN", altKey: true });
+  await dialog(page).getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  // Without a new tab, this would replace the first query.
+  await save(page, "select 'second'", "Second");
+  await page.getByRole("tab", { name: "Saved" }).click();
   await expect(list(page).getByRole("listitem")).toHaveCount(2);
 });
 

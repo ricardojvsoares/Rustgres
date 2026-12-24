@@ -1,5 +1,5 @@
 import { expect, login, test } from "./fixtures";
-import { button, cell, cells, editor, run, saved, setting, status } from "./helpers";
+import { button, cell, cells, editor, justBeforeClosed, run, saved, setting, status } from "./helpers";
 
 test("editor choices take effect at once and after a reload", async ({ workspace: page }) => {
   await editor(page).fill("select 1");
@@ -21,6 +21,15 @@ test("editor choices take effect at once and after a reload", async ({ workspace
   await page.keyboard.press("Tab");
   await page.keyboard.type("x");
   expect(await editor(page).textContent()).toBe("    x");
+});
+
+test("a shortcut works right after Settings were closed", async ({ workspace: page }) => {
+  await page.keyboard.press("Control+,");
+  const dialog = page.getByRole("dialog", { name: "Settings" });
+  await expect(dialog).toBeVisible();
+  await justBeforeClosed(dialog, { code: "KeyN", altKey: true });
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tab", { name: "query2" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("completion can wait until it is asked for", async ({ workspace: page }) => {

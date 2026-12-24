@@ -62,7 +62,12 @@ undoes all of it.
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.
 `store/upgrade.rs` brings older files up to date in one transaction.
-`store/crypto.rs` encrypts database passwords.
+`store/crypto.rs` encrypts database passwords and the device cookie.
+
+**Logging in.** `http/auth.rs` slows down wrong passwords. A login also sets a
+long-lived cookie, `rustgres_device`, that shows the browser has logged in
+before and gives no access. Failures with it are counted per device, and all
+others together, so a stranger cannot lock out a known browser.
 
 **Errors.** Every failure is `{"error": {"code", "message", "pg"}}`. `pg` holds
 what Postgres said, as received.

@@ -368,7 +368,7 @@ export class Tab {
   /** Runs `script`. `base` is where it starts in the editor, or null when it did not come from there. */
   async run(script: string, base: number | null = null, options = runOptions()) {
     if (this.running || !script.trim()) return;
-    await this.execute("run", { script, options }, base);
+    await this.execute("run", { script, options }, base === null ? null : { sql: script, base });
   }
 
   /** Loads a table's rows. */
@@ -376,7 +376,12 @@ export class Tab {
     if (!this.running) await this.execute("table", table, null);
   }
 
-  private async execute(action: "run" | "table", body: object, base: number | null) {
+  /** Marks where a statement is wrong, unless the text there was changed since it was sent. */
+  private markError(error: PgFail, sql: string, base: number) {
+    if (error.position !== null && this.sql.startsWith(sql, base)) this.errorAt = base + error.position;
+  }
+
+  private async execute(action: "run" | "table", body: object, sent: { sql: string; base: number } | null) {
     if (tabs.active === this && this.isEditor && !layout.results) setLayout({ results: true });
     this.running = true;
     this.cancelled = false;
@@ -396,7 +401,7 @@ export class Tab {
       const text = this.explained(error);
       this.failure = { kind: "error", text, error };
       this.messages.push(this.failure);
-      if (error.position !== null && base !== null) this.errorAt = base + error.position;
+      if (sent) this.markError(error, sent.sql, sent.base);
       this.pane = "messages";
     };
     try {
@@ -530,7 +535,7 @@ export class Tab {
       const error = e instanceof ApiFail ? e.pg : null;
       this.failure = { kind: "error", text: error ? this.explained(error) : errorText(e), error: error ?? undefined };
       this.messages.push(this.failure);
-      if (error && error.position !== null) this.errorAt = base + error.position;
+      if (error) this.markError(error, statement, base);
       this.pane = "messages";
     } finally {
       this.running = false;

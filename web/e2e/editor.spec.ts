@@ -47,11 +47,34 @@ test("marks the error where it is", async ({ workspace: page }) => {
   await expect(page.getByRole("alert")).toContainText('column "nope" does not exist');
   await expect(page.getByRole("alert")).toContainText("42703");
   await page.keyboard.press("Control+End");
+  // The mark of the first run stays until the second one starts.
+  const reply = page.waitForResponse((r) => r.url().endsWith("/run"));
   await page.keyboard.press("Control+Enter");
+  await (await reply).finished();
   await expect(page.locator(".cm-sql-error")).toHaveText("nope");
   await editor(page).press("x");
   await expect(page.locator(".cm-sql-error")).toHaveCount(0);
 });
+
+for (const [name, keys] of [["running", "Control+Shift+Enter"], ["explaining", "Alt+e"]] as const) {
+  test(`${name} marks no other text when the statement was changed meanwhile`, async ({ workspace: page }) => {
+    let answer = () => {};
+    const edited = new Promise<void>((done) => (answer = done));
+    await page.route(/\/(run|explain)$/, async (route) => {
+      await edited;
+      await route.continue();
+    });
+    await editor(page).fill("select nope");
+    const asked = page.waitForRequest(/\/(run|explain)$/);
+    await page.keyboard.press(keys);
+    await asked;
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.type("-- a note, ");
+    answer();
+    await expect(page.getByRole("alert")).toContainText('column "nope" does not exist');
+    await expect(page.locator(".cm-sql-error")).toHaveCount(0);
+  });
+}
 
 test("Escape cancels a running query", async ({ workspace: page }) => {
   await runAll(page, "select pg_sleep(30)");

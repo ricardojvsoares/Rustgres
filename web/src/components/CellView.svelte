@@ -1,5 +1,6 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
+  import { closing } from "../lib/dialog";
   import { copyText } from "../lib/grid/text";
   import Icon from "./Icon.svelte";
 
@@ -9,11 +10,12 @@
     value: string | null;
     /** Set when only the start of the value is available. */
     incomplete?: boolean;
-    close: () => void;
+    closed: () => void;
   }
-  let { column, typeName, value, incomplete = false, close }: Props = $props();
+  let { column, typeName, value, incomplete = false, closed }: Props = $props();
 
   let dialog: HTMLDialogElement;
+  const { close, events } = closing(() => dialog, () => closed());
   let formatted = $state(true);
   const isJson = $derived(typeName === "json" || typeName === "jsonb");
   const pretty = $derived.by(() => {
@@ -29,7 +31,7 @@
   $effect(() => dialog.showModal());
 </script>
 
-<dialog bind:this={dialog} aria-label="Value of {column}" onclose={close}>
+<dialog bind:this={dialog} aria-label="Value of {column}" {...events}>
   <header>
     <h2>{column}</h2>
     <span class="muted">{typeName} · {value === null ? "NULL" : `${bytes.toLocaleString("en")} bytes`}</span>
@@ -38,7 +40,7 @@
       <label><input type="checkbox" bind:checked={formatted} /> Format</label>
     {/if}
     <button onclick={() => report(copyText(value ?? ""))}>Copy</button>
-    <button class="icon" aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
+    <button class="icon" aria-label="Close" onclick={close}><Icon name="close" /></button>
   </header>
   {#if incomplete}<p class="note">Only the start of this value is available.</p>{/if}
   <!-- Focusable, so that the keyboard can scroll it. -->

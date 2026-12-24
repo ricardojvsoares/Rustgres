@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { expect } from "./fixtures";
 
 export const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
@@ -34,3 +34,13 @@ export async function setting(page: Page, category: string, change: (dialog: Ret
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
 }
+
+/**
+ * Presses a shortcut after a dialog was closed, but before the page is told so. The browser does that
+ * a little later, and keys can come first.
+ */
+export const justBeforeClosed = (dialog: Locator, keys: { code: string; altKey?: boolean; ctrlKey?: boolean }) =>
+  dialog.evaluate((element, keys) => {
+    const press = () => window.dispatchEvent(new KeyboardEvent("keydown", keys));
+    element.addEventListener("close", press, { capture: true, once: true });
+  }, keys);

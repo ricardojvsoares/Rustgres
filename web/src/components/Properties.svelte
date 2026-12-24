@@ -2,11 +2,13 @@
   import { api, errorText } from "../lib/api";
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
+  import { closing } from "../lib/dialog";
   import Icon from "./Icon.svelte";
 
   let { of }: { of: CatalogObject | { schema: string } } = $props();
 
   let dialog: HTMLDialogElement;
+  const { close, events } = closing(() => dialog, () => (app.properties = null));
   let error = $state<string>();
   let facts = $state.raw<[string, string][]>();
 
@@ -73,11 +75,11 @@
   });
 </script>
 
-<dialog bind:this={dialog} aria-label="Properties of {name}" onclose={() => (app.properties = null)} onclick={(event) => event.target === dialog && dialog.close()}>
+<dialog bind:this={dialog} aria-label="Properties of {name}" {...events} onclick={(event) => event.target === dialog && close()}>
   <div class="box">
     <header>
       <div><h2>{name}</h2><p class="muted">{object ? object.kind : "schema"}</p></div>
-      <button class="icon" aria-label="Close" onclick={() => dialog.close()}><Icon name="close" /></button>
+      <button class="icon" aria-label="Close" onclick={close}><Icon name="close" /></button>
     </header>
     {#if error}
       <p class="error" role="alert">{error}</p>

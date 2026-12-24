@@ -1,16 +1,19 @@
 <script lang="ts">
+  import { closing } from "../lib/dialog";
+
   interface Props {
     all: { oid: number; name: string }[];
     chosen: number[];
     done: (list: number[]) => void;
-    close: () => void;
+    closed: () => void;
   }
-  let { all, chosen, done, close }: Props = $props();
+  let { all, chosen, done, closed }: Props = $props();
 
   /** As on the server. More cannot be read at once, and would take long to lay out. */
   const MOST = 60;
 
   let dialog: HTMLDialogElement;
+  const { close, events } = closing(() => dialog, () => closed());
   let q = $state("");
   // svelte-ignore state_referenced_locally
   let picked = $state(chosen);
@@ -19,7 +22,7 @@
   $effect(() => dialog.showModal());
 </script>
 
-<dialog bind:this={dialog} aria-label="Tables in the diagram" onclose={close}>
+<dialog bind:this={dialog} aria-label="Tables in the diagram" {...events}>
   <form
     onsubmit={(event) => {
       event.preventDefault();
@@ -41,7 +44,7 @@
       {/each}
     </div>
     <div class="actions">
-      <button type="button" onclick={() => dialog.close()}>Cancel</button>
+      <button type="button" onclick={close}>Cancel</button>
       <button class="primary" disabled={!picked.length || picked.length > MOST}>Show {picked.length} {picked.length === 1 ? "table" : "tables"}</button>
     </div>
   </form>

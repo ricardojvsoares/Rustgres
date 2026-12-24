@@ -43,4 +43,8 @@ to deal with them:
 - The SSL modes `prefer` and `require` do not check the server's certificate.
   Use `verify-full` for that.
 - Browsers share cookies between all ports of one host. Other programs that
-  serve pages on your `localhost` can receive the Rustgres session cookie.
+  serve pages on your `localhost` can receive the Rustgres session cookie. The
+  same holds for the cookie `rustgres_device`, which only shows that a browser
+  has logged in before. It does not log anybody in.
+- Anyone who can reach the port can make a browser that has never logged in wait,
+  by sending wrong passwords.

@@ -292,7 +292,7 @@
 </section>
 
 {#if choosing}
-  <DiagramTables {all} chosen={chosen.length ? chosen : (tables ?? []).map((table) => table.oid)} done={choose} close={() => (choosing = false)} />
+  <DiagramTables {all} chosen={chosen.length ? chosen : (tables ?? []).map((table) => table.oid)} done={choose} closed={() => (choosing = false)} />
 {/if}
 
 <style>

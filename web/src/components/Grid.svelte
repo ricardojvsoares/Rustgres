@@ -607,7 +607,7 @@
   >
 {/snippet}
 
-{#if opened}<CellView {...opened} close={closeValue} />{/if}
+{#if opened}<CellView {...opened} closed={closeValue} />{/if}
 
 <style>
   .wrap { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }

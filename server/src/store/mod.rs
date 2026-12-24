@@ -7,7 +7,7 @@ mod history;
 mod saved;
 mod upgrade;
 
-use crypto::Cipher;
+pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 pub use saved::{NewSavedQuery, SavedQuery};
@@ -134,6 +134,10 @@ impl Store {
         )?;
         upgrade::run(&mut db)?;
         Ok(Store { db: Mutex::new(db), cipher: Cipher::new(key) })
+    }
+
+    pub(crate) fn cipher(&self) -> Cipher {
+        self.cipher.clone()
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
