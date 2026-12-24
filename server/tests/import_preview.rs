@@ -150,10 +150,11 @@ async fn a_preview_warns_about_null_and_decimals() {
         let names = ["a", "b", "c", "d", "e", "f", "g", "i"];
         let request = same("csv", "t", &names);
         let file = "a,b,c,d,e,f,g,i\n\
-                    1,1.5,12.34,1,\"{1,2.50}\",1.23456,{1.10},100\n\
-                    ,,12.345,1.005,\"{1.119,2,NULL}\",1,\"{{1},{2.555}}\",149\n\
+                    1,1.25,12.345,1.005,\"{1.119,2,NULL}\",1,\"{{1},{2.555}}\",149\n\
+                    ,,12.345,1.005,,,,\n\
                     ,1.25,12.3400,1.23,,,,\n\
-                    1,,x,1.234,,,,\n";
+                    1,,x,1.234,,,,\n\
+                    1,1.5,12.34,1,\"{1,2.50}\",1.23456,{1.10},100\n";
         let answer = preview(&app, &id, &request, file).await;
         assert_eq!(answer["reason"], Value::Null);
         let expected = [
@@ -165,22 +166,27 @@ async fn a_preview_warns_about_null_and_decimals() {
         ];
         assert_eq!(warnings(&answer, "invalid"), expected);
         let expected = [
-            (2, "c", "Will be rounded to 12.35."),
-            (2, "d", "Will be rounded to 1.01."),
-            (2, "e", "Will be rounded to {1.12,2.00,NULL}."),
-            (2, "g", "Will be rounded to {{1.00},{2.56}}."),
-            (2, "i", "Will be rounded to 100."),
-            (3, "b", "Will be rounded to 1.3."),
+            (1, "b", "Will be rounded to 1.3."),
+            (1, "c", "Will be rounded to 12.35."),
+            (1, "d", "Will be rounded to 1.01."),
+            (1, "e", "Will be rounded to {1.12,2.00,NULL}."),
+            (1, "g", "Will be rounded to {{1.00},{2.56}}."),
+            (1, "i", "Will be rounded to 100."),
         ];
-        // The import would stop at row 4 or skip it.
+        // The import would stop at the other rows or skip them.
         assert_eq!(warnings(&answer, "changed"), expected);
 
         // A name that is missing is NULL too, and numbers of JSON are as they were written.
-        let request = same("jsonl", "t", &["a", "c"]);
-        let file = "{\"a\":1,\"c\":1.005}\n{\"c\":1}\n{\"a\":null}\n";
+        let request = same("jsonl", "t", &["a", "b", "c"]);
+        let file = "{\"a\":1,\"b\":1,\"c\":1.005}\n{\"b\":1,\"c\":1}\n{\"a\":null,\"b\":1}\n";
         let answer = preview(&app, &id, &request, file).await;
         assert_eq!(warnings(&answer, "invalid"), [(2, "a", NO_NULL), (3, "a", NO_NULL)]);
         assert_eq!(warnings(&answer, "changed"), [(1, "c", "Will be rounded to 1.01.")]);
+
+        // The import would refuse this before it reads a row.
+        let answer = preview(&app, &id, &same("csv", "t", &["a"]), "a\n1\n").await;
+        let reason = "Every new row needs a value for the column b, but none was chosen.";
+        assert_eq!((&answer["reason"], &answer["warnings"]), (&json!(reason), &json!([])));
 
         // A trigger can set a value before Postgres looks for NULL, but not before it reads one.
         let trigger = "create function f() returns trigger language plpgsql

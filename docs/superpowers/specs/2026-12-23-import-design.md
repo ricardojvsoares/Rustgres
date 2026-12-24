@@ -163,8 +163,7 @@ request that names none of them appends.
   new. The number of updated rows then includes them.
 
 The preview sends its rows the same way and undoes that. It marks the values that
-the import would refuse, also NULL in a column that does not allow it, and the
-numbers that would be rounded. It locks the table only for a moment, as a reader
+the import would refuse, and the numbers that would be rounded in the other rows. It locks the table only for a moment, as a reader
 does, and gives up after 10 seconds. The rows are shown even then.
 
 - Postgres rounds a number with more decimals than its column keeps, and does not
@@ -176,6 +175,12 @@ does, and gives up after 10 seconds. The rows are shown even then.
   Postgres also cuts such texts deeper inside a value, and there it is not
   detected: in the fields of a composite type, in an array whose elements are a
   domain over an array, and in a range over `name`.
+- NULL in a column that does not allow it is an invalid value. When a trigger or a
+  rule can still change the row, only Postgres knows, and its error stops the
+  import. A domain that refuses NULL always counts.
+- A column that every new row needs must be chosen, whatever happens to existing
+  rows. It is one that does not allow NULL and that no default, trigger or rule
+  can fill. The import says so before the file is sent.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.

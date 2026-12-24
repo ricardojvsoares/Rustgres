@@ -1,5 +1,7 @@
 //! Finds the values that do not fit their columns, before any of them is written.
 //!
+//! A NULL is a mistake where the column or its type does not allow it.
+//!
 //! Each value is read by the same function that will read it for the table, and with the same
 //! length or precision. For a few types Postgres shortens a text without an error, so there the
 //! result is also compared with the text.
@@ -15,6 +17,7 @@ use crate::{
 use tokio_postgres::{Client, error::SqlState};
 
 const SAVEPOINT: &str = "rustgres_check";
+const NO_NULL: &str = "This column does not allow NULL.";
 
 /// The columns to check, with their names in the temporary table.
 pub(super) type Columns<'a> = [(String, &'a Target)];
@@ -30,10 +33,28 @@ pub(super) struct Check {
 }
 
 impl Check {
+    /// A check that finds NULL too. The columns are the ones of `messages`.
+    fn new(columns: &Columns, invalid: Vec<String>, messages: Vec<String>) -> Check {
+        let empty = columns.iter().filter_map(refused_null);
+        let message = |(column, message): (&(String, &Target), String)| match refused_null(column) {
+            Some(empty) => format!("CASE WHEN {empty} THEN '{NO_NULL}' ELSE {message} END"),
+            None => message,
+        };
+        Check {
+            values: texts("i.data", columns),
+            invalid: empty.chain(invalid).collect::<Vec<_>>().join(" OR "),
+            messages: columns.iter().zip(messages).map(message).collect(),
+        }
+    }
+
     /// Asks Postgres 16 or later.
     fn quick(columns: &Columns) -> Check {
         let (mut invalid, mut messages) = (Vec::new(), Vec::new());
         for (column, target) in columns {
+            if takes_anything(target) {
+                messages.push("NULL".into());
+                continue;
+            }
             let text = format!("t.{column}");
             let name = literal(&target.exact_type);
             let valid = format!("pg_catalog.pg_input_is_valid({text}, {name})");
@@ -49,34 +70,35 @@ impl Check {
                 too_long(target)
             ));
         }
-        let values = texts("i.data", columns);
-        Check { values, invalid: invalid.join(" OR "), messages }
+        Check::new(columns, invalid, messages)
     }
 
     /// Calls the functions that `slow_functions` creates.
     fn slow(columns: &Columns) -> Check {
-        let message =
-            |(column, _): &(String, _)| format!("pg_temp.rustgres_check_{column}(t.{column})");
+        let message = |(column, target): &(String, &Target)| match takes_anything(target) {
+            true => "NULL".to_owned(),
+            false => format!("pg_temp.rustgres_check_{column}(t.{column})"),
+        };
         let messages: Vec<String> = columns.iter().map(message).collect();
-        let any: Vec<String> = messages.iter().map(|m| format!("{m} IS NOT NULL")).collect();
+        let any = messages.iter().filter(|message| *message != "NULL");
+        let any: Vec<String> = any.map(|message| format!("{message} IS NOT NULL")).collect();
         let short = match cut_texts(columns) {
             Some((from, short)) => format!("(SELECT {short} FROM {from})"),
             None => "false".into(),
         };
-        Check {
-            values: texts("i.data", columns),
-            // The first condition is about `i` alone, so Postgres looks at single values only in
-            // the rows that it finds.
-            //
-            // A NULL that a domain refuses makes a row fail, but is no mistake in a value. The
-            // INSERT reports it.
-            invalid: format!(
-                "CASE WHEN {READ} IS NULL THEN {short} ELSE true END AND ({})",
-                any.join(" OR ")
-            ),
-            messages,
-        }
+        // The first condition is about `i` alone, so Postgres looks at single values only in the
+        // rows that it finds. A NULL that a domain refuses is found there, but not among them.
+        let invalid = format!(
+            "(CASE WHEN {READ} IS NULL THEN {short} ELSE true END AND ({}))",
+            any.join(" OR ")
+        );
+        Check::new(columns, vec![invalid], messages)
     }
+}
+
+/// Finds a NULL that a column does not allow. Nothing when it allows them.
+fn refused_null((column, target): &(String, &Target)) -> Option<String> {
+    target.required.then(|| format!("t.{column} IS NULL"))
 }
 
 /// The type for a whole row.
@@ -178,6 +200,9 @@ pub(super) fn texts(data: &str, columns: &Columns) -> String {
 ///
 /// Both are compared as Postgres writes them, because an array can be written in more than one way.
 fn is_shortened(text: &str, target: &Target) -> Option<String> {
+    if takes_anything(target) {
+        return None;
+    }
     let kind = &target.exact_type;
     // Nobody can replace the cast from a text to one of these types or to a domain, and it is
     // quick. The cast to an array of domains can be replaced.
@@ -201,30 +226,36 @@ fn too_long(target: &Target) -> String {
     literal(&format!("value too long for type {}", target.type_name))
 }
 
-fn takes_anything(type_name: &str) -> bool {
-    matches!(type_name, "text" | "character varying")
+/// Whether every text is a value of the type.
+fn takes_anything(target: &Target) -> bool {
+    matches!(&*target.type_name, "text" | "character varying")
 }
 
 impl Import {
-    /// Adds the values that Postgres cannot read to the problems of the file. `quick` says whether
-    /// this Postgres has functions for that, and `skip` whether to take out the rows with them.
+    /// Adds the values that do not fit to the problems of the file. `types` reads a NULL as each
+    /// type, `quick` says whether this Postgres has functions for the check, and `skip` whether to
+    /// take out the invalid rows.
     pub(super) async fn check(
         &self,
         client: &Client,
         rows: &mut Rows,
+        types: &str,
         quick: bool,
         skip: bool,
     ) -> Result<(), ImportFail> {
+        self.ask_about_null(client, &mut rows.targets, types).await?;
         let columns = (1..).zip(&rows.targets).map(|(n, target)| (format!("c{n}"), target));
         let mut columns: Vec<(String, &Target)> =
-            columns.filter(|(_, target)| !takes_anything(&target.type_name)).collect();
+            columns.filter(|(_, target)| target.required || !takes_anything(target)).collect();
         if columns.is_empty() {
             return Ok(());
         }
         // The mistakes of one row are listed in the order of the file.
         columns.sort_by_key(|(_, target)| target.place);
+        let mut read = columns.clone();
+        read.retain(|(_, target)| !takes_anything(target));
         let mut found = None;
-        if quick {
+        if quick || read.is_empty() {
             // Some types raise an error instead of giving an answer.
             let check = Check::quick(&columns);
             let work = self.find(client, &columns, &check);
@@ -234,9 +265,9 @@ impl Import {
             Some(found) => found,
             None => {
                 // This needs the right to use each type, which an INSERT does not.
-                let sql = row_type(&columns);
+                let sql = row_type(&read);
                 let typed = self.attempt(client, self.step(client.batch_execute(&sql))).await?;
-                let functions = slow_functions(&columns, typed.is_some());
+                let functions = slow_functions(&read, typed.is_some());
                 self.step(client.batch_execute(&functions)).await.map_err(explain)?;
                 if self.all_fit(client, &columns).await? {
                     return Ok(());
@@ -257,6 +288,24 @@ impl Import {
         problems.first.extend(first);
         problems.first.sort_by_key(|problem| problem.row);
         problems.first.truncate(MAX_PROBLEMS);
+        Ok(())
+    }
+
+    /// Finds out which types refuse NULL, as a domain can.
+    async fn ask_about_null(
+        &self,
+        client: &Client,
+        targets: &mut [Target],
+        types: &str,
+    ) -> Result<(), ImportFail> {
+        if self.attempt(client, self.step(client.batch_execute(types))).await?.is_some() {
+            return Ok(());
+        }
+        for target in targets.iter_mut().filter(|target| !target.required) {
+            let sql = format!("SELECT NULL::{}", target.exact_type);
+            let read = self.attempt(client, self.step(client.batch_execute(&sql))).await?;
+            target.required = read.is_none();
+        }
         Ok(())
     }
 
@@ -283,7 +332,13 @@ impl Import {
     /// this is much faster.
     async fn all_fit(&self, client: &Client, columns: &Columns<'_>) -> Result<bool, ImportFail> {
         let mut wrong = vec![format!("{STAGE} AS i WHERE {READ} IS NOT NULL")];
-        // This would fail for a row that cannot be read, so it comes second.
+        let empty: Vec<String> = columns.iter().filter_map(refused_null).collect();
+        if !empty.is_empty() {
+            let texts = texts("i.data", columns);
+            let empty = empty.join(" OR ");
+            wrong.push(format!("{STAGE} AS i CROSS JOIN LATERAL {texts} WHERE {empty}"));
+        }
+        // This would fail for a row that cannot be read, so it comes last.
         wrong.extend(
             cut_texts(columns).map(|(from, short)| {
                 format!("{STAGE} AS i CROSS JOIN LATERAL {from} WHERE {short}")

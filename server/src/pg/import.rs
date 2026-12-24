@@ -326,7 +326,7 @@ impl Import {
             rows.check_names()?;
         }
         self.keep_table(&client, &layout).await?;
-        self.check(&client, &mut rows, quick, skip).await?;
+        self.check(&client, &mut rows, &layout.types, quick, skip).await?;
         if rows.problems.rows > 0 && !skip {
             return Err(ImportFail::Invalid(rows.problems));
         }
@@ -665,15 +665,17 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     }
     let shapes = shapes(client, meta.oid).await?;
     let state = State::read(client, meta.oid).await?;
-    let chosen = request.columns.iter().map(|column| column.to.as_str());
+    let chosen: Vec<&str> = request.columns.iter().map(|column| column.to.as_str()).collect();
     // New in Postgres 16.
     let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
                IS NOT NULL";
     let quick = client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0));
     let typed = !matches!(request.format, Format::Csv(_));
-    // A trigger can still set a value.
+    // A trigger can still set a value, and a rule can do anything with a row.
     let required = |column: &Mapped| {
-        !state.skips_new && edit::find(&meta, &column.to).is_ok_and(|found| !found.nullable)
+        !state.skips_new
+            && !state.has_insert_rule
+            && edit::find(&meta, &column.to).is_ok_and(|found| !found.nullable)
     };
     let target = |column: &Mapped| {
         let shape = shapes.iter().find(|shape| shape.column == column.to);
@@ -713,7 +715,12 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     if !layout.agrees() {
         return Err(ImportFail::Refused(CHANGED.into()));
     }
-    request.existing.check(&chosen.collect::<Vec<_>>(), &state).map_err(ImportFail::Refused)?;
+    request.existing.check(&chosen, &state).map_err(ImportFail::Refused)?;
+    if let Some(name) = state.needed.iter().find(|name| !chosen.contains(&name.as_str())) {
+        let message =
+            format!("Every new row needs a value for the column {name}, but none was chosen.");
+        return Err(ImportFail::Refused(message));
+    }
     client.batch_execute("COMMIT").await?;
     Ok(Described { meta, layout, state, targets, quick })
 }
@@ -872,7 +879,7 @@ struct Target {
     unlimited: Option<&'static str>,
     /// The type that keeps every number as it is, when this type is made of numbers.
     unrounded: Option<&'static str>,
-    /// Whether NULL is refused for sure.
+    /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
     required: bool,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,

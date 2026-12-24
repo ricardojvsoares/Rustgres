@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{running, until},
+    app::{connected, running, until},
     both,
     importing::*,
 };
@@ -1300,13 +1300,9 @@ async fn skipped_rows_do_not_count_as_repeated() {
 async fn a_constraint_stops_it_even_so() {
     both(|db| async move {
         let client = db.client().await;
-        client.batch_execute("create domain filled as int not null").await.unwrap();
-        for (columns, value, state) in [
-            ("a int not null", "", "23502"),
-            ("a filled", "", "23502"),
-            ("a int check (a < 10)", "10", "23514"),
-            ("a int unique", "1", "23505"),
-        ] {
+        for (columns, value, state) in
+            [("a int check (a < 10)", "10", "23514"), ("a int unique", "1", "23505")]
+        {
             let create = format!("drop table if exists t; create table t(b int, {columns})");
             client.batch_execute(&create).await.unwrap();
             let file = format!("b,a\n1,1\nx,2\n1,{value}\n");
@@ -1315,6 +1311,147 @@ async fn a_constraint_stops_it_even_so() {
             assert_eq!(fail.sqlstate.as_deref(), Some(state), "{columns}");
             assert_eq!(texts(&client, "select * from t").await, Vec::<String>::new());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_null_that_a_column_refuses_is_an_invalid_value() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(RAISING).await.unwrap();
+        client.batch_execute("create domain filled as int not null").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let null = "This column does not allow NULL.";
+        let number = "invalid input syntax for type integer: \"x\"";
+        // The last value makes Postgres 19 give up the quick way.
+        for (kind, more) in [("int", None), ("lucky", Some((5, 6, "x", "unlucky")))] {
+            let create = format!(
+                "drop table if exists t; create table t(id int, n text not null, d filled, x {kind})"
+            );
+            client.batch_execute(&create).await.unwrap();
+            let file = "id,n,d,x\n1,a,1,1\n2,,1,1\n3,b,,x\nx,,,1\n5,c,1,13\n";
+            let mut expected = vec![
+                (2, 3, "n", null),
+                (3, 4, "d", null),
+                (3, 4, "x", number),
+                (4, 5, "id", number),
+                (4, 5, "n", null),
+                (4, 5, "d", null),
+            ];
+            expected.extend(more);
+            let request = same("csv", "t", &["id", "n", "d", "x"]);
+            let problems = invalid(import(&db, request.clone(), file).await);
+            assert_eq!(listed(&problems), expected, "{kind}");
+            let bad = 3 + more.iter().len() as u64;
+            assert_eq!(problems.rows, bad);
+            let done = import(&db, skipping(request.clone()), file).await.unwrap();
+            assert_eq!((done.inserted, done.invalid), (5 - bad, problems));
+
+            // Also when nothing else is wrong.
+            let alone = invalid(import(&db, request.clone(), "id,n,d,x\n2,,1,1\n").await);
+            assert_eq!(listed(&alone), [(1, 2, "n", null)], "{kind}");
+
+            // The preview says the same.
+            let body = json!({
+                "format": { "type": "csv" }, "text": file, "last": true,
+                "into": { "schema": "public", "table": "t", "columns": request["columns"] },
+            });
+            let path = format!("/api/connections/{id}/imports/preview");
+            let answer = app.post(&path, body).await.ok().json();
+            let warnings = expected.iter().map(|(row, _, column, message)| {
+                json!({ "row": row, "column": column, "kind": "invalid", "message": message })
+            });
+            assert_eq!(answer["warnings"], warnings.collect::<Value>(), "{kind}");
+        }
+
+        // Texts need no function, so a role without PL/pgSQL can import them.
+        let texts_only = "create table s(a text not null, b varchar);
+                          revoke usage on language plpgsql from public";
+        client.batch_execute(texts_only).await.unwrap();
+        let limited = role(&db, &client, "grant insert on s to ROLE").await;
+        let request = same("csv", "s", &["a", "b"]);
+        let problems = invalid(import(&limited, request, "a,b\nx,\n,x\n").await);
+        assert_eq!(listed(&problems), [(2, 3, "a", null)]);
+        drop_role(&client, &limited).await;
+        client.batch_execute("grant usage on language plpgsql to public").await.unwrap();
+
+        // A trigger can fill the column, and a rule can send the row elsewhere.
+        for change in [
+            "create function fill() returns trigger language plpgsql
+                 as $$ begin new.a = 'filled'; return new; end $$;
+             create trigger fill before insert on s for each row execute function fill()",
+            "drop trigger fill on s; truncate s;
+             create table log(a text);
+             create rule r as on insert to s do instead insert into log values ('filled')",
+        ] {
+            client.batch_execute(change).await.unwrap();
+            let done = import(&db, same("csv", "s", &["a", "b"]), "a,b\n,x\n").await;
+            assert_eq!(done.unwrap(), outcome(1), "{change}");
+        }
+    })
+    .await;
+}
+
+/// Every new row would fail, so nobody has to send the file first.
+#[tokio::test]
+async fn a_needed_column_that_is_not_chosen_is_named() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create domain filled as int not null; create domain nested as filled;
+                 create domain counted as int not null default 5;
+                 create table t(id int primary key, a int not null, b int not null default 1,
+                                c int generated always as identity, d counted, e filled, f int,
+                                g nested, h int generated by default as identity,
+                                i int not null generated always as (1) stored, j counted not null);
+                 create function fill() returns trigger language plpgsql
+                     as $$ begin new.id = 7; new.a = 7; return new; end $$",
+            )
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let required = async || -> Vec<String> {
+            let path = format!("/api/connections/{id}/imports/target?schema=public&table=t");
+            let target = app.get(&path).await.ok().json();
+            let columns = target["columns"].as_array().unwrap().iter();
+            let required = columns.filter(|column| column["required"] == true);
+            required.map(|column| column["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let needs = |name: &str| {
+            format!("Every new row needs a value for the column {name}, but none was chosen.")
+        };
+        let all = ["id", "a", "e", "g"];
+        assert_eq!(required().await, all);
+        for missing in all {
+            let chosen: Vec<&str> = all.into_iter().filter(|name| *name != missing).collect();
+            for request in [same("csv", "t", &chosen), replace("t", &chosen)] {
+                assert_eq!(refused(begin(&db, request).await), needs(missing));
+            }
+        }
+        for update in [true, false] {
+            let request = matching("t", &["id", "a", "e"], &["id"], update);
+            assert_eq!(refused(begin(&db, request).await), needs("g"));
+        }
+        let done = import(&db, same("csv", "t", &all), "id,a,e,g\n1,2,3,4\n").await;
+        assert_eq!(done.unwrap(), outcome(1));
+
+        // A trigger comes too late for a domain, because the row cannot even be made.
+        let trigger = "create trigger fill before insert on t for each row execute function fill()";
+        client.batch_execute(trigger).await.unwrap();
+        assert_eq!(required().await, ["e", "g"]);
+        assert_eq!(refused(begin(&db, same("csv", "t", &["e"])).await), needs("g"));
+        let done = import(&db, same("csv", "t", &["e", "g"]), "e,g\n3,4\n").await;
+        assert_eq!(done.unwrap(), outcome(1));
+        client.batch_execute("alter table t disable trigger fill").await.unwrap();
+        assert_eq!(required().await, all);
+
+        // What a rule does with a row is its own matter.
+        let rule = "create rule r as on insert to t do instead nothing";
+        client.batch_execute(rule).await.unwrap();
+        assert_eq!(required().await, Vec::<String>::new());
+        begin(&db, same("csv", "t", &["f"])).await.unwrap();
     })
     .await;
 }

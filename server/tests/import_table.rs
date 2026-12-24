@@ -301,12 +301,15 @@ async fn unexpected_names_are_reported() {
         wanted["seen"] = json!(["a", "left out"]);
         let import = begin(&db, wanted).await.unwrap();
         import.part(0, b"{\"a\":1,\"left out\":1}\n{\"a\":2,\"new\":1}\n").await.unwrap();
-        import.part(1, b"{\"new\":null,\"a\":3}\n{\"late\":[],\"new\":\"\"}\n").await.unwrap();
+        import
+            .part(1, b"{\"new\":null,\"a\":3}\n{\"late\":[],\"new\":\"\"}\n{\"late\":1}\n")
+            .await
+            .unwrap();
         let unexpected = |name: &str, rows| Unexpected { name: name.into(), rows };
         let outcome = import.finish(2).await.unwrap();
-        assert_eq!(outcome.unexpected, [unexpected("new", 2), unexpected("late", 1)]);
-        assert_eq!((outcome.read, outcome.inserted), (4, 4));
-        assert_eq!(texts(&client, "select * from t").await, ["(1)", "(2)", "(3)", "()"]);
+        assert_eq!(outcome.unexpected, [unexpected("new", 2), unexpected("late", 2)]);
+        assert_eq!((outcome.read, outcome.inserted), (5, 5));
+        assert_eq!(texts(&client, "select * from t").await, ["(1)", "(2)", "(3)", "()", "()"]);
     })
     .await;
 }
@@ -775,7 +778,6 @@ async fn a_constraint_undoes_everything() {
                 "create table parent(id int primary key); insert into parent values (1);
                  create table u(id int unique); insert into u values (3);
                  create table f(id int references parent);
-                 create table n(id int not null);
                  create table d(id int references parent deferrable initially deferred)",
             )
             .await
@@ -798,12 +800,6 @@ async fn a_constraint_undoes_everything() {
                 "f",
                 "insert or update on table \"f\" violates foreign key constraint \"f_id_fkey\"",
                 "Key (id)=(2) is not present in table \"parent\".",
-                "",
-            ),
-            (
-                "n",
-                "null value in column \"id\" of relation \"n\" violates not-null constraint",
-                "Failing row contains (null).",
                 "",
             ),
             (

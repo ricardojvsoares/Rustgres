@@ -92,12 +92,7 @@ impl Import {
             format!("DELETE FROM {STAGE} AS i WHERE i.\"row\" OPERATOR(pg_catalog.>) {rows}");
         self.step(client.batch_execute(&rest)).await?;
 
-        let empty = self.empty(&client, &read.targets, &layout.types).await?;
-        let refused = match &empty {
-            Some(check) => self.find(&client, &columns(&read.targets), check).await?.1,
-            None => Vec::new(),
-        };
-        self.check(&client, &mut read, quick, true).await?;
+        self.check(&client, &mut read, &layout.types, quick, true).await?;
         // The values of the other rows can be read. In an invalid row nothing would be rounded.
         let columns = columns(&read.targets);
         let changed = match rounded(&columns) {
@@ -116,48 +111,11 @@ impl Import {
             }
         };
         let invalid = read.problems.first.into_iter().filter(|problem| problem.row <= rows);
-        let invalid = invalid.chain(refused).filter_map(warning(Kind::Invalid));
+        let invalid = invalid.filter_map(warning(Kind::Invalid));
         let changed = changed.into_iter().filter_map(warning(Kind::Changed));
         let mut warnings: Vec<_> = invalid.chain(changed).collect();
         warnings.sort_by_key(|(place, warning)| (warning.row, *place));
         Ok(warnings.into_iter().map(|(_, warning)| warning).collect())
-    }
-
-    /// How to find a NULL in a column that does not allow it. Nothing when every column does.
-    /// `types` reads a NULL as each type.
-    async fn empty(
-        &self,
-        client: &Client,
-        targets: &[Target],
-        types: &str,
-    ) -> Result<Option<Check>, ImportFail> {
-        let all = self.attempt(client, self.step(client.batch_execute(types))).await?;
-        let mut refusing = Vec::new();
-        for (column, target) in columns(targets) {
-            let mut refuses = target.required;
-            if !refuses && all.is_none() {
-                // One of the domains refuses it.
-                let sql = format!("SELECT NULL::{}", target.exact_type);
-                let read = self.attempt(client, self.step(client.batch_execute(&sql))).await?;
-                refuses = read.is_none();
-            }
-            refusing.push(match refuses {
-                true => format!("t.{column} IS NULL"),
-                false => "false".to_owned(),
-            });
-        }
-        if refusing.iter().all(|condition| condition == "false") {
-            return Ok(None);
-        }
-        let message = "This column does not allow NULL.";
-        Ok(Some(Check {
-            values: texts("i.data", &columns(targets)),
-            invalid: refusing.join(" OR "),
-            messages: refusing
-                .iter()
-                .map(|condition| format!("CASE WHEN {condition} THEN '{message}' END"))
-                .collect(),
-        }))
     }
 }
 
@@ -234,10 +192,7 @@ pub async fn target(
         None
     };
     let column = |column: ColumnMeta| Column {
-        required: column.writable
-            && !column.nullable
-            && column.default.is_none()
-            && !column.identity,
+        required: state.needed.contains(&column.name),
         name: column.name,
         type_name: column.type_name,
         writable: column.writable,

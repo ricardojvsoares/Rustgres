@@ -178,7 +178,7 @@ pub(super) struct State {
     /// Whether other tables inherit from it. Their rows are not its own.
     has_heirs: bool,
     /// Whether a rule can send new rows elsewhere.
-    has_insert_rule: bool,
+    pub(super) has_insert_rule: bool,
     /// Whether a partition is on another server, which commits first and knows no locks of ours.
     has_foreign_part: bool,
     /// Whether a trigger can skip or change a new row.
@@ -190,6 +190,8 @@ pub(super) struct State {
     /// The columns that the role may not change.
     fixed: Vec<String>,
     pub(super) keys: Vec<Key>,
+    /// The columns that every new row needs a value for, because nothing else can fill them.
+    pub(super) needed: Vec<String>,
     /// The other tables whose rows change when all rows of this one are deleted.
     pub(super) affects: Vec<Affected>,
 }
@@ -213,6 +215,26 @@ impl State {
                          AND NOT pg_catalog.has_column_privilege(attrelid, attnum, '{right}'))"
             )
         };
+        let insert_rule = "EXISTS (SELECT FROM pg_catalog.pg_rewrite
+                                   WHERE ev_class = c.oid AND ev_type = '3')";
+        // A row whose domain refuses NULL cannot even be made, so a trigger comes too late.
+        let needed = format!(
+            "ARRAY(SELECT a.attname::text
+                   FROM pg_catalog.pg_attribute a
+                   JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+                   WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                     AND NOT a.atthasdef AND a.attidentity = '' AND t.typdefault IS NULL
+                     AND NOT {insert_rule}
+                     AND ((a.attnotnull AND NOT {})
+                          OR EXISTS (WITH RECURSIVE base AS (
+                                         SELECT t.typbasetype AS next, t.typnotnull AS filled
+                                         UNION ALL
+                                         SELECT b.typbasetype, b.typnotnull
+                                         FROM base JOIN pg_catalog.pg_type b ON b.oid = base.next)
+                                     SELECT FROM base WHERE filled))
+                   ORDER BY a.attnum)",
+            skips(7)
+        );
         let sql = format!(
             "SELECT pg_catalog.has_table_privilege(oid, 'DELETE'),
                     pg_catalog.has_any_column_privilege(oid, 'SELECT'),
@@ -223,10 +245,10 @@ impl State {
                     EXISTS (SELECT FROM pg_catalog.pg_rewrite
                             WHERE ev_class = c.oid AND ev_type IN ('2', '3')),
                     pg_catalog.has_any_column_privilege(oid, 'INSERT'),
-                    EXISTS (SELECT FROM pg_catalog.pg_rewrite
-                            WHERE ev_class = c.oid AND ev_type = '3'),
+                    {insert_rule},
                     EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid) p
-                            JOIN pg_catalog.pg_class f ON f.oid = p.relid AND f.relkind = 'f')
+                            JOIN pg_catalog.pg_class f ON f.oid = p.relid AND f.relkind = 'f'),
+                    {needed}
              FROM pg_catalog.pg_class c WHERE oid = $1",
             skips(7),
             skips(19),
@@ -253,6 +275,7 @@ impl State {
             unreadable: names(6),
             fixed: names(7),
             keys,
+            needed: names(12),
             affects: affected(client, table).await?,
         })
     }
