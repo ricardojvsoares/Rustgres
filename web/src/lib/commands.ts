@@ -50,6 +50,12 @@ export async function deleteConnection(connection: Connection | undefined = curr
   await refreshConnections();
 }
 
+/** Into the table on screen, if there is one. */
+function importFile() {
+  const object = tabs.active?.table && tabs.active.object;
+  tabs.openImport(object?.schema ?? (currentConnection()?.defaultSchema || "public"), object);
+}
+
 async function leave() {
   if (await tabs.leave()) await logOut();
 }
@@ -59,7 +65,7 @@ const COMMANDS: Command[] = [
   { id: "run-all", title: "Run everything", shortcut: "Ctrl+Shift+Enter", within: "editor", enabled: idle, run: () => runAll(query()!) },
   {
     id: "cancel", title: "Stop", shortcut: "Esc", within: "editor",
-    enabled: () => !!(tabs.active?.running || tabs.active?.exporting || tabs.active?.loading), run: () => report(tabs.active!.cancel()),
+    enabled: () => !!tabs.active?.canStop, run: () => report(tabs.active!.cancel()),
   },
   { id: "format", title: "Format SQL", shortcut: "Ctrl+Shift+F", enabled: () => !!query(), run: () => report(format(query()!)) },
   { id: "save-query", title: "Save query…", shortcut: "Ctrl+S", enabled: () => !!query()?.sql.trim(), run: () => report(saved.saveTab(query()!)) },
@@ -74,6 +80,7 @@ const COMMANDS: Command[] = [
     id: "diagram", title: "Diagram of the default schema", enabled: () => !!app.connectionId,
     run: () => tabs.openView({ kind: "diagram", schema: currentConnection()?.defaultSchema || "public" }),
   },
+  { id: "import", title: "Import a file…", enabled: () => !!app.connectionId && !app.form, run: importFile },
   { id: "explain", title: "Explain", shortcut: "Alt+E", enabled: idle, run: () => explain(false) },
   { id: "analyze", title: "Explain analyze", shortcut: "Alt+Shift+E", enabled: idle, run: () => explain(true) },
   { id: "commit", title: "Commit", enabled: () => tabs.active?.tx === "open" && !tabs.active.running, run: () => report(tabs.active!.run("commit")) },

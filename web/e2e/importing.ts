@@ -1,0 +1,64 @@
+import type { Page } from "@playwright/test";
+import { expect, type Backend } from "./fixtures";
+import { button, menuItem, treeItem } from "./helpers";
+
+/** What `GET …/imports/target` answers, read from the database by hand. */
+const TARGET = (schema: string, table: string) => `
+  with t as (select * from pg_class where relnamespace = '${schema}'::regnamespace and relname = '${table}')
+  select json_build_object(
+    'columns', (select json_agg(json_build_object(
+        'name', attname, 'typeName', format_type(atttypid, atttypmod),
+        'writable', attgenerated = '' and attidentity <> 'a',
+        'required', attnotnull and not atthasdef and attidentity = '') order by attnum)
+      from pg_attribute a, t where attrelid = t.oid and attnum > 0 and not attisdropped),
+    'keys', (select coalesce(json_agg(json_build_object('name', i.relname, 'primary', indisprimary, 'columns',
+        (select json_agg(attname order by n) from unnest(indkey) with ordinality k(num, n)
+          join pg_attribute on attrelid = indrelid and attnum = num and n <= indnkeyatts)) order by indisprimary desc), '[]')
+      from pg_index x join pg_class i on i.oid = indexrelid, t
+      where indrelid = t.oid and indisunique and indisvalid and indimmediate and indpred is null and indexprs is null),
+    'reason', (select case when relkind in ('r', 'p') then null else 'Rows cannot be imported into a view.' end from t))::text`;
+
+/** Whether the server has step 3 of importing. Then nothing is answered in its place. */
+export async function hasRowsStep(backend: Backend) {
+  const reply = await backend.api.get("/api/connections/none/imports/target?schema=a&table=b");
+  // This is what every unknown route says.
+  return (await reply.json()).error.message !== "Not found.";
+}
+
+/** Answers for the columns of a table while the server cannot. */
+export async function targets(page: Page, backend: Backend) {
+  if (await hasRowsStep(backend)) return;
+  await page.route("**/imports/target?*", async (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const [[text]] = (await backend.sql(TARGET(query.get("schema")!, query.get("table")!))) as [[string]];
+    await route.fulfill({ json: JSON.parse(text) });
+  });
+}
+
+export const screen = (page: Page) => page.getByRole("region", { name: "Import", exact: true });
+/** A choice above the preview. */
+export const field = (page: Page, name: string) => {
+  const [select, text, box] = (["combobox", "textbox", "checkbox"] as const).map((role) => screen(page).getByRole(role, { name, exact: true }));
+  return select!.or(text!).or(box!);
+};
+export const rows = (page: Page) => page.getByRole("table", { name: "First rows of the file" });
+export const target = (page: Page, column: string) => page.getByLabel(`Column for ${column}`, { exact: true });
+export const reviewButton = (page: Page) => button(page, "Review import");
+export const importButton = (page: Page) => button(page, "Import");
+
+/** Opens the import screen from the menu of a table. */
+export async function openImport(page: Page, table: string) {
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, table).click({ button: "right" });
+  await menuItem(page, "Import a file…").click();
+  await expect(screen(page)).toBeVisible();
+}
+
+export const give = (page: Page, name: string, content: string | Buffer) =>
+  screen(page).locator("input[type=file]").setInputFiles({ name, mimeType: "", buffer: Buffer.from(content) });
+
+/** How many imports the server holds open. Each has a connection with a transaction, and nothing else here has one. */
+export const openImports = (backend: Backend) =>
+  backend.sql(`select count(*) from pg_stat_activity
+    where datname = current_database() and pid <> pg_backend_pid() and xact_start is not null and backend_type = 'client backend'`)
+    .then(([row]) => Number(row![0]));

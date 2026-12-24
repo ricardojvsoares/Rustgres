@@ -7,7 +7,7 @@
 
   const color = $derived(currentConnection()?.color ?? "");
 
-  const VIEWS = { history: "history", statistics: "chart", diagram: "diagram" } as const;
+  const VIEWS = { history: "history", statistics: "chart", diagram: "diagram", import: "upload" } as const;
   const icon = (tab: Tab): IconName =>
     tab.view ? VIEWS[tab.view.kind] : tab.object ? (tab.object.kind.includes("view") ? "view" : tab.table ? "table" : "info") : "code";
 
@@ -56,7 +56,7 @@
         >
           <Icon name={icon(tab)} />
           <span class="title">{tab.title}</span>
-          {#if tab.running}<span class="running" title="Running"></span>{/if}
+          {#if tab.running || tab.importing?.busy}<span class="running" title="Running"></span>{/if}
         </button>
         <button class="icon" aria-label="Close {tab.title}" onclick={() => report(tabs.close(tab))}>
           <Icon name="close" />

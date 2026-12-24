@@ -73,6 +73,8 @@ export class Transfer {
   private now: Now = { saving: false, read: 0, rows: 0, waiting: false, stuck: false };
   private wake = () => {};
   private end?: Promise<End>;
+  /** Settles once the server was told that nothing more comes, or could not be told. */
+  forgotten: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly calls: Calls,
@@ -113,7 +115,7 @@ export class Transfer {
       this.stopped.signal.throwIfAborted();
     } catch (error) {
       // Without `finish` nothing is ever written, so there is no need to wait for the server.
-      void this.forget();
+      this.forgotten = this.forget();
       return this.stopped.signal.aborted ? { kind: "cancelled" } : { kind: "failed", error };
     }
     this.set({ saving: true });
@@ -180,7 +182,7 @@ export class Transfer {
         try {
           await this.pause(error, attempt, signal);
         } catch {
-          if (!this.stopped.signal.aborted) void this.forget();
+          if (!this.stopped.signal.aborted) this.forgotten = this.forget();
           return { kind: "failed", error };
         }
       }

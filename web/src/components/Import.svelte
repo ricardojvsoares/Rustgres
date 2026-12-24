@@ -1,0 +1,404 @@
+<script lang="ts">
+  import { tick } from "svelte";
+  import { ApiFail, errorText } from "../lib/api";
+  import { report } from "../lib/app.svelte";
+  import { catalog } from "../lib/catalog.svelte";
+  import { ENCODINGS, type Encoding, type FileType } from "../lib/import/decode";
+  import { ImportState, problemsOf } from "../lib/import/state.svelte";
+  import type { End, Now } from "../lib/import/transfer";
+  import { fileSize, notWritten, summary, type Existing } from "../lib/import/words";
+  import type { Tab, View } from "../lib/tabs.svelte";
+  import { rowCount } from "../lib/time";
+  import Empty from "./Empty.svelte";
+  import Failure from "./Failure.svelte";
+  import Icon from "./Icon.svelte";
+  import ImportPreview from "./ImportPreview.svelte";
+  import ImportProblems from "./ImportProblems.svelte";
+
+  let { tab, view }: { tab: Tab; view: View } = $props();
+
+  // It belongs to the tab, so that an import goes on while another tab is shown.
+  // svelte-ignore state_referenced_locally
+  const screen = (tab.importing ??= new ImportState(tab, view as Extract<View, { kind: "import" }>)) as ImportState;
+
+  const DELIMITERS = [[",", "Comma"], [";", "Semicolon"], ["\t", "Tab"], ["|", "Vertical bar"]] as const;
+  const FORMATS: [FileType, string][] = [["csv", "CSV"], ["json", "JSON"], ["jsonl", "JSONL, one object per line"]];
+  const EXISTING: [Existing, string][] = [
+    ["keep", "Keep them, and add the rows of the file"],
+    ["update", "Update those with the same key, and add the others"],
+    ["leave", "Keep those with the same key, and add the others"],
+    ["replace", "Delete them all first"],
+  ];
+
+  const uid = $props.id();
+  let input: HTMLInputElement;
+  let box: HTMLElement;
+  let otherDelimiter = $state(false);
+
+  const step = $derived(screen.step);
+  const csv = $derived(screen.csv);
+  const known = $derived(DELIMITERS.some(([value]) => value === csv.delimiter));
+  const other = $derived(otherDelimiter || !known);
+  const place = $derived(screen.object ? `${screen.object.schema}.${screen.object.name}` : "");
+  const schemas = $derived([...new Set([screen.schema, ...catalog.schemas.map((schema) => schema.name)])]);
+  /** A view is no target, but it may be what the screen was opened with. */
+  const tables = $derived(
+    !screen.object || screen.tables.some((table) => table.oid === screen.object!.oid) ? screen.tables : [screen.object, ...screen.tables],
+  );
+  const invalid = $derived(screen.warnings.filter((warning) => warning.kind === "invalid").length);
+  const changed = $derived(screen.warnings.length - invalid);
+  const listed = $derived.by(() => {
+    const lines = new Map(screen.preview?.rows.map(({ row, line }) => [row, line]));
+    return screen.warnings.slice(0, 1000).map((warning) => ({ ...warning, line: lines.get(warning.row) ?? 0 }));
+  });
+  const names = (list: string[]) => (list.length > 12 ? `${list.slice(0, 12).join(", ")} and ${list.length - 12} more` : list.join(", "));
+  const values = (count: number) => (count === 1 ? "1 value" : `${count.toLocaleString("en")} values`);
+
+  /** What is on screen. A review can be confirmed only once the SQL is there. */
+  const shown = () => (step.name === "review" && step.sql ? "ready" : step.name);
+
+  // The focus follows to what the step is about. Coming back from another tab does not move it.
+  // svelte-ignore state_referenced_locally
+  let before = shown();
+  $effect(() => {
+    const now = shown();
+    if (now === before) return;
+    before = now;
+    void tick().then(() => box.querySelector<HTMLElement>("[data-first]")?.focus());
+  });
+
+  function choose(event: Event & { currentTarget: HTMLInputElement }) {
+    const [file] = event.currentTarget.files ?? [];
+    if (file) screen.setFile(file);
+    // The same file can then be chosen again, after it was corrected.
+    event.currentTarget.value = "";
+  }
+
+  const share = (now: Now) => (screen.file!.size ? Math.floor((now.read / screen.file!.size) * 100) : 0);
+
+  function heading(end: End) {
+    if (end.kind === "saved") return `${place} has the rows of the file`;
+    if (end.kind === "cancelled") return "The import was cancelled";
+    return end.kind === "failed" ? "Nothing was imported" : "The rows may have been saved or not";
+  }
+
+  /** What Postgres said. The connection of an import cannot be opened again, so that is not offered. */
+  const postgres = (error: unknown) =>
+    error instanceof ApiFail && error.pg ? { ...error.pg, kind: "sql" as const } : null;
+
+  /** Said aloud, a quarter at a time. */
+  const said = $derived.by(() => {
+    if (step.name !== "run") return "";
+    if (step.cancelling) return "Cancelling";
+    if (step.now.stuck) return "Rustgres is not answering";
+    if (step.now.saving) return "Postgres is checking and writing the rows";
+    const quarter = Math.floor(share(step.now) / 25) * 25;
+    return quarter ? `${quarter}% sent` : "Sending the file";
+  });
+</script>
+
+<section class="import" aria-label="Import" data-takes-files={tab.id} bind:this={box}>
+  <p class="sr-only" role="status" aria-label="Progress">{said}</p>
+  {#if step.name === "choose"}
+    {@render choices()}
+  {:else if step.name === "review"}
+    <header>
+      <h2>Review the import</h2>
+      <button data-first={step.sql ? undefined : ""} onclick={() => screen.back()}>Back to the choices</button>
+      <button class="primary" data-first={step.sql ? "" : undefined} disabled={!step.sql} onclick={() => report(screen.run())}>Import</button>
+    </header>
+    <div class="scroll">
+      <p>
+        {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {place}.
+        {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first.</strong>{/if}
+        {#if screen.skipInvalid}Invalid rows are skipped and listed.{/if}
+      </p>
+      {@render leftOver()}
+      <p class="muted">The rows go to a temporary table first. Then this runs in one transaction. If anything fails, nothing changes.</p>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre tabindex="0" role="region" aria-label="SQL to run">{step.sql ?? "Preparing…"}</pre>
+    </div>
+  {:else if step.name === "run"}
+    {const { now, cancelling } = $derived(step)}
+    <div class="scroll">
+      <div class="progress">
+        <h2>{cancelling ? "Cancelling…" : now.saving ? "Postgres is checking and writing the rows…" : "Sending the file…"}</h2>
+        <p class="muted">{screen.file!.name} into {place}</p>
+        <progress aria-label="Import" max="100" value={now.saving ? undefined : share(now)}></progress>
+        <p class="numeric">
+          {fileSize(now.read)} of {fileSize(screen.file!.size)} · {rowCount(now.rows)} read
+        </p>
+        {#if now.waiting}
+          <p class="warning" role="alert">
+            Rustgres is not answering. {now.stuck ? "It keeps what it has for 10 minutes." : "Trying again…"}
+          </p>
+        {/if}
+        <div class="buttons">
+          {#if now.stuck}<button class="primary" onclick={() => screen.retry()}>Try again</button>{/if}
+          <button data-first disabled={cancelling} onclick={() => report(screen.cancel())}>Cancel <kbd data-keys="Esc"></kbd></button>
+        </div>
+        <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
+      </div>
+    </div>
+  {:else}
+    {@render result(step.end)}
+  {/if}
+</section>
+
+{#snippet leftOver()}
+  {const { nowhere, required, unfilled } = $derived(screen.rest)}
+  {#if required.length}
+    <p class="warning"><Icon name="alert" />
+      <span><strong>{names(required)}</strong> {required.length === 1 ? "needs a value and gets" : "need values and get"} none, so the import will probably fail.</span>
+    </p>
+  {/if}
+  {#if nowhere.length}<p>Not imported from the file: <span class="names">{names(nowhere)}</span></p>{/if}
+  {#if unfilled.length}<p class="muted">Left to the table's defaults: <span class="names">{names(unfilled)}</span></p>{/if}
+{/snippet}
+
+{#snippet choices()}
+  <header>
+    <h2>Import a file</h2>
+    <span class="muted why" id="{uid}-why">{screen.blocked ?? ""}</span>
+    <button class="primary" data-first disabled={!!screen.blocked} aria-describedby="{uid}-why" onclick={() => report(screen.review())}>Review import</button>
+  </header>
+  <div class="scroll page">
+    {#if screen.refused}<Failure {tab} text={errorText(screen.refused)} error={postgres(screen.refused)} />{/if}
+    <div class="cards">
+      <fieldset>
+        <legend>File</legend>
+        <div class="file">
+          <button onclick={() => input.click()}><Icon name="folder" />{screen.file ? "Choose another file…" : "Choose a file…"}</button>
+          {#if screen.file}<span class="chosen" title={screen.file.name}><span>{screen.file.name}</span> <span class="muted">{fileSize(screen.file.size)}</span></span>{/if}
+          <input bind:this={input} type="file" hidden accept=".csv,.tsv,.txt,.json,.jsonl,.ndjson,text/*,application/json" onchange={choose} />
+        </div>
+        <div class="fields">
+          <label>Format
+            <select value={screen.type} onchange={(event) => screen.setType(event.currentTarget.value as FileType)}>
+              {#each FORMATS as [value, label] (value)}<option {value}>{label}</option>{/each}
+            </select>
+          </label>
+          <label>Encoding
+            <select value={screen.encoding} onchange={(event) => screen.setEncoding(event.currentTarget.value as Encoding)}>
+              {#each Object.entries(ENCODINGS) as [value, label] (value)}<option {value}>{label}</option>{/each}
+            </select>
+          </label>
+          {#if screen.type === "csv"}
+            <div class="pair">
+              <label>Delimiter
+                <select
+                  value={other ? "" : csv.delimiter}
+                  onchange={(event) => {
+                    otherDelimiter = !event.currentTarget.value;
+                    if (event.currentTarget.value) screen.setCsv({ delimiter: event.currentTarget.value });
+                  }}
+                >
+                  {#each DELIMITERS as [value, label] (value)}<option {value}>{label}</option>{/each}
+                  <option value="">Other…</option>
+                </select>
+              </label>
+              {#if other}
+                <input
+                  class="one"
+                  aria-label="Other delimiter"
+                  maxlength="1"
+                  value={known ? "" : csv.delimiter}
+                  oninput={(event) => event.currentTarget.value && screen.setCsv({ delimiter: event.currentTarget.value }, true)}
+                />
+              {/if}
+            </div>
+            <label>Quote
+              <select value={csv.quote ?? ""} onchange={(event) => screen.setCsv({ quote: event.currentTarget.value || null })}>
+                <option value={'"'}>Double quote "</option>
+                <option value="'">Single quote '</option>
+                <option value="">None</option>
+              </select>
+            </label>
+            <label>A quote inside quotes
+              <select value={csv.escape ?? ""} disabled={csv.quote === null} onchange={(event) => screen.setCsv({ escape: event.currentTarget.value || null })}>
+                <option value="">Is written twice</option>
+                <option value="\">Follows a backslash \</option>
+              </select>
+            </label>
+            <label>Text that means NULL
+              <input value={csv.nullText} placeholder="Empty" spellcheck="false" autocomplete="off" oninput={(event) => screen.setCsv({ nullText: event.currentTarget.value }, true)} />
+            </label>
+            <label class="choice wide">
+              <input type="checkbox" checked={csv.header} onchange={(event) => screen.setCsv({ header: event.currentTarget.checked })} />The first row holds the names
+            </label>
+          {/if}
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Table</legend>
+        <div class="fields">
+          <label>Schema
+            <select value={screen.schema} onchange={(event) => screen.setSchema(event.currentTarget.value)}>
+              {#each schemas as name (name)}<option>{name}</option>{/each}
+            </select>
+          </label>
+          <label>Table
+            <select value={String(screen.object?.oid ?? "")} onchange={(event) => screen.setTable(tables.find((table) => String(table.oid) === event.currentTarget.value))}>
+              <option value="" disabled>{tables.length ? "Choose a table" : "No tables"}</option>
+              {#each tables as table (table.oid)}<option value={String(table.oid)}>{table.name}</option>{/each}
+            </select>
+          </label>
+        </div>
+        {#if screen.targetProblem || screen.reason}
+          <p class="error" role="alert"><Icon name="ban" />{screen.targetProblem ?? screen.reason}</p>
+        {:else}
+          <div role="radiogroup" aria-labelledby="{uid}-existing" class="existing">
+            <span id="{uid}-existing" class="title">Rows that are there already</span>
+            {#each EXISTING as [value, label] (value)}
+              {const byKey = $derived(value === "update" || value === "leave")}
+              <label class="choice">
+                <input type="radio" name="{uid}-existing" checked={screen.existing === value} disabled={byKey && !screen.target?.keys.length} onchange={() => (screen.existing = value)} />{label}
+              </label>
+            {/each}
+            {#if screen.target && !screen.target.keys.length}
+              <p class="muted">Rows can be matched only in a table with a primary key or a unique constraint.</p>
+            {:else if screen.matches}
+              <label class="key">Key
+                <select bind:value={screen.key}>
+                  {#each screen.target!.keys as key (key.name)}<option value={key.name}>{key.columns.join(", ")}{key.primary ? " (primary key)" : ""}</option>{/each}
+                </select>
+              </label>
+            {/if}
+          </div>
+          <label class="choice">
+            <input type="checkbox" bind:checked={screen.skipInvalid} />Skip invalid rows, and list them at the end
+          </label>
+        {/if}
+      </fieldset>
+    </div>
+    {#if screen.problem}
+      <div class="problem" role="alert">
+        <Icon name="alert" />
+        <p>{screen.problem.message}</p>
+        {#if screen.problem.suggestion}
+          {const suggestion = $derived(screen.problem.suggestion)}
+          <button onclick={() => screen.setEncoding(suggestion)}>Read it as {ENCODINGS[suggestion]}</button>
+        {/if}
+      </div>
+    {:else if screen.preview}
+      <div class="notes" aria-live="polite">
+        {#if screen.preview.broken}
+          <p class="warning"><Icon name="alert" /><span>The file cannot be read further than line {screen.preview.broken.line.toLocaleString("en")}: {screen.preview.broken.message}</span></p>
+        {/if}
+        {#if screen.target && !screen.reason}
+          {#if !csv.header && screen.type === "csv"}
+            <p>The file has no names. <button class="small" onclick={() => screen.sendInOrder()}>Match the columns in order</button></p>
+          {/if}
+          {@render leftOver()}
+          {#if screen.preview.reason}<p class="muted">Values were not checked yet: {screen.preview.reason}</p>{/if}
+        {/if}
+        {#if screen.warnings.length}
+          <details>
+            <summary>
+              {#if invalid}<strong class="error">{values(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? ", so their rows would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{values(changed)} would be changed</strong>{/if}
+            </summary>
+            <div class="list"><ImportProblems problems={listed} label="Values that do not fit" /></div>
+          </details>
+        {/if}
+      </div>
+      <div class="preview"><ImportPreview {screen} /></div>
+    {:else if screen.file}
+      <p class="muted">Reading…</p>
+    {:else}
+      <Empty icon="upload" title="Choose a file, or drop it here">CSV, JSON or JSONL, of any size. You see the rows and the SQL before anything is written.</Empty>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet result(end: End)}
+  {const problems = $derived(end.kind === "saved" ? end.outcome.invalid : end.kind === "failed" ? problemsOf(end.error) : undefined)}
+  <header>
+    <h2 tabindex="-1" data-first>{heading(end)}</h2>
+    {#if end.kind === "saved"}
+      <button onclick={() => { screen.back(); input?.click(); }}>Import another file</button>
+    {:else}
+      <button class={{ primary: end.kind !== "unknown" }} onclick={() => screen.back()}>Back to the choices</button>
+    {/if}
+    {#if end.kind === "saved" || end.kind === "unknown"}<button class="primary" onclick={() => screen.openTable()}><Icon name="table" />Open table</button>{/if}
+  </header>
+  <div class="scroll page">
+    {#if end.kind === "saved"}
+      {const missing = $derived(notWritten(end.outcome))}
+      {#if end.late}<p class="warning"><Icon name="info" />It was too late to cancel: the rows had been saved already.</p>{/if}
+      {#if screen.existing === "replace" && !end.outcome.deleted && !end.outcome.inserted}
+        <p>The file has no rows to write, so the table was left as it was.</p>
+      {:else}
+        <ul>{#each summary(end.outcome, screen.existing) as line (line)}<li class="numeric">{line}</li>{/each}</ul>
+      {/if}
+      {#if missing}<p class="warning"><Icon name="alert" />{rowCount(missing)} of the file {missing === 1 ? "was" : "were"} skipped by a trigger or rule of the table.</p>{/if}
+      {#if end.outcome.unexpected.length}
+        <p>The preview did not show these names, so their values were left out:
+          <span class="names">{end.outcome.unexpected.map(({ name, rows }) => `${name} (${rowCount(rows)})`).join(", ")}</span>
+        </p>
+      {/if}
+    {:else if end.kind === "cancelled"}
+      <p>Nothing was written to {place}.</p>
+    {:else}
+      <Failure {tab} text={errorText(end.error)} error={postgres(end.error)} />
+      {#if end.kind === "failed" && problems && !screen.skipInvalid}<p class="muted">Correct the file, or go back and choose to skip invalid rows.</p>{/if}
+      {#if end.kind === "unknown"}<p>Look into the table before you import the file again. Otherwise its rows could be there twice.</p>{/if}
+    {/if}
+    {#if problems?.rows}
+      {#if problems.rows > problems.first.length}
+        <p class="muted">The first {problems.first.length.toLocaleString("en")} of {problems.rows.toLocaleString("en")} invalid rows:</p>
+      {/if}
+      <div class="preview"><ImportProblems problems={problems.first} label="Invalid rows" /></div>
+    {/if}
+  </div>
+{/snippet}
+
+<style>
+  .import { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg); }
+  .import > .scroll:only-of-type { grid-row: 1 / -1; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 12px 20px; border-bottom: 1px solid var(--border); }
+  h2 { flex: 1 1 auto; overflow-wrap: anywhere; }
+  h2:focus { outline: none; }
+  .scroll { min-width: 0; padding: 16px 20px; overflow: auto; }
+  .scroll > :global(* + *) { margin-top: 12px; }
+  .page { display: flex; flex-direction: column; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; }
+  fieldset { min-width: 0; margin: 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  legend { float: left; width: 100%; margin-bottom: 10px; padding: 0; font-size: 14px; font-weight: 600; }
+  legend + * { clear: both; }
+  .file { display: flex; align-items: center; gap: 10px; min-width: 0; margin-bottom: 12px; }
+  .file button { flex: none; }
+  .chosen { display: flex; gap: 8px; min-width: 0; }
+  .chosen span:first-child { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+  .chosen .muted { flex: none; }
+  .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px 12px; }
+  label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+  label :is(select, input) { color: var(--text); font-size: 13px; font-weight: 400; }
+  .choice { display: flex; align-items: center; gap: 8px; min-height: 24px; color: var(--text); font-size: 13px; font-weight: 400; }
+  .choice input { flex: none; }
+  .choice:has(:disabled) { color: var(--muted); }
+  .wide { grid-column: 1 / -1; }
+  .pair { display: flex; align-items: end; gap: 6px; min-width: 0; }
+  .pair label { flex: 1; }
+  .one { flex: none; width: 44px !important; text-align: center; font-family: var(--mono); }
+  .existing { display: grid; gap: 2px; margin: 14px 0 10px; }
+  .title { margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
+  .key { max-width: 320px; margin: 6px 0 0 23px; }
+  p:has(> :global(svg)) { display: flex; gap: 8px; }
+  p > :global(svg) { flex: none; margin-top: 2px; }
+  .warning { color: var(--warning-text); }
+  .names { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .problem { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 8px; background: var(--danger-soft); }
+  .problem > :global(svg) { flex: none; color: var(--danger-text); }
+  .problem p { flex: 1 1 240px; overflow-wrap: anywhere; }
+  .notes { display: grid; gap: 4px; }
+  .notes:empty { display: none; }
+  .small { min-height: 24px; padding: 0 8px; font-size: 12px; }
+  summary { cursor: pointer; }
+  .list { height: 160px; margin-top: 8px; }
+  .preview { flex: 1 0 260px; min-width: 0; min-height: 0; height: 260px; }
+  pre { margin: 0; padding: 12px 14px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .progress { display: grid; gap: 10px; width: min(520px, 100%); margin: 8vh auto 0; }
+  progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  .buttons { display: flex; gap: 8px; }
+  ul { margin: 0; padding: 0; list-style: none; font-size: 16px; font-weight: 500; line-height: 26px; }
+</style>

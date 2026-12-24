@@ -22,7 +22,7 @@
   function keys(event: KeyboardEvent) {
     // A dialog takes Escape for itself.
     if ((event.target as Element).closest?.("dialog")) return;
-    if (event.key === "Escape" && !event.defaultPrevented && (tab?.running || tab?.exporting || tab?.loading)) report(tab.cancel());
+    if (event.key === "Escape" && !event.defaultPrevented && tab?.canStop) report(tab.cancel());
   }
 
   /** These are loaded when they are first opened. */
@@ -30,6 +30,7 @@
     history: () => import("./HistoryView.svelte"),
     statistics: () => import("./Statistics.svelte"),
     diagram: () => import("./Diagram.svelte"),
+    import: () => import("./Import.svelte"),
   };
   const load = (view: View) => VIEWS[view.kind]();
 </script>

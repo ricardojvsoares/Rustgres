@@ -71,6 +71,7 @@ export function whenLoggedOut(action: () => void) {
   onLoggedOut = action;
 }
 
+/** Sends a text as it is, and anything else as JSON. */
 export async function request(
   method: string,
   path: string,
@@ -81,8 +82,8 @@ export async function request(
   try {
     response = await fetch(`/api${path}`, {
       method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? null : JSON.stringify(body),
+      headers: body === undefined || typeof body === "string" ? {} : { "content-type": "application/json" },
+      body: body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body),
       ...options,
     });
   } catch (e) {

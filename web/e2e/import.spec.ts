@@ -1,0 +1,308 @@
+import type { Page } from "@playwright/test";
+import { expect, test, type Backend } from "./fixtures";
+import { button, cell, menuItem, treeItem } from "./helpers";
+import { field, give, importButton, openImport, openImports, reviewButton, rows, screen, target, targets } from "./importing";
+
+const PEOPLE = "create table people(id int primary key, name text not null, note text default 'none')";
+
+async function start(page: Page, backend: Backend, sql = PEOPLE, table = "people") {
+  await targets(page, backend);
+  await backend.sql(sql);
+  await openImport(page, table);
+}
+
+const line = (page: Page, row: number) => rows(page).getByRole("row").nth(row);
+
+test("a file is imported from the menu of a table", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await expect(reviewButton(page)).toBeDisabled();
+  await expect(screen(page)).toContainText("Choose a file first.");
+  await give(page, "people.csv", "id,Name,color\n1,Ann,red\n2,Zoë,\n");
+  await expect(line(page, 2)).toContainText("Zoë");
+  await expect(line(page, 2)).toContainText("NULL");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(target(page, "Name")).toHaveValue("name");
+  await expect(target(page, "color")).toHaveValue("");
+  await expect(screen(page)).toContainText("Not imported from the file: color");
+  await expect(screen(page)).toContainText("Left to the table's defaults: note");
+
+  await reviewButton(page).click();
+  const sql = page.getByRole("region", { name: "SQL to run" });
+  await expect(sql).toContainText('INSERT INTO "public"."people" ("id", "name")');
+  await expect(importButton(page)).toBeFocused();
+  expect(await backend.sql("select count(*) from people")).toEqual([["0"]]);
+  await importButton(page).click();
+  await expect(screen(page).getByRole("heading", { name: "public.people has the rows of the file" })).toBeFocused();
+  await expect(screen(page)).toContainText("2 rows added");
+  expect(await backend.sql("select * from people order by id")).toEqual([["1", "Ann", "none"], ["2", "Zoë", "none"]]);
+  await button(page, "Open table").click();
+  await expect(cell(page, "Zoë")).toBeVisible();
+});
+
+test("the target is open from a schema and from the palette", async ({ workspace: page, backend }) => {
+  await targets(page, backend);
+  await backend.sql(`${PEOPLE}; create schema sales; create table sales.orders(id int); create view sales.recent as select 1 as a`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "sales").click({ button: "right" });
+  await menuItem(page, "Import a file…").click();
+  await expect(field(page, "Schema")).toHaveValue("sales");
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "orders"]);
+  await give(page, "a.csv", "id\n1\n");
+  await expect(line(page, 1)).toContainText("1");
+  await expect(screen(page)).toContainText("Choose a table first.");
+  await expect(target(page, "id")).toHaveCount(0);
+  await field(page, "Table").selectOption("orders");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(page.getByRole("tab", { name: "Import into orders" })).toBeVisible();
+
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("import a file");
+  await page.keyboard.press("Enter");
+  await expect(field(page, "Schema")).toHaveValue("public");
+  await field(page, "Table").selectOption("people");
+  // The menu of the same table shows this screen again.
+  await treeItem(page, "people").click({ button: "right" });
+  await menuItem(page, "Import a file…").click();
+  await expect(page.getByRole("tab", { name: "Import into people" })).toHaveCount(1);
+  // On a table, the palette starts with that table.
+  await treeItem(page, "people").click();
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("import a file");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("tab", { name: "Import into people" })).toHaveAttribute("aria-selected", "true");
+});
+
+test("every option refreshes the preview, and a guess never replaces a choice", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id;name\n1;'a;b'\n2;-\n");
+  await expect(field(page, "Delimiter")).toHaveValue(";");
+  await expect(line(page, 1)).toContainText("The row has 3 values instead of 2.");
+  await field(page, "Quote").selectOption("'");
+  await expect(line(page, 1)).toContainText("a;b");
+  await field(page, "Text that means NULL").fill("-");
+  await expect(line(page, 2)).toContainText("NULL");
+  await field(page, "The first row holds the names").uncheck();
+  await expect(line(page, 0)).toContainText("column_1");
+  await button(page, "Match the columns in order").click();
+  await expect(target(page, "column_2")).toHaveValue("name");
+  await field(page, "The first row holds the names").check();
+
+  await field(page, "Delimiter").selectOption("Comma");
+  await expect(line(page, 0)).toContainText("id;name");
+  await field(page, "Encoding").selectOption("Windows-1252, Western European");
+  await field(page, "Quote").selectOption('"');
+  await expect(line(page, 1)).toContainText("1;'a;b'");
+  await expect(field(page, "Delimiter")).toHaveValue(",");
+  // The server refuses a text for NULL that holds the delimiter.
+  await field(page, "Text that means NULL").fill("");
+  await field(page, "Delimiter").selectOption("Other…");
+  await screen(page).getByLabel("Other delimiter").fill("-");
+  await expect(line(page, 1)).toContainText("1;'a;b'");
+  await expect(rows(page).getByRole("row").nth(2).getByRole("cell")).toHaveCount(1);
+
+  // The same file with corrections is read in the same way, and another kind of file is not.
+  await give(page, "more.csv", "id-name\n7-x\n");
+  await expect(target(page, "name")).toHaveValue("name");
+  await give(page, "people.jsonl", '{"id": 8, "name": "é"}\n');
+  await expect(line(page, 1)).toContainText("é");
+  await expect(field(page, "Format")).toHaveValue("jsonl");
+  await expect(field(page, "Delimiter")).toHaveCount(0);
+});
+
+test("a quote can follow a backslash", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", 'id,name\n1,"a\\"b"\n');
+  await expect(screen(page)).toContainText("cannot be read further than line 2");
+  await expect(reviewButton(page)).toBeDisabled();
+  await field(page, "A quote inside quotes").selectOption("Follows a backslash \\");
+  await expect(line(page, 1)).toContainText('a"b');
+  await field(page, "Quote").selectOption("None");
+  await expect(line(page, 1)).toContainText('"a\\"b"');
+});
+
+test("an old answer does not replace a newer one", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id;name\n1;x\n");
+  await expect(target(page, "id")).toHaveValue("id");
+  let go = () => {};
+  const wait = new Promise<void>((done) => (go = done));
+  await page.route("**/imports/preview", async (route) => {
+    const { delimiter } = route.request().postDataJSON().format;
+    if (delimiter === "|") await wait;
+    await route.fallback().catch(() => {});
+  });
+  await field(page, "Delimiter").selectOption("Vertical bar");
+  await field(page, "Delimiter").selectOption("Tab");
+  await field(page, "Delimiter").selectOption("Semicolon");
+  await expect(target(page, "name")).toHaveValue("name");
+  go();
+  await page.waitForTimeout(300);
+  await expect(target(page, "name")).toHaveValue("name");
+});
+
+test("columns are chosen with the keyboard, and what is missing is said", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name,note\n1,x,y\n");
+  await expect(target(page, "note")).toHaveValue("note");
+  await target(page, "name").focus();
+  await page.keyboard.press("Home");
+  await expect(target(page, "name")).toHaveValue("");
+  await expect(screen(page)).toContainText("name needs a value and gets none");
+  await page.keyboard.press("Tab");
+  await expect(target(page, "note")).toBeFocused();
+  await page.keyboard.type("name");
+  await expect(target(page, "note")).toHaveValue("name");
+  await expect(screen(page)).not.toContainText("gets none");
+  // Taking a column from another one leaves that one out.
+  await target(page, "id").selectOption("name");
+  await expect(target(page, "note")).toHaveValue("");
+  await target(page, "id").selectOption("id");
+  await target(page, "id").selectOption("");
+  await expect(screen(page)).toContainText("Choose where at least one column goes.");
+  await expect(reviewButton(page)).toBeDisabled();
+});
+
+test("a whole import works with the keyboard alone", async ({ workspace: page, backend }) => {
+  await targets(page, backend);
+  await backend.sql(PEOPLE);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("import a file");
+  await page.keyboard.press("Enter");
+  await give(page, "people.csv", "id,name\n1,x\n");
+  const reach = async (name: string) => {
+    for (let i = 0; i < 40; i++) {
+      await page.keyboard.press("Tab");
+      const focused = page.locator(":focus");
+      const label = await focused.evaluate((element) => element.getAttribute("aria-label") ?? (element as HTMLInputElement).labels?.[0]?.textContent ?? element.textContent);
+      if (label?.trim().startsWith(name)) return;
+    }
+    throw new Error(`${name} cannot be reached`);
+  };
+  await screen(page).locator("header").evaluate((element) => (element.tabIndex = -1, element.focus()));
+  await reach("Table");
+  await page.keyboard.type("people");
+  await expect(reviewButton(page)).toBeEnabled();
+  await page.keyboard.press("Shift+Tab");
+  await screen(page).locator("header").evaluate((element) => element.focus());
+  await reach("Review import");
+  await page.keyboard.press("Enter");
+  await expect(importButton(page)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(screen(page)).toContainText("1 row added");
+});
+
+test("a change after the review needs a new one", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  await reviewButton(page).click();
+  await expect(importButton(page)).toBeEnabled();
+  expect(await openImports(backend)).toBe(1);
+  await button(page, "Back to the choices").click();
+  await expect.poll(() => openImports(backend)).toBe(0);
+  await expect(reviewButton(page)).toBeFocused();
+  await expect(importButton(page)).toHaveCount(0);
+  await target(page, "id").selectOption("");
+  await reviewButton(page).click();
+  await expect(page.getByRole("region", { name: "SQL to run" })).toContainText('"people" ("name")');
+  // Closing the tab undoes it as well, without a question.
+  await page.getByRole("button", { name: "Close Import into people" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect.poll(() => openImports(backend)).toBe(0);
+});
+
+test("a review whose answer comes too late leaves nothing open", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  let go = () => {};
+  const wait = new Promise<void>((done) => (go = done));
+  await page.route("**/imports", async (route) => {
+    const response = await route.fetch();
+    await wait;
+    await route.fulfill({ response });
+  });
+  await reviewButton(page).click();
+  await expect.poll(() => openImports(backend)).toBe(1);
+  await button(page, "Back to the choices").click();
+  go();
+  await expect.poll(() => openImports(backend)).toBe(0);
+  await expect(reviewButton(page)).toBeVisible();
+});
+
+test("a changed connection needs a new review", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  await reviewButton(page).click();
+  await expect(importButton(page)).toBeEnabled();
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("edit connection");
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Read-only").check();
+  await page.getByRole("button", { name: /^Save/ }).click();
+  await expect(screen(page).getByText("The connection was changed")).toBeVisible();
+  await expect(screen(page).getByText("This connection is read-only.")).toBeVisible();
+  await expect(reviewButton(page)).toBeDisabled();
+  await expect.poll(() => openImports(backend)).toBe(0);
+});
+
+test("what cannot be a target says why", async ({ workspace: page, backend }) => {
+  await targets(page, backend);
+  await backend.sql(`${PEOPLE}; create view everyone as select * from people`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "Views").click();
+  await treeItem(page, "everyone").click({ button: "right" });
+  await expect(menuItem(page, "Import a file…")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await treeItem(page, "everyone").click();
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("import a file");
+  await page.keyboard.press("Enter");
+  await expect(screen(page).getByRole("alert")).toContainText("Rows cannot be imported into a view.");
+  await give(page, "people.csv", "id\n1\n");
+  await expect(line(page, 1)).toContainText("1");
+  await expect(reviewButton(page)).toBeDisabled();
+});
+
+test("an empty file, a wrong byte and another encoding", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "");
+  await expect(screen(page).getByRole("alert")).toContainText("The file is empty, so there is nothing to import.");
+  await give(page, "people.csv", "id,name\n");
+  await expect(screen(page)).toContainText("The file has no rows, only names.");
+  await give(page, "people.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
+  await expect(screen(page).getByRole("alert")).toContainText("Line 2, byte 13: this is not UTF-8 text.");
+  await expect(reviewButton(page)).toBeDisabled();
+  await button(page, "Read it as Windows-1252, Western European").click();
+  await expect(line(page, 1)).toContainText("Zoë");
+  // A choice is not guessed again, though UTF-8 would fit the next file.
+  await give(page, "people.csv", "id,name\n1,Zoë\n");
+  await expect(line(page, 1)).toContainText("ZoÃ«");
+  await field(page, "Encoding").selectOption("UTF-8");
+  await expect(line(page, 1)).toContainText("Zoë");
+});
+
+test("UTF-16 is recognised and arrives as it is", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", Buffer.from("\ufeffid\tname\r\n1\t日本😀\r\n", "utf16le"));
+  await expect(field(page, "Encoding")).toHaveValue("utf-16le");
+  await expect(field(page, "Delimiter")).toHaveValue("\t");
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(screen(page)).toContainText("1 row added");
+  expect(await backend.sql("select id, name from people")).toEqual([["1", "日本😀"]]);
+});
+
+test("a file with very many columns stays usable", async ({ workspace: page, backend }) => {
+  const names = Array.from({ length: 1000 }, (_, i) => `c${i}`);
+  await start(page, backend, `create table wide(${names.map((name) => `${name} int`).join(", ")})`, "wide");
+  await give(page, "wide.csv", [names, ...Array.from({ length: 120 }, () => names.map((_, i) => i))].map((row) => row.join()).join("\n"));
+  await expect(target(page, "c0")).toHaveValue("c0");
+  // Far fewer cells than the hundred thousand of the file.
+  expect(await rows(page).locator("td").count()).toBeLessThan(3000);
+  await target(page, "c3").focus();
+  for (let i = 0; i < 20; i++) await page.keyboard.press("Tab");
+  await expect(target(page, "c23")).toBeFocused();
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(screen(page)).toContainText("120 rows added");
+  expect(await backend.sql("select sum(c999), count(*) from wide")).toEqual([["119880", "120"]]);
+});
