@@ -97,6 +97,8 @@ impl Import {
     ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
         // Whatever happens, this is never committed.
         let mut open = self.stage.lock().await.take()?;
+        // One more tells that there are more.
+        open.rows.limit = MAX_WARNINGS + 1;
         // Postgres does not notice at once that nobody waits any more.
         let limit = format!("SET LOCAL statement_timeout = {}", PATIENCE.as_millis());
         self.step(open.client.batch_execute(&limit)).await?;
@@ -112,8 +114,6 @@ impl Import {
             format!("DELETE FROM {STAGE} AS i WHERE i.\"row\" OPERATOR(pg_catalog.>) {rows}");
         self.step(client.batch_execute(&rest)).await?;
 
-        // One more tells that there are more.
-        read.limit = MAX_WARNINGS + 1;
         self.check(&client, &mut read, &layout.types, quick, true).await?;
         // The values of the other rows can be read. In an invalid row nothing would be rounded.
         let columns = columns(&read.targets);

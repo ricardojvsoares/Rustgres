@@ -179,13 +179,20 @@ other ones of the nine. All allow NULL, and there is no key and no default:
 - When somebody else takes the name while the file is sent, nothing is written. It
   is never `CREATE TABLE IF NOT EXISTS`, which would add to the table of somebody
   else.
-- The types come from the first 100 rows. A later value that does not fit is an
-  invalid row, and so is one of which Postgres would drop a part: zeros at the
-  start or a plus sign for a number, the time of day for `date`, the zone for
-  `timestamp`. In a table that exists somebody chose the type, so there the import
-  does what an `INSERT` does. A name that appears twice inside a JSON value is lost
-  in `jsonb` either way, and a time without a zone is taken in the time zone of the
-  role when the column is a `timestamptz`.
+- The types come from the first 100 rows. For numbers, dates and times a later value
+  must be written in a way that would have led to the same type, or to one that fits
+  into it, such as a whole number in a `numeric` or a date in a `timestamp`. The same
+  code decides both, so a suggestion never refuses the rows that it comes from.
+  Anything else is an invalid row, also when Postgres could read it. What it makes of
+  `1/2/2024` depends on `DateStyle`, of `0x1F` on the version, and of `today` on the
+  day. Of others it drops a part: zeros at the start or a plus sign, the time of day
+  for `date`, the zone for `timestamp`, and more than six decimals of a second. These
+  are fine, because they always mean the same: spaces around the value, `infinity`,
+  `NaN` for `numeric`, `BC` after a date or time, and more decimals that are zeros.
+- `boolean`, `uuid`, `jsonb` and `text` take what Postgres takes. A name that appears
+  twice inside a JSON value is therefore lost in `jsonb`.
+- In a table that exists somebody chose the type, so there the import does what an
+  `INSERT` does.
 - A file without valid rows leaves an empty table.
 - Default privileges, a default tablespace and event triggers work as for any
   `CREATE TABLE`. What they forbid is known only at the end. When an event trigger

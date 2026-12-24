@@ -117,10 +117,10 @@ pub struct Problems {
 }
 
 impl Problems {
-    /// Adds a row with one mistake.
-    fn add(&mut self, row: u64, line: u64, column: Option<&str>, message: &str) {
+    /// Adds a row with its mistakes, each with the name of its column. Keeps at most `limit`.
+    fn add(&mut self, row: u64, line: u64, mistakes: &[(Option<&str>, String)], limit: usize) {
         self.rows += 1;
-        if self.first.len() < MAX_PROBLEMS {
+        for (column, message) in mistakes.iter().take(limit.saturating_sub(self.first.len())) {
             let column = column.map(shorten);
             self.first.push(Problem { row, line, column, message: shorten(message) });
         }
@@ -954,8 +954,8 @@ struct Target {
     unrounded: Option<&'static str>,
     /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
     required: bool,
-    /// The type of a new column. It was suggested for the first rows, so it must lose nothing of
-    /// a later one.
+    /// The type of a new column. It was suggested for the first rows, so later ones have to be
+    /// written in the same way.
     guessed: Option<Kind>,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
@@ -986,12 +986,7 @@ impl Target {
 
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
-        if let (Some(kind), Value::Text(text)) = (self.guessed, &value)
-            && let Some(loss) = kind.loss(text)
-        {
-            return Err(loss.into());
-        }
-        Ok(Some(match (value, self.list) {
+        let text = match (value, self.list) {
             (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
                 let mut out = String::new();
@@ -1004,7 +999,11 @@ impl Target {
             // An array that was written as a text, as Postgres does.
             (Value::Text(text), Some(_)) => text,
             (value, _) => self.plain(value),
-        }))
+        };
+        match self.guessed.and_then(|kind| kind.refuses(&text)) {
+            Some(message) => Err(message.into()),
+            None => Ok(Some(text)),
+        }
     }
 
     fn plain(&self, value: Value) -> String {
@@ -1077,7 +1076,7 @@ struct Rows {
     unexpected: Vec<(usize, Unexpected)>,
     read: u64,
     problems: Problems,
-    /// How many mistakes the check of the values lists.
+    /// How many mistakes are listed.
     limit: usize,
 }
 
@@ -1093,8 +1092,11 @@ impl Rows {
         self.read = number;
         let mut values = match values {
             Ok(values) => values,
-            Err(message) => return self.problems.add(number, line, None, &message),
+            Err(message) => {
+                return self.problems.add(number, line, &[(None, message)], self.limit);
+            }
         };
+        let mut mistakes = Vec::new();
         let mut texts = Vec::with_capacity(self.targets.len());
         for (n, target) in (1..).zip(&self.targets) {
             // Nothing else needs the value.
@@ -1106,16 +1108,23 @@ impl Rows {
                     false => "and updating would clear it. Write null to do that.",
                 };
                 let message = format!("The row has no \"{}\", {why}", shorten(&target.from));
-                return self.problems.add(number, line, Some(&target.from), &message);
+                mistakes.push((target.place, (Some(&*target.from), message)));
+                continue;
             }
             match target.text(value) {
                 // A name that is left out is NULL.
                 Ok(None) => {}
                 Ok(Some(text)) => texts.push((n, text)),
                 Err(message) => {
-                    return self.problems.add(number, line, Some(&target.from), &message);
+                    mistakes.push((target.place, (Some(&*target.from), message)));
                 }
             }
+        }
+        if !mistakes.is_empty() {
+            // In the order of the file, as the check lists them.
+            mistakes.sort_by_key(|(place, _)| *place);
+            let mistakes: Vec<_> = mistakes.into_iter().map(|(_, mistake)| mistake).collect();
+            return self.problems.add(number, line, &mistakes, self.limit);
         }
         lines.add(number, line, texts);
         for (place, unexpected) in &mut self.unexpected {

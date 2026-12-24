@@ -63,9 +63,10 @@ pub struct Into { /* as before, and */ #[serde(default)] create: bool }
 ## Task 2: later values
 
 - A value that does not fit its type is an invalid row, as in an append.
-- Postgres reads some values and drops a part of them: the time of day for `date`, the offset for `timestamp`, zeros at the start and a plus sign for `bigint` and `numeric`. In a table that exists somebody chose that type. Here it was guessed from the first rows, so such a value is an invalid row too, and the message names the type that keeps it.
+- Postgres reads some values and drops a part of them: the time of day for `date`, the offset for `timestamp`, zeros at the start and a plus sign for `bigint` and `numeric`. In a table that exists somebody chose that type. Here it was guessed from the first rows, so such a value is an invalid row too.
+- There is no list of such losses, because it would never be complete. A number, date or time must be written in a way that the detector accepts for the type or for one that fits into it. The detector and the check are the same code. The message says how to write the value, or which type keeps it.
 
-- [ ] Tests first, then the code, then commit: `later_values_that_do_not_fit_are_listed`, `a_guessed_type_drops_nothing`.
+- [ ] Tests first, then the code, then commit: `later_values_that_do_not_fit_are_listed`, `a_new_table_takes_only_clear_values`, `a_suggested_type_takes_its_own_rows`, `every_mistake_of_a_row_is_listed`.
 
 ## Task 3: the preview
 
