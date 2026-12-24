@@ -10,15 +10,10 @@
 
 **Spec:** [2026-12-23-import-design.md](../specs/2026-12-23-import-design.md)
 
-> **Before this is merged:** step 3 has to be on the server. Without it the server ignores what the
-> user chose for existing and for invalid rows, so "Delete them all first" would only add rows.
-> `import-rows.spec.ts` and the import part of `a11y.spec.ts` were run with pretended answers only.
-> They notice by themselves when the server has step 3, and must then be run again.
-
 ## Global constraints
 
 - No new dependency. Only the entry points are in the first page load, which stays below 300 KB.
-- The server is not changed. What step 3 adds is used as its plan describes it.
+- The server is not changed. What it does with existing and invalid rows is described in the plan of [step 3](2026-12-24-import-3-strategies.md).
 - `lib/api.ts` stays the only place that calls the server.
 - Memory: one part of the file, as bytes, as text and as UTF-8. Never the file.
 - Nothing that could write twice is ever repeated. Beginning an import is not repeated; a part and `finish` can be, because the server knows their numbers and its own answer.
@@ -97,9 +92,9 @@ export class Transfer {
 
 - **Reading.** One slice of the file becomes one part. Slices are small enough that a part has at most 4 MB in UTF-8, whatever the encoding: a third of that for encodings in which one byte can become three. The decoder is strict and keeps an unfinished character for the next slice. When it fails, the longest beginning without an error is found by halving, from a place where a character is sure to start. Lines are counted as the server counts them.
 - **Encodings.** A byte order mark decides, also against an encoding that was chosen for an earlier file. Without one, zero bytes in every second place mean UTF-16, and everything else is UTF-8. When UTF-8 does not fit, the message offers Windows-1252, but does not choose it: every file fits that, right or wrong.
-- **Preview.** The first 256 KB, and up to 8 MB when these hold fewer than 100 rows. The first answer gives the names and the delimiter, and the next one, with `into`, the warnings. Each refresh has a number, and only the newest answer counts. As JSON, a character can take six bytes, and the server may hang up on more than 16 MB without a word. So the page measures the request itself, and reads less when it is too long.
+- **Preview.** The first 256 KB, and up to 8 MB when these hold fewer than 100 rows. The first answer gives the names and the delimiter, and the next one, with `into`, the warnings. `into` has the choice for existing rows as well, because an import that updates needs every column in each JSON object, and because a table that cannot be replaced is then named before the review. So another choice asks again. While the choice cannot work with the chosen columns, the page says so itself and leaves it out. The server stops at 10,000 warnings and gives a `reason` together with them. Then the counts say "At least". Each refresh has a number, and only the newest answer counts. As JSON, a character can take six bytes, and the server may hang up on more than 16 MB without a word. So the page measures the request itself, and reads less when it is too long.
 - **Matching.** Exact names, then names that differ only in case, if there is exactly one of each. A target that the user gives to another column is taken from the first. Without names in the file, a button matches the columns in order.
-- **Review.** `POST …/imports` returns the SQL and an id. Going back undoes that import, so each change needs a new review. When rows are replaced, the confirmation names the table, the database, its host and the connection. The review and the confirmation also say which other tables change through foreign keys. `GET …/imports/target` lists them in `affects: [{ schema, table, action }]`, with `delete`, `setNull` or `setDefault`. Up to five are named for each action, and a server that leaves the field out has none. "Delete them all first" is chosen for one import: afterwards, and in another database, the choice is back at the one that deletes nothing. The second half of a double click and a key that is still held do not press "Import".
+- **Review.** `POST …/imports` returns the SQL and an id. Going back undoes that import, so each change needs a new review. When rows are replaced, the confirmation names the table, the database, its host and the connection. The review and the confirmation also say which other tables change through foreign keys. `GET …/imports/target` lists them in `affects: [{ schema, table, action }]`, with `delete`, `setNull` or `setDefault`. Up to five are named for each action. When rows are updated or left, the statement begins with `EXPLAIN (ANALYZE …)`. Many know that as something that runs nothing, so a sentence above it says that the `INSERT` does run. "Delete them all first" is chosen for one import: afterwards, and in another database, the choice is back at the one that deletes nothing. The second half of a double click and a key that is still held do not press "Import".
 - **Lost answers.** A request that got no answer is repeated after 0.5, 1, 2, 4 and 8 seconds, then only when the user asks. `out_of_order` with the number after a repeated part means that it had arrived. `finish` can be asked again: the server gives the same answer. When it then says that the import has ended, nobody knows how. Only an error in the JSON shape of Rustgres can say that nothing was saved, and not one with a status of 500 or more. The page of a proxy, an answer of another shape and one that breaks off count as no answer, whatever their status.
 - **A connection that is lost during `finish`.** `finish` is asked once more. The same error means that it is uncertain, and `import_ended` that nothing was written.
 - **Cancel.** The upload stops and `DELETE` is sent. On 409 the answer of `finish` tells what was saved. After five attempts without an answer the end is unknown.
@@ -191,14 +186,26 @@ export class Transfer {
 | `only one file is taken` | several files and a folder are refused in words; a dragged text does nothing |
 | `a file dropped while an import runs` | the running one is not disturbed |
 
-## Task 6: what needs step 3
+## Task 6: existing and invalid rows
 
-**State on 2026-12-24:** the tests exist and pass with pretended answers. **They must be run again against the real server**, also because the words of its messages may differ. The test `the table is opened with its new rows` is skipped until then, and `a preview without warnings says why` can only be tried with pretended answers.
+**State on 2026-12-24:** done, in `import-rows.spec.ts`, against the server with step 3. The tests were written with pretended answers first. With the real ones, nearly everything held. What differed:
 
-In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows `…/imports/target`. If not, the page gets answers written by the contract; if so, the same tests run against the server and also look into the database.
+- A column that needs a value stops the review now, because the server refuses such an import in any case.
+- With `update`, a JSON object that lacks a chosen column is invalid, which the preview says only when it knows the choice.
+- When a trigger skips every row of a replacement, the server refuses it.
+- When triggers skipped some rows, the server cannot always tell added rows from updated ones. The result then says "added or updated".
 
 - [x] Write the tests with pretended answers, commit.
-- [ ] Run them against a server with step 3, and correct what differs: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
+- [x] Run them against the server, compare the summary with the table, and take the pretended answers out.
+
+| Test | What it proves |
+|---|---|
+| `replacing the rows…`, `a table that cannot be replaced…`, `a trigger that skips every row…`, `a replacement by invalid rows only…`, `a file without rows…` | what is deleted, also in other tables, and when nothing is |
+| `rows with the same key…`, `a key can have two columns`, `a key that is twice…`, `numbers that the server cannot tell apart…` | the rows of the table and the numbers of the summary agree |
+| `a JSON object has to name every column…`, `the preview marks each value…`, `the words of the preview…`, `what the preview says…` | warnings for wrong, NULL, rounded and missing values, and for more than the server lists |
+| `invalid rows are skipped when asked, and listed` | the list and the rows that are left |
+
+Only what no server says on request is still made up in the browser tests: the answers of a proxy (a page, other JSON, status 413, 500 and 524, one that breaks off), requests and answers that get lost, a login that runs out while an import is cancelled, and `import_ended` after a lost answer.
 
 ## Task 7: after the review
 
@@ -213,7 +220,7 @@ In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows
 | `a table of the old schema…`, `a late answer about the old connection…` | late lists and late columns change nothing |
 | `another database behind the connection…` | no table is chosen, and nothing is deleted |
 | `warnings about one table…`, `a refusal is gone…` | neither belongs to another table |
-| `replacing the rows says what happens to other tables` | the sentences in the review and in the question, with pretended answers until the server sends `affects` |
+| `replacing the rows says what happens to other tables` | the sentences in the review and in the question, and that they come true |
 | `a double click or a key that is held…`, `what is confirmed behind a question…` | only what was reviewed runs |
 | `another file is asked for…`, `a window that becomes narrow…` | the dialog opens, the old file is not ready again, and no file is lost |
 | `a first row that is too long…`, `a preview that is too long…`, `a byte order mark counts…` | words and fallbacks of the preview |
