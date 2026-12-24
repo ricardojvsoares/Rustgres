@@ -739,7 +739,7 @@ async fn a_new_table_can_be_opened() {
         // A type that is not in the list never gets as far as Postgres.
         request["columns"][0]["kind"] = json!("money");
         let answer = app.post(&format!("{api}/imports"), request).await;
-        assert!(answer.status.is_client_error());
+        assert_eq!(answer.status.as_u16(), 422);
     })
     .await;
 }
