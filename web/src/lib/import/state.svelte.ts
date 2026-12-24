@@ -474,6 +474,12 @@ export class ImportState implements Importing {
     this.step = { name: "choose" };
   }
 
+  /** Returns to the choices for another file. */
+  another() {
+    this.back();
+    this.setFile(undefined);
+  }
+
   private connectionChanged() {
     // How an import ended is still said of the table it was for. The choices are read again after it.
     if (this.busy || this.step.name === "end") return;

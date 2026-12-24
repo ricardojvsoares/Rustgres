@@ -591,3 +591,63 @@ test("deleting the connection says that an import is stopped", async ({ workspac
   await expect(dialog).toBeVisible();
   await expect(dialog).not.toContainText("import");
 });
+
+test("a double click or a key that is held does not confirm the review", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", TWO);
+  await expect(reviewButton(page)).toBeEnabled();
+  const sent: string[] = [];
+  page.on("request", (request) => sent.push(request.url()));
+  const box = (await reviewButton(page).boundingBox())!;
+  const at = [box.x + box.width * 0.75, box.y + box.height / 2] as const;
+  await page.mouse.click(...at);
+  await expect(importButton(page)).toBeEnabled();
+  await page.mouse.click(...at, { clickCount: 2 });
+  await page.waitForTimeout(300);
+  await expect(importButton(page)).toBeVisible();
+
+  await button(page, "Back to the choices").click();
+  await reviewButton(page).focus();
+  for (let i = 0; i < 20; i++) {
+    await page.keyboard.down("Enter");
+    await page.waitForTimeout(30);
+  }
+  await page.keyboard.up("Enter");
+  await expect(importButton(page)).toBeFocused();
+  expect(sent.filter((url) => url.includes("/chunks/"))).toEqual([]);
+  await page.keyboard.press("Enter");
+  await expect(ended(page, SAVED)).toBeVisible();
+});
+
+test("another file is asked for, and the old one is not ready again", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, SAVED)).toBeVisible();
+  const chooser = page.waitForEvent("filechooser");
+  await button(page, "Import another file").click();
+  const files = await chooser;
+  await expect(screen(page)).toContainText("Choose a file first.");
+  await expect(screen(page)).not.toContainText("people.csv");
+  await expect(reviewButton(page)).toBeDisabled();
+  await files.setFiles({ name: "more.csv", mimeType: "", buffer: Buffer.from("id,name\n3,Bob\n") });
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(reviewButton(page)).toBeEnabled();
+});
+
+test("the focus stays when the button that had it is gone", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  await give(page, "people.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
+  await button(page, "Read it as Windows-1252, Western European").press("Enter");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(field(page, "Encoding")).toBeFocused();
+  let lost = true;
+  await page.route(PARTS, (route) => (lost ? route.abort() : undefined));
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(button(page, "Try again")).toBeVisible({ timeout: 25_000 });
+  lost = false;
+  await button(page, "Try again").press("Enter");
+  await expect(button(page, "Try again")).toHaveCount(0);
+  await expect(cancel(page)).toBeFocused();
+});

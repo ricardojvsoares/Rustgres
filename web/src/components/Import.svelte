@@ -33,6 +33,7 @@
   const uid = $props.id();
   let input: HTMLInputElement;
   let box: HTMLElement;
+  let encoding = $state<HTMLSelectElement>();
   let otherDelimiter = $state(false);
 
   const step = $derived(screen.step);
@@ -61,8 +62,28 @@
     const now = shown();
     if (now === before) return;
     before = now;
-    void tick().then(() => box.querySelector<HTMLElement>("[data-first]")?.focus());
+    void tick().then(focusFirst);
   });
+
+  /** The first one that can be used now. */
+  const focusFirst = () => box.querySelector<HTMLElement>("[data-first]:not(:disabled)")?.focus();
+
+  /** Where and when the review was asked for with the mouse. */
+  let pressed = { x: 0, y: 0, at: -Infinity };
+  /** Whether this is the second half of a double click there. It would confirm what nobody has seen. */
+  const again = ({ clientX, clientY, detail, timeStamp }: MouseEvent) =>
+    detail > 0 && timeStamp - pressed.at < 1000 && Math.hypot(clientX - pressed.x, clientY - pressed.y) < 8;
+
+  /** The focus moves on to the next button. A key that is still held must not press that one too. */
+  function hold(event: KeyboardEvent) {
+    const { target } = event;
+    if (event.repeat && event.key === "Enter" && target instanceof HTMLButtonElement && box.contains(target)) event.preventDefault();
+  }
+
+  function review(event: MouseEvent) {
+    pressed = { x: event.clientX, y: event.clientY, at: event.timeStamp };
+    report(screen.review());
+  }
 
   function choose(event: Event & { currentTarget: HTMLInputElement }) {
     const [file] = event.currentTarget.files ?? [];
@@ -94,15 +115,23 @@
   });
 </script>
 
+<svelte:window onkeydown={hold} />
+
 <section class="import" aria-label="Import" data-takes-files={tab.id} bind:this={box}>
   <p class="sr-only" role="status" aria-label="Progress">{said}</p>
+  <input bind:this={input} type="file" hidden accept=".csv,.tsv,.txt,.json,.jsonl,.ndjson,text/*,application/json" onchange={choose} />
   {#if step.name === "choose"}
     {@render choices()}
   {:else if step.name === "review"}
     <header>
       <h2>Review the import</h2>
       <button data-first={step.sql ? undefined : ""} onclick={() => screen.back()}>Back to the choices</button>
-      <button class="primary" data-first={step.sql ? "" : undefined} disabled={!step.sql} onclick={() => report(screen.run())}>Import</button>
+      <button
+        class="primary"
+        data-first={step.sql ? "" : undefined}
+        disabled={!step.sql}
+        onclick={(event) => again(event) || report(screen.run())}
+      >Import</button>
     </header>
     <div class="scroll">
       <p>
@@ -132,7 +161,7 @@
           </p>
         {/if}
         <div class="buttons">
-          {#if now.stuck}<button class="primary" onclick={() => screen.retry()}>Try again</button>{/if}
+          {#if now.stuck}<button class="primary" onclick={() => { screen.retry(); focusFirst(); }}>Try again</button>{/if}
           <button data-first disabled={cancelling} onclick={() => report(screen.cancel())}>Cancel <kbd data-keys="Esc"></kbd></button>
         </div>
         <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
@@ -158,7 +187,7 @@
   <header>
     <h2>Import a file</h2>
     <span class="muted why" id="{uid}-why">{screen.blocked ?? ""}</span>
-    <button class="primary" data-first disabled={!!screen.blocked} aria-describedby="{uid}-why" onclick={() => report(screen.review())}>Review import</button>
+    <button class="primary" data-first disabled={!!screen.blocked} aria-describedby="{uid}-why" onclick={review}>Review import</button>
   </header>
   <div class="scroll page">
     {#if screen.refused}<Failure {tab} text={errorText(screen.refused)} error={postgres(screen.refused)} />{/if}
@@ -166,9 +195,8 @@
       <fieldset>
         <legend>File</legend>
         <div class="file">
-          <button onclick={() => input.click()}><Icon name="folder" />{screen.file ? "Choose another file…" : "Choose a file…"}</button>
+          <button data-first onclick={() => input.click()}><Icon name="folder" />{screen.file ? "Choose another file…" : "Choose a file…"}</button>
           {#if screen.file}<span class="chosen" title={screen.file.name}><span>{screen.file.name}</span> <span class="muted">{fileSize(screen.file.size)}</span></span>{/if}
-          <input bind:this={input} type="file" hidden accept=".csv,.tsv,.txt,.json,.jsonl,.ndjson,text/*,application/json" onchange={choose} />
         </div>
         <div class="fields">
           <label>Format
@@ -177,7 +205,7 @@
             </select>
           </label>
           <label>Encoding
-            <select value={screen.encoding} onchange={(event) => screen.setEncoding(event.currentTarget.value as Encoding)}>
+            <select bind:this={encoding} value={screen.encoding} onchange={(event) => screen.setEncoding(event.currentTarget.value as Encoding)}>
               {#each Object.entries(ENCODINGS) as [value, label] (value)}<option {value}>{label}</option>{/each}
             </select>
           </label>
@@ -276,7 +304,7 @@
         <p>{screen.problem.message}</p>
         {#if screen.problem.suggestion}
           {const suggestion = $derived(screen.problem.suggestion)}
-          <button onclick={() => screen.setEncoding(suggestion)}>Read it as {ENCODINGS[suggestion]}</button>
+          <button onclick={() => { screen.setEncoding(suggestion); encoding!.focus(); }}>Read it as {ENCODINGS[suggestion]}</button>
         {/if}
       </div>
     {:else if screen.preview}
@@ -315,7 +343,7 @@
   <header>
     <h2 tabindex="-1" data-first>{heading(end)}</h2>
     {#if end.kind === "saved"}
-      <button onclick={() => { screen.back(); input?.click(); }}>Import another file</button>
+      <button onclick={() => { screen.another(); input.click(); }}>Import another file</button>
     {:else}
       <button class={{ primary: end.kind !== "unknown" }} onclick={() => screen.back()}>Back to the choices</button>
     {/if}
