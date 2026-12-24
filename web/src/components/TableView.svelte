@@ -5,8 +5,8 @@
   import type { Tab } from "../lib/tab.svelte";
   import Details from "./Details.svelte";
   import Failure from "./Failure.svelte";
-  import Grid from "./Grid.svelte";
   import Icon from "./Icon.svelte";
+  import LazyGrid from "./LazyGrid.svelte";
   import Pager from "./Pager.svelte";
   import ResultActions from "./ResultActions.svelte";
   import Review from "./Review.svelte";
@@ -81,7 +81,7 @@
       <div class="message"><Failure {tab} text={tab.failure.text} error={tab.failure.error} /></div>
     {:else if tab.shown}
       <div class="rows">
-        {#key tab.shown}<Grid {tab} result={tab.shown} {table} />{/key}
+        {#key tab.shown}<LazyGrid {tab} result={tab.shown} {table} />{/key}
         <Pager result={tab.shown} />
       </div>
     {:else}

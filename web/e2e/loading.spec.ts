@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { button, editor, setting } from "./helpers";
+import { button, cell, cells, editor, menuItem, run, setting, treeItem } from "./helpers";
 
 /** Everything the page needs for its first screen is there by now, so this only stops what is loaded later. */
 const LATER = "**/assets/*";
@@ -98,6 +98,67 @@ test("a view that cannot be loaded says so and can be tried again", async ({ wor
   await expect(page.getByRole("searchbox", { name: "Search history" })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(await styled(page, "HistoryView")).toBe(true);
+});
+
+const grid = (page: Page) => page.getByRole("grid");
+const pager = (page: Page) => page.getByRole("navigation", { name: "Pages" });
+
+test("rows whose grid cannot be loaded say so, and are shown once Rustgres is back", async ({ workspace: page }) => {
+  await page.route(LATER, (route) => route.abort());
+  await editor(page).fill("select 'here' as a");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await expect(page.getByRole("alert")).not.toContainText("module");
+  await expect(pager(page)).toContainText("1 row");
+  await button(page, "Try again").click();
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  // The next run tries again by itself.
+  await run(page, "select 'here' as a");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await page.unroute(LATER);
+  await button(page, "Try again").click();
+  await expect(cell(page, "here")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(await styled(page, "Grid")).toBe(true);
+});
+
+test("the first rows wait for the grid without moving anything, and the next ones need no download", async ({ workspace: page }) => {
+  const arrive = await hold(page);
+  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
+  await expect(editor(page)).toBeFocused();
+  await expect(grid(page)).toHaveCount(0);
+  await expect(page.getByText("Loading…")).toBeVisible();
+  await expect(pager(page)).toContainText("1–100 of 500+ rows");
+  const place = await pager(page).boundingBox();
+  arrive();
+  await expect(cell(page, "row 1")).toBeVisible();
+  expect(await pager(page).boundingBox()).toEqual(place);
+  await expect(editor(page)).toBeFocused();
+  await button(page, "Next page").click();
+  await expect(cell(page, "row 101")).toBeInViewport();
+
+  const asked: string[] = [];
+  page.on("request", (request) => request.url().includes("/assets/") && asked.push(request.url()));
+  await run(page, "select 'next' as a");
+  await expect(cell(page, "next")).toBeVisible();
+  expect(asked).toEqual([]);
+});
+
+test("a table that is opened to be edited gets the focus when its grid is there", async ({ workspace: page, backend }) => {
+  await backend.sql("create table orders(id int primary key, note text); insert into orders values (1, 'first')");
+  await button(page, "Refresh all schemas").click();
+  const arrive = await hold(page);
+  await treeItem(page, "orders").click({ button: "right" });
+  await menuItem(page, "Edit data").click();
+  await expect(pager(page)).toContainText("1 row");
+  await expect(cells(page)).toHaveCount(0);
+  arrive();
+  await expect(cell(page, "first")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.type("typed");
+  await page.keyboard.press("Enter");
+  await expect(cell(page, "typed")).toHaveClass(/changed/);
 });
 
 test("SQL stays as it is when the formatter cannot be loaded", async ({ workspace: page }) => {
