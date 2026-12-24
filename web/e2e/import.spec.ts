@@ -77,6 +77,7 @@ test("every option refreshes the preview, and a guess never replaces a choice", 
   await give(page, "people.csv", "id;name\n1;'a;b'\n2;-\n");
   await expect(field(page, "Delimiter")).toHaveValue(";");
   await expect(line(page, 1)).toContainText("The row has 3 values instead of 2.");
+  await expect(screen(page)).toContainText("1 row does not fit, which would stop the import");
   await field(page, "Quote").selectOption("'");
   await expect(line(page, 1)).toContainText("a;b");
   await field(page, "Text that means NULL").fill("-");

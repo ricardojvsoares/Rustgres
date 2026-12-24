@@ -45,12 +45,8 @@
   const tables = $derived(
     !screen.object || screen.tables.some((table) => table.oid === screen.object!.oid) ? screen.tables : [screen.object, ...screen.tables],
   );
-  const invalid = $derived(screen.warnings.filter((warning) => warning.kind === "invalid").length);
-  const changed = $derived(screen.warnings.length - invalid);
-  const listed = $derived.by(() => {
-    const lines = new Map(screen.preview?.rows.map(({ row, line }) => [row, line]));
-    return screen.warnings.slice(0, 1000).map((warning) => ({ ...warning, line: lines.get(warning.row) ?? 0 }));
-  });
+  const invalid = $derived(new Set(screen.misfits.filter(({ kind }) => kind === "invalid").map(({ row }) => row)).size);
+  const changed = $derived(screen.misfits.filter(({ kind }) => kind === "changed").length);
   const names = (list: string[]) => (list.length > 12 ? `${list.slice(0, 12).join(", ")} and ${list.length - 12} more` : list.join(", "));
   const values = (count: number) => (count === 1 ? "1 value" : `${count.toLocaleString("en")} values`);
 
@@ -292,12 +288,12 @@
           {@render leftOver()}
           {#if screen.preview.reason}<p class="muted">Values were not checked yet: {screen.preview.reason}</p>{/if}
         {/if}
-        {#if screen.warnings.length}
+        {#if screen.misfits.length}
           <details>
             <summary>
-              {#if invalid}<strong class="error">{values(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? ", so their rows would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{values(changed)} would be changed</strong>{/if}
+              {#if invalid}<strong class="error">{rowCount(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? " and would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{values(changed)} would be changed</strong>{/if}
             </summary>
-            <div class="list"><ImportProblems problems={listed} label="Values that do not fit" /></div>
+            <div class="list"><ImportProblems problems={screen.misfits.slice(0, 1000)} label="What does not fit" /></div>
           </details>
         {/if}
       </div>

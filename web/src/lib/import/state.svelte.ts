@@ -32,6 +32,9 @@ export interface Warning {
   message: string;
 }
 
+/** Something in the preview that would not arrive as it is. */
+export type Misfit = Problem & Pick<Warning, "kind">;
+
 interface Answer {
   columns: { name: string; kind: string }[];
   rows: { row: number; line: number; values: Cell[] | null; error: string | null }[];
@@ -333,6 +336,16 @@ export class ImportState implements Importing {
   warnings = $derived.by(() => {
     const sent = this.preview?.sent;
     return (this.preview?.warnings ?? []).filter(({ column }) => sent?.get(column) === this.mapping.get(column));
+  });
+
+  /** The rows that cannot be read, and the warnings, in the order of the file. */
+  misfits = $derived.by((): Misfit[] => {
+    const rows = this.preview?.rows ?? [];
+    const lines = new Map(rows.map(({ row, line }) => [row, line]));
+    const unread = rows.flatMap(({ row, line, error }) =>
+      error === null ? [] : [{ row, line, column: null, kind: "invalid" as const, message: error }]);
+    const warned = this.warnings.map((warning) => ({ ...warning, line: lines.get(warning.row) ?? 0 }));
+    return [...unread, ...warned].sort((a, b) => a.row - b.row);
   });
 
   /** Columns of the key that nothing fills. */
