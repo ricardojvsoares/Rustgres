@@ -7,7 +7,7 @@ use serde::{
 };
 use std::{collections::HashSet, fmt, ops::RangeInclusive};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Boolean,

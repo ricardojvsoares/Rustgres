@@ -60,8 +60,16 @@ pub async fn warnings(
     rows: u64,
 ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
     let Into { schema, table, columns, existing } = into;
-    let request =
-        Request { schema, table, format, columns, seen: Vec::new(), existing, skip_invalid: true };
+    let request = Request {
+        schema,
+        table,
+        create: false,
+        format,
+        columns,
+        seen: Vec::new(),
+        existing,
+        skip_invalid: true,
+    };
     let work = async {
         let (import, lacks) = Import::open(config, request, true).await?;
         let (warnings, many) = import.warnings(text, last, rows).await?;
