@@ -55,7 +55,8 @@ export const test = base.extend<{ backend: Backend; workspace: Page }>({
       return lines.filter(Array.isArray);
     };
 
-    const database = `e2e_${info.parallelIndex}_${Date.now()}`;
+    // Several runs can share one Postgres, and each begins to count its workers at 0.
+    const database = `e2e_${process.pid}_${info.parallelIndex}_${Date.now()}`;
     const admin = await save(form("postgres"));
     await run("admin", admin, `create database ${database}`);
     const direct = await save(form(database));

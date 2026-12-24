@@ -401,6 +401,9 @@ pub struct ColumnMeta {
     pub default: Option<String>,
     /// False for columns that Postgres always fills in itself.
     pub writable: bool,
+    /// Whether Postgres counts up when there is no value.
+    #[serde(skip)]
+    pub identity: bool,
 }
 
 pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<TableMeta, PgFail> {
@@ -425,6 +428,7 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
     let columns = columns(client, oid).await?;
     let meta = |column: Column| ColumnMeta {
         writable: column.generated.is_empty() && column.identity != "a",
+        identity: !column.identity.is_empty(),
         name: column.name,
         type_name: column.type_name,
         nullable: column.nullable,

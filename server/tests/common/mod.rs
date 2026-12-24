@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod app;
+pub mod importing;
 
 use rustgres::{
     pg::{

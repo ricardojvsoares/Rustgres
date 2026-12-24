@@ -323,7 +323,7 @@ impl Objects {
             table.columns.push(name.clone().into_owned());
             self.places.insert(name.into_owned(), place);
         }
-        let values = values.into_iter().map(|value| value.unwrap_or(Value::Null)).collect();
+        let values = values.into_iter().map(|value| value.unwrap_or(Value::Missing)).collect();
         table.add(line, Ok(values));
         Ok(())
     }
