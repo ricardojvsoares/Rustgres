@@ -3,7 +3,8 @@
   import { errorText } from "../lib/api";
   import { layout, setLayout } from "../lib/layout.svelte";
   import { load } from "../lib/load";
-  import { tabs, type View } from "../lib/tabs.svelte";
+  import type { View } from "../lib/tab.svelte";
+  import { tabs } from "../lib/tabs.svelte";
   import Details from "./Details.svelte";
   import Editor from "./Editor.svelte";
   import Failure from "./Failure.svelte";

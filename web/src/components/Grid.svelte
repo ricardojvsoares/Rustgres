@@ -8,7 +8,8 @@
   import { openMenu, type MenuEntry } from "../lib/menu.svelte";
   import { preferences } from "../lib/preferences.svelte";
   import type { Table } from "../lib/table.svelte";
-  import type { Result, Tab } from "../lib/tabs.svelte";
+  import type { Result } from "../lib/result.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import CellEditor, { mixedLineEndings } from "./CellEditor.svelte";
   import CellView from "./CellView.svelte";
 

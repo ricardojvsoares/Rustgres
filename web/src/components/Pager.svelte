@@ -2,7 +2,7 @@
   import { report } from "../lib/app.svelte";
   import { pageAt } from "../lib/grid/pager";
   import { preferences } from "../lib/preferences.svelte";
-  import type { Result } from "../lib/tabs.svelte";
+  import type { Result } from "../lib/result.svelte";
   import Icon from "./Icon.svelte";
 
   let { result }: { result: Result } = $props();

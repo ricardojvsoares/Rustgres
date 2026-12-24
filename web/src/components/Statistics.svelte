@@ -4,7 +4,7 @@
   import { copyText } from "../lib/grid/text";
   import { history, type HistoryItem } from "../lib/history.svelte";
   import { openPast } from "../lib/run.svelte";
-  import { type Tab, type View } from "../lib/tabs.svelte";
+  import type { Tab, View } from "../lib/tab.svelte";
   import { duration, rowCount, when } from "../lib/time";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";

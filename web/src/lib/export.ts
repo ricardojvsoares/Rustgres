@@ -1,6 +1,7 @@
 import { api, request } from "./api";
 import { app, ask } from "./app.svelte";
-import type { Result, Tab } from "./tabs.svelte";
+import type { Result } from "./result.svelte";
+import type { Tab } from "./tab.svelte";
 
 export type Format = "csv" | "json";
 

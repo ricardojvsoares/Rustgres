@@ -5,7 +5,8 @@ import { copyText } from "./grid/text";
 import { openMenu, type MenuEntry } from "./menu.svelte";
 import { runOptions } from "./preferences.svelte";
 import { hasRows } from "./table.svelte";
-import { Tab, tabs } from "./tabs.svelte";
+import { Tab } from "./tab.svelte";
+import { tabs } from "./tabs.svelte";
 
 type Action = "name" | "select" | "insert" | "update" | "create" | "drop" | "createTable" | "createView";
 type Subject = { kind: string; oid: number } | { kind: "schema"; name: string };

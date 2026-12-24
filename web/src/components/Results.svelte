@@ -1,7 +1,8 @@
 <script lang="ts">
   import { shortcutText } from "../lib/commands";
   import { layout, toggleResults } from "../lib/layout.svelte";
-  import { tabs, type Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
+  import { tabs } from "../lib/tabs.svelte";
   import { duration } from "../lib/time";
   import Empty from "./Empty.svelte";
   import Failure from "./Failure.svelte";

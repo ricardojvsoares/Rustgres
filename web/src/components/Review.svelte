@@ -1,7 +1,7 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
   import type { Table } from "../lib/table.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Failure from "./Failure.svelte";
 
   let { tab, table }: { tab: Tab; table: Table } = $props();

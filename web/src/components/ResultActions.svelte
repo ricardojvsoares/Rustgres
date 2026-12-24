@@ -1,7 +1,8 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
   import { exportResult } from "../lib/export";
-  import type { Result, Tab } from "../lib/tabs.svelte";
+  import type { Result } from "../lib/result.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
 
   let { tab, result }: { tab: Tab; result: Result } = $props();

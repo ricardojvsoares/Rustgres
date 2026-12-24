@@ -4,7 +4,7 @@
   import { openMenu } from "../lib/menu.svelte";
   import { format, run, runAll } from "../lib/run.svelte";
   import { saved } from "../lib/saved.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
 
   let { tab }: { tab: Tab } = $props();
