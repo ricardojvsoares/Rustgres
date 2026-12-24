@@ -393,7 +393,7 @@ fn columns_come_in_order_of_appearance() {
             [
                 row(1, 1, &[number("1")]),
                 row(2, 2, &[number("3"), number("2")]),
-                row(3, 3, &[Value::Null, Value::Null]),
+                row(3, 3, &[Value::Missing, Value::Missing]),
             ]
         );
     }
@@ -414,7 +414,7 @@ fn brackets_in_text_do_not_count() {
             row(3, 1, &[text("{[")]),
             row(4, 1, &[text("\"}")]),
             row(5, 1, &[text("\\")]),
-            row(6, 1, &[Value::Null, text("\\\"]")]),
+            row(6, 1, &[Value::Missing, text("\\\"]")]),
         ]
     );
 }

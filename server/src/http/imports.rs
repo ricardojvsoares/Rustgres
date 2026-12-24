@@ -177,7 +177,7 @@ fn read_start(start: &Start) -> std::result::Result<(Preview, usize), String> {
 
 fn cell(value: &Value, allowance: &mut usize) -> Cell {
     let text = match value {
-        Value::Null => None,
+        Value::Null | Value::Missing => None,
         Value::Text(text) | Value::Number(text) | Value::Json(text) => Some(text.as_str()),
         Value::Bool(true) => Some("true"),
         Value::Bool(false) => Some("false"),

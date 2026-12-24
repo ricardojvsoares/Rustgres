@@ -255,6 +255,8 @@ impl Import {
         let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
         let rows = Rows {
             header: matches!(request.format, Format::Csv(_)),
+            complete: matches!(request.existing, Existing::Match { update: true, .. })
+                && !matches!(request.format, Format::Csv(_)),
             seen: request.seen.into_iter().collect(),
             targets,
             known: 0,
@@ -902,7 +904,7 @@ impl Target {
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
         Ok(Some(match (value, self.list) {
-            (Value::Null, _) => return Ok(None),
+            (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
                 let mut out = String::new();
                 self.array(&list, delimiter, 1, &mut out)?;
@@ -922,7 +924,7 @@ impl Target {
             Value::Text(text) if self.json => serde_json::json!(text).to_string(),
             Value::Text(text) | Value::Number(text) | Value::Json(text) => text,
             Value::Bool(value) => value.to_string(),
-            Value::Null => "NULL".to_owned(),
+            Value::Null | Value::Missing => "NULL".to_owned(),
         }
     }
 
@@ -977,6 +979,9 @@ struct Rows {
     targets: Vec<Target>,
     /// Whether all names come before the first row.
     header: bool,
+    /// Whether each JSON object must have all names, because updating would clear the column of a
+    /// missing one. A CSV file has a name for every row or for none.
+    complete: bool,
     seen: HashSet<String>,
     /// How many names of the file were looked at.
     known: usize,
@@ -1004,7 +1009,14 @@ impl Rows {
         for (n, target) in (1..).zip(&self.targets) {
             // Nothing else needs the value.
             let value = target.place.and_then(|place| values.get_mut(place));
-            let value = value.map_or(Value::Null, |value| mem::replace(value, Value::Null));
+            let value = value.map_or(Value::Missing, |value| mem::replace(value, Value::Null));
+            if self.complete && value == Value::Missing {
+                let message = format!(
+                    "The row has no \"{}\", and updating would clear it. Write null to do that.",
+                    shorten(&target.from)
+                );
+                return self.problems.add(number, line, Some(&target.from), &message);
+            }
             match target.text(value) {
                 // A name that is left out is NULL.
                 Ok(None) => {}
@@ -1016,7 +1028,8 @@ impl Rows {
         }
         lines.add(number, line, texts);
         for (place, unexpected) in &mut self.unexpected {
-            let has_value = values.get(*place).is_some_and(|value| *value != Value::Null);
+            let value = values.get(*place).unwrap_or(&Value::Missing);
+            let has_value = !matches!(value, Value::Null | Value::Missing);
             unexpected.rows += u64::from(has_value);
         }
     }

@@ -733,6 +733,63 @@ async fn rows_with_the_same_key_are_updated() {
     .await;
 }
 
+/// A name that an object lacks is no wish to clear the value in the table.
+#[tokio::test]
+async fn an_update_does_not_clear_what_a_row_does_not_name() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "drop table if exists t; create table t(id int primary key, a text, b text);
+                      insert into t values (1, 'a', 'b'), (2, 'a', 'b'), (3, 'a', 'b')";
+        let rows = [
+            "{\"id\":1,\"a\":\"new\"}",
+            "{\"id\":2,\"b\":\"new\"}",
+            "{\"id\":3,\"a\":null,\"b\":\"new\"}",
+            "{\"a\":\"new\",\"b\":\"new\"}",
+        ];
+        let lacks = |name: &str| {
+            format!(
+                "The row has no \"{name}\", and updating would clear it. Write null to do that."
+            )
+        };
+        let (a, b, id) = (lacks("a"), lacks("b"), lacks("id"));
+        for (format, file) in
+            [("jsonl", rows.join("\n")), ("json", format!("[{}]", rows.join(",\n")))]
+        {
+            let request = |update: bool| {
+                let mut request = matching("t", &["id", "a", "b"], &["id"], update);
+                request["format"] = json!({ "type": format });
+                request
+            };
+            let expected = [(1, 1, "b", &*b), (2, 2, "a", &*a), (4, 4, "id", &*id)];
+            client.batch_execute(create).await.unwrap();
+            let problems = invalid(import(&db, request(true), &file).await);
+            assert_eq!((problems.rows, listed(&problems)), (3, expected.to_vec()));
+            let done = import(&db, skipping(request(true)), &file).await.unwrap();
+            assert_eq!((done.read, done.updated, done.invalid), (4, 1, problems));
+            let all = "select * from t order by id";
+            assert_eq!(texts(&client, all).await, ["(1,a,b)", "(2,a,b)", "(3,,new)"]);
+
+            // Without an update nothing is cleared, so a missing value is just NULL.
+            let file = "{\"id\":1,\"a\":\"new\"}\n{\"id\":5,\"b\":\"new\"}";
+            let mut leave = request(false);
+            leave["format"] = json!({ "type": "jsonl" });
+            let done = import(&db, leave, file).await.unwrap();
+            assert_eq!((done.inserted, done.kept), (1, 1));
+            assert_eq!(texts(&client, "select * from t where id = 5").await, ["(5,,new)"]);
+        }
+        let mut csv = request("csv", "t", &[("column_1", "id"), ("column_2", "a")]);
+        csv["existing"] = json!({ "rows": "match", "key": ["id"], "update": true });
+        csv["format"] = json!({ "type": "csv", "header": false });
+        let done = import(&db, csv.clone(), "1,").await.unwrap();
+        assert_eq!(done.updated, 1);
+        assert_eq!(texts(&client, "select a from t where id = 1").await, ["()"]);
+        csv["columns"][1]["from"] = json!("column_3");
+        let message = refused(import(&db, csv, "1,new").await);
+        assert_eq!(message, "The file has no column \"column_3\".");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rows_with_the_same_key_are_kept() {
     both(|db| async move {

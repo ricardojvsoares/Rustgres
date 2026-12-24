@@ -23,6 +23,9 @@ pub struct Into {
     schema: String,
     table: String,
     columns: Vec<Mapped>,
+    /// The choice of the user, when there is one already.
+    #[serde(default)]
+    existing: Existing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -52,16 +55,9 @@ pub async fn warnings(
     (text, last): (&[u8], bool),
     rows: u64,
 ) -> Result<Vec<Warning>, ImportFail> {
-    let Into { schema, table, columns } = into;
-    let request = Request {
-        schema,
-        table,
-        format,
-        columns,
-        seen: Vec::new(),
-        existing: Existing::Keep,
-        skip_invalid: true,
-    };
+    let Into { schema, table, columns, existing } = into;
+    let request =
+        Request { schema, table, format, columns, seen: Vec::new(), existing, skip_invalid: true };
     let work = async { Import::begin(config, request).await?.warnings(text, last, rows).await };
     match tokio::time::timeout(PATIENCE, work).await {
         Ok(found) => found,

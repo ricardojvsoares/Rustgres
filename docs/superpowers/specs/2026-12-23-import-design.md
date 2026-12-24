@@ -146,6 +146,9 @@ request that names none of them appends.
   matches no rows of a table with rules for `INSERT` or `UPDATE`.
 - All columns of the key must get values from the file. Every other chosen column
   is updated.
+- An object of a JSON file that lacks the name of a chosen column is an invalid
+  row when rows are updated, because the update would clear that column. An
+  explicit `null` clears it.
 - Repeated keys are found after the conversion, with the collation of the index:
   `1` and `01` are the same integer. NULL is never the same, unless the index
   says so. The message names the line of the first one.

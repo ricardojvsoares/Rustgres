@@ -194,6 +194,41 @@ async fn a_preview_warns_about_null_and_decimals() {
     .await;
 }
 
+/// What is wrong with a row can depend on what happens to the rows that are there.
+#[tokio::test]
+async fn a_preview_knows_the_choice_for_existing_rows() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(id int primary key, a text)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let ask = async |existing: Value| {
+            let mut into = json!({
+                "schema": "public", "table": "t",
+                "columns": [{ "from": "id", "to": "id" }, { "from": "a", "to": "a" }],
+            });
+            if !existing.is_null() {
+                into["existing"] = existing;
+            }
+            let text = "{\"id\":1}\n{\"id\":2,\"a\":null}\n";
+            let body =
+                json!({ "format": { "type": "jsonl" }, "text": text, "last": true, "into": into });
+            app.post(&format!("/api/connections/{id}/imports/preview"), body).await.ok().json()
+        };
+        let by = |key: &str, update| json!({ "rows": "match", "key": [key], "update": update });
+        for existing in [Value::Null, json!({ "rows": "replace" }), by("id", false)] {
+            let answer = ask(existing).await;
+            assert_eq!((&answer["warnings"], &answer["reason"]), (&json!([]), &Value::Null));
+        }
+        let message = "The row has no \"a\", and updating would clear it. Write null to do that.";
+        assert_eq!(warnings(&ask(by("id", true)).await, "invalid"), [(1, "a", message)]);
+        // What the import would refuse from the start is said as well.
+        let answer = ask(by("a", true)).await;
+        assert!(answer["reason"].as_str().unwrap().starts_with("No primary key"), "{answer}");
+        assert_eq!(answer["rows"].as_array().unwrap().len(), 2);
+    })
+    .await;
+}
+
 /// Nothing is said about rows that are not shown.
 #[tokio::test]
 async fn a_preview_warns_about_a_hundred_rows() {
