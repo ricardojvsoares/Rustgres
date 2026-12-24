@@ -37,8 +37,8 @@ export class Table {
   /** The statements under review. */
   review = $state.raw<string[] | null>(null);
   applying = $state(false);
-  /** Whether an import has added rows since these were read. */
-  outdated = $state(false);
+  /** How an import into the table ended since these rows were read. When it is unknown, nothing may have changed. */
+  outdated = $state<"saved" | "unknown">();
   /** The change that stopped the last attempt to apply. */
   failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
 
@@ -57,7 +57,7 @@ export class Table {
 
   async load() {
     this.discard();
-    this.outdated = false;
+    this.outdated = undefined;
     await this.tab().browse({
       schema: this.object.schema,
       table: this.object.name,

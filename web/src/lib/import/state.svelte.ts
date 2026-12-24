@@ -467,13 +467,13 @@ export class ImportState implements Importing {
     this.step = { name: "run", cancelling: false, now: { saving: false, read: 0, rows: 0, waiting: false, stuck: false } };
     const end = await this.transfer.run();
     this.step = { name: "end", end };
-    if (end.kind === "saved" || end.kind === "unknown") this.outdate();
+    if (end.kind === "saved" || end.kind === "unknown") this.outdate(end.kind);
   }
 
   /** Tells the tabs that show the table. Their staged changes are for the user to decide on. */
-  private outdate() {
+  private outdate(kind: "saved" | "unknown") {
     for (const { table, object, connectionId } of tabs.list) {
-      if (table && connectionId === this.tab.connectionId && object!.oid === this.object!.oid) table.outdated = true;
+      if (table && connectionId === this.tab.connectionId && object!.oid === this.object!.oid) table.outdated = kind;
     }
   }
 

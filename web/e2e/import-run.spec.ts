@@ -498,3 +498,24 @@ test("cancelling without an answer ends with what is known", async ({ workspace:
   await cancel(page).click();
   await expect(ended(page, UNKNOWN)).toBeVisible({ timeout: 30_000 });
 });
+
+test("a table tab does not claim that rows were imported when nobody knows", async ({ workspace: page, backend }) => {
+  await targets(page, backend);
+  await backend.sql(`${PEOPLE}; insert into people values (7, 'old')`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "people").dblclick();
+  await cell(page, "old").dblclick();
+  await page.getByLabel("Edit value").fill("mine");
+  await page.keyboard.press("Enter");
+  await openImport(page, "people");
+  let asked = 0;
+  await page.route(FINISH, (route) =>
+    asked++ ? route.fulfill({ status: 410, json: { error: { code: "import_ended", message: "This import has ended." } } }) : route.abort());
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, UNKNOWN)).toBeVisible();
+  await button(page, "Open table").click();
+  await expect(page.getByText("An import may have changed the table after these rows were read.")).toBeVisible();
+  await expect(page.getByText("Rows were imported")).toHaveCount(0);
+  await expect(cell(page, "mine")).toBeVisible();
+  await expect(button(page, "Reload rows")).toBeVisible();
+});

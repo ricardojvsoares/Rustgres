@@ -68,7 +68,7 @@
   </div>
   {#if table.outdated && table.view === "data"}
     <p class="outdated" role="status">
-      Rows were imported after these were read.
+      {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
       <button onclick={() => report(table.reload())}><Icon name="refresh" />Reload rows</button>
     </p>
   {/if}
