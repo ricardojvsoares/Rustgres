@@ -139,10 +139,12 @@
       <p>
         {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {place}.
         {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first. {screen.sideEffects}</strong>{/if}
+        {#if screen.matches}Rows with the same <span class="names">{screen.keyColumns.join(", ")}</span> are {screen.existing === "update" ? "updated" : "left as they are"}.{/if}
         {#if screen.skipInvalid}Invalid rows are skipped and listed.{/if}
       </p>
       {@render leftOver()}
-      <p class="muted">The rows go to a temporary table first. Then this runs in one transaction. If anything fails, nothing changes.</p>
+      <p class="muted">The rows go to a temporary table first. Then this runs in one transaction. If anything fails, nothing changes.
+        {#if screen.matches}EXPLAIN ANALYZE does run the INSERT, and tells how many rows were {screen.existing === "update" ? "updated" : "left"}.{/if}</p>
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <pre tabindex="0" role="region" aria-label="SQL to run">{step.sql ?? "Preparing…"}</pre>
     </div>
@@ -326,9 +328,9 @@
             <summary>
               {#if invalid}<strong class="error">{least}{rowCount(invalid)} {invalid === 1 ? "does" : "do"} not fit</strong>{screen.skipInvalid ? " and would be skipped" : ", which would stop the import"}{/if}{invalid && changed ? ". " : ""}{#if changed}<strong class="warning">{least}{values(changed)} would be changed</strong>{/if}
             </summary>
+            {#if screen.misfits.length > 1000}<p class="muted">The first 1,000 of {screen.misfits.length.toLocaleString("en")}:</p>{/if}
             <div class="list"><ImportProblems problems={screen.misfits.slice(0, 1000)} label="What does not fit" /></div>
           </details>
-            {#if screen.misfits.length > 1000}<p class="muted">The first 1,000 of {screen.misfits.length.toLocaleString("en")}:</p>{/if}
         {/if}
       </div>
       <div class="preview"><ImportPreview {screen} /></div>
