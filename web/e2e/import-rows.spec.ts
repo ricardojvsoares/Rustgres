@@ -63,6 +63,40 @@ test("replacing the rows asks for a confirmation that names the table", async ({
   await expect(radio(page, KEEP)).toBeChecked();
 });
 
+test("what is confirmed behind a question is what was reviewed", async ({ workspace: page, backend }) => {
+  await start(page, backend, PEOPLE, {});
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await radio(page, REPLACE).check();
+  await review(page);
+  const sent: string[] = [];
+  page.on("request", (request) => /chunks|finish/.test(request.url()) && sent.push(request.url()));
+  await importButton(page).click();
+  const question = page.getByRole("dialog", { name: "Replace all rows of people?" });
+  await expect(question).toBeVisible();
+  // Nobody can reach the page behind the question. If something does all the same, nothing may run.
+  await page.locator(".import").evaluate((element) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["id,name\n2,Bob\n"], "other.csv"));
+    element.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }));
+  });
+  await expect(page.locator(".import")).toContainText("other.csv");
+  await question.getByRole("button", { name: "Replace all rows" }).click();
+  await expect(rows(page)).toContainText("Bob");
+  await expect(reviewButton(page)).toBeEnabled();
+  expect(sent).toEqual([]);
+});
+
+test("another database behind the connection starts with the choice that deletes nothing", async ({ workspace: page, backend }) => {
+  await start(page, backend, PEOPLE, {});
+  await radio(page, REPLACE).check();
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("edit connection");
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Database").fill("postgres");
+  await page.getByRole("button", { name: /^Save/ }).click();
+  await expect(radio(page, KEEP)).toBeChecked();
+});
+
 test("a trigger that skips every row of a replacement is not called an empty file", async ({ workspace: page, backend }) => {
   const real = await start(page, backend, PEOPLE, { outcome: { read: 2 } });
   test.skip(real, "The server refuses this itself.");
@@ -89,6 +123,23 @@ test("a replacement by invalid rows only says that nothing was deleted", async (
   await expect(screen(page)).toContainText("No row of the file is valid, so the table was left as it was.");
   await expect(page.getByRole("region", { name: "Invalid rows" })).toContainText(message);
   if (real) expect(await backend.sql("select count(*) from people")).toEqual([["1"]]);
+});
+
+test("warnings about one table are not shown for another", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; create table texts(id text, name text)`, {
+    warnings: [{ row: 1, column: "id", kind: "invalid", message: 'invalid input syntax for type integer: "x"' }],
+  });
+  await give(page, "people.csv", "id,name\nx,Ann\n");
+  await expect(screen(page)).toContainText("1 row does not fit");
+  const { open, opened } = gate();
+  await page.route("**/imports/preview", async (route) => {
+    await opened;
+    await route.fallback().catch(() => {});
+  });
+  await field(page, "Table").selectOption("texts");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(screen(page)).not.toContainText("does not fit", { timeout: 1_000 });
+  open();
 });
 
 test("a file without rows does not empty the table", async ({ workspace: page, backend }) => {

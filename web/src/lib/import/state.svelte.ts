@@ -81,8 +81,13 @@ export class ImportState implements Importing {
 
   schema = $state("");
   object = $state.raw<CatalogObject>();
-  tables = $state.raw<CatalogObject[]>([]);
+  /** Absent while they are read. */
+  tables = $state.raw<CatalogObject[]>();
+  private lists = 0;
   target = $state.raw<Target>();
+  private targets = 0;
+  /** The database that `object` is in. */
+  private database: string;
   targetProblem = $state<string>();
   existing = $state<Existing>("keep");
   key = $state<string>();
@@ -128,6 +133,7 @@ export class ImportState implements Importing {
   ) {
     this.schema = view.schema;
     this.object = view.object;
+    this.database = this.where;
     void this.loadTables();
     void this.loadTarget();
     if (view.file) this.setFile(view.file);
@@ -298,42 +304,65 @@ export class ImportState implements Importing {
     this.tab.title = object ? `Import into ${object.name}` : "Import";
     this.existing = "keep";
     this.key = undefined;
+    this.refused = undefined;
     void this.loadTarget();
   }
 
+  private get connection() {
+    return app.connections.find((connection) => connection.id === this.tab.connectionId);
+  }
+
+  private get where() {
+    const { host, port, database } = this.connection ?? {};
+    return JSON.stringify([host, port, database]);
+  }
+
+  /** Reads again what the database has. In another one, even a table of the same name is not the one that was chosen. */
+  private reload() {
+    if (this.database === this.where) void this.loadTarget();
+    else {
+      this.database = this.where;
+      this.setTable(undefined);
+    }
+    void this.loadTables();
+  }
+
+  /** Only the newest list counts, and none is shown before it is there. */
   private async loadTables() {
     const { schema } = this;
+    const turn = ++this.lists;
+    this.tables = undefined;
     try {
       const all = await api<CatalogObject[]>("GET", `${this.path}/catalog/objects?${new URLSearchParams({ schema })}`);
-      if (schema === this.schema) this.tables = all.filter((object) => object.kind === "table");
+      if (turn === this.lists) this.tables = all.filter((object) => object.kind === "table");
     } catch (e) {
-      if (schema === this.schema) [this.tables, this.targetProblem] = [[], errorText(e)];
+      if (turn === this.lists) [this.tables, this.targetProblem] = [[], errorText(e)];
     }
   }
 
   private async loadTarget() {
     const { object } = this;
+    const turn = ++this.targets;
     this.target = undefined;
     this.targetProblem = undefined;
     if (!object) return;
     try {
       const query = new URLSearchParams({ schema: object.schema, table: object.name });
       const target = await api<Target>("GET", `${this.path}/imports/target?${query}`);
-      if (object !== this.object) return;
+      if (turn !== this.targets) return;
       this.target = target;
       const known = target.keys.some((key) => key.name === this.key);
       if (!known) this.key = (target.keys.find((key) => key.primary) ?? target.keys[0])?.name;
       if (!target.keys.length && this.matches) this.existing = "keep";
       this.refresh();
     } catch (e) {
-      if (object === this.object) this.targetProblem = errorText(e);
+      if (turn === this.targets) this.targetProblem = errorText(e);
     }
   }
 
   /** Why nothing can be imported into this table. */
   get reason(): string | null {
-    const connection = app.connections.find((c) => c.id === this.tab.connectionId);
-    return this.target?.reason ?? (connection?.readOnly ? "This connection is read-only." : null);
+    return this.target?.reason ?? (this.connection?.readOnly ? "This connection is read-only." : null);
   }
 
   /** Whether rows with the same key are looked for. */
@@ -364,9 +393,13 @@ export class ImportState implements Importing {
 
   /** The warnings that still belong to what is chosen. */
   warnings = $derived.by(() => {
+    if (this.preview?.target !== this.target) return [];
     const sent = this.preview?.sent;
     return (this.preview?.warnings ?? []).filter(({ column }) => sent?.get(column) === this.mapping.get(column));
   });
+
+  /** Why the values were not checked. */
+  unchecked = $derived(this.preview?.target === this.target ? this.preview?.reason : null);
 
   /** The rows that cannot be read, and the warnings, in the order of the file. */
   misfits = $derived.by((): Misfit[] => {
@@ -388,7 +421,7 @@ export class ImportState implements Importing {
   /** What must be done before the import can be reviewed. */
   get blocked(): string | null {
     if (!this.file) return "Choose a file first.";
-    if (!this.object) return "Choose a table first.";
+    if (this.object?.schema !== this.schema) return "Choose a table first.";
     if (this.reason || this.targetProblem || this.problem || (this.isCurrent && this.preview!.broken)) return "This cannot be imported.";
     if (!this.target || !this.isCurrent) return "Reading…";
     if (!this.mapping.size) return "Choose where at least one column goes.";
@@ -432,19 +465,22 @@ export class ImportState implements Importing {
   /** Returns to the choices. What was prepared is undone, so another review is needed. */
   back() {
     if (this.step.name === "review" && this.step.id) this.undo(this.step.id).catch(() => {});
-    // The table may be another one by now.
-    if (this.step.name === "end") void this.loadTarget();
+    if (this.step.name === "end") {
+      // Deleting all rows is chosen for one import, and never by chance for the next.
+      if (this.existing === "replace" && ["saved", "unknown"].includes(this.step.end.kind)) this.existing = "keep";
+      // The table may be another one by now.
+      this.reload();
+    }
     this.step = { name: "choose" };
   }
 
   private connectionChanged() {
-    if (this.busy) return;
-    if (this.step.name === "review") {
-      this.back();
-      this.refused = new Error("The connection was changed, so the import has to be reviewed again.");
-    }
-    void this.loadTables();
-    void this.loadTarget();
+    // How an import ended is still said of the table it was for. The choices are read again after it.
+    if (this.busy || this.step.name === "end") return;
+    const reviewed = this.step.name === "review";
+    if (reviewed) this.back();
+    this.reload();
+    if (reviewed) this.refused = new Error("The connection was changed, so the import has to be reviewed again.");
   }
 
   // The import
@@ -458,9 +494,10 @@ export class ImportState implements Importing {
     const { step, file, object } = this;
     const { id, sql } = this.step;
     if (this.existing === "replace") {
+      const { database, host, name } = this.connection!;
       const sure = await ask({
         title: `Replace all rows of ${object!.name}?`,
-        text: `Every row that is in ${object!.schema}.${object!.name} now is deleted, and the rows of ${file!.name} take their place. If anything goes wrong, the old rows stay.`,
+        text: `Every row that is in ${object!.schema}.${object!.name} now is deleted, and the rows of ${file!.name} take their place. If anything goes wrong, the old rows stay. This is the database ${database} on ${host}, the connection ${name}.`,
         sql,
         confirm: "Replace all rows",
       });

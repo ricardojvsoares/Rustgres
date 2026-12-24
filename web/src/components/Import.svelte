@@ -42,9 +42,10 @@
   const place = $derived(screen.object ? `${screen.object.schema}.${screen.object.name}` : "");
   const schemas = $derived([...new Set([screen.schema, ...catalog.schemas.map((schema) => schema.name)])]);
   /** A view is no target, but it may be what the screen was opened with. */
-  const tables = $derived(
-    !screen.object || screen.tables.some((table) => table.oid === screen.object!.oid) ? screen.tables : [screen.object, ...screen.tables],
-  );
+  const tables = $derived.by(() => {
+    const { object, tables = [] } = screen;
+    return !object || tables.some((table) => table.oid === object.oid) ? tables : [object, ...tables];
+  });
   const invalid = $derived(new Set(screen.misfits.filter(({ kind }) => kind === "invalid").map(({ row }) => row)).size);
   const changed = $derived(screen.misfits.filter(({ kind }) => kind === "changed").length);
   const names = (list: string[]) => (list.length > 12 ? `${list.slice(0, 12).join(", ")} and ${list.length - 12} more` : list.join(", "));
@@ -236,7 +237,7 @@
           </label>
           <label>Table
             <select value={String(screen.object?.oid ?? "")} onchange={(event) => screen.setTable(tables.find((table) => String(table.oid) === event.currentTarget.value))}>
-              <option value="" disabled>{tables.length ? "Choose a table" : "No tables"}</option>
+              <option value="" disabled>{tables.length ? "Choose a table" : screen.tables ? "No tables" : "Reading…"}</option>
               {#each tables as table (table.oid)}<option value={String(table.oid)}>{table.name}</option>{/each}
             </select>
           </label>
@@ -288,7 +289,7 @@
             <p>The file has no names. <button class="small" onclick={() => screen.sendInOrder()}>Match the columns in order</button></p>
           {/if}
           {@render leftOver()}
-          {#if screen.preview.reason}<p class="muted">Values were not checked yet: {screen.preview.reason}</p>{/if}
+          {#if screen.unchecked}<p class="muted">Values were not checked yet: {screen.unchecked}</p>{/if}
         {/if}
         {#if screen.misfits.length}
           <details>

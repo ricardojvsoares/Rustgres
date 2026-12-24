@@ -323,6 +323,101 @@ test("a file with very many columns stays usable", async ({ workspace: page, bac
   expect(await backend.sql("select sum(c999), count(*) from wide")).toEqual([["119880", "120"]]);
 });
 
+/** Points the connection of the page to something else, or changes it in another way. */
+async function edit(page: Page, change: () => Promise<unknown>) {
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("edit connection");
+  await page.keyboard.press("Enter");
+  await change();
+  await page.getByRole("button", { name: /^Save/ }).click();
+  await expect(screen(page)).toBeVisible();
+}
+
+test("a table of the old schema cannot be chosen for the new one", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; create table pets(id int); create schema sales; create table sales.people(id int, name text)`);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  const { open, opened } = gate();
+  await page.route("**/catalog/objects?schema=sales", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await field(page, "Schema").selectOption("sales");
+  const options = field(page, "Table").locator("option");
+  await expect(options).toHaveText(["Reading…"]);
+  // The list of the first schema is asked for later, but arrives first. Then the second one is chosen again.
+  await field(page, "Schema").selectOption("public");
+  await expect(options).toHaveText(["Choose a table", "people", "pets"]);
+  open();
+  await page.waitForTimeout(300);
+  await expect(options).toHaveText(["Choose a table", "people", "pets"]);
+  await field(page, "Schema").selectOption("sales");
+  await expect(options).toHaveText(["Choose a table", "people"]);
+  await expect(reviewButton(page)).toBeDisabled();
+  await field(page, "Table").selectOption("people");
+  await reviewButton(page).click();
+  await expect(page.getByRole("region", { name: "SQL to run" })).toContainText('INSERT INTO "sales"."people"');
+});
+
+test("a late answer about the old connection changes nothing", async ({ workspace: page, backend }) => {
+  const { open, opened } = gate();
+  await targets(page, backend);
+  let asked = 0;
+  const columns = (name: string) => ({ columns: [{ name, typeName: "text", writable: true, required: false }], keys: [], reason: null });
+  await page.route("**/imports/target?*", async (route) => {
+    if (asked++) return route.fulfill({ json: columns("fresh") });
+    await opened;
+    await route.fulfill({ json: columns("old") });
+  });
+  const lists = gate();
+  await backend.sql(`${PEOPLE}; create table gone(id int)`);
+  await button(page, "Refresh all schemas").click();
+  await expect(treeItem(page, "gone")).toBeVisible();
+  let listed = 0;
+  await page.route("**/catalog/objects?schema=public", async (route) => {
+    if (listed++) return route.continue();
+    const response = await route.fetch();
+    await lists.opened;
+    await route.fulfill({ response });
+  });
+  await treeItem(page, "people").click({ button: "right" });
+  await menuItem(page, "Import a file…").click();
+  await give(page, "people.csv", "fresh,old\n1,2\n");
+  await backend.sql("drop table gone");
+  await edit(page, () => page.getByLabel("Read-only").check());
+  await expect(target(page, "fresh")).toHaveValue("fresh").catch(() => {});
+  await edit(page, () => page.getByLabel("Read-only").uncheck());
+  await expect(target(page, "fresh")).toHaveValue("fresh");
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "people"]);
+  open();
+  lists.open();
+  await page.waitForTimeout(500);
+  await expect(target(page, "fresh")).toHaveValue("fresh");
+  await expect(target(page, "old")).toHaveValue("");
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "people"]);
+});
+
+test("another database behind the connection has its own tables", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  await expect(target(page, "id")).toHaveValue("id");
+  await edit(page, () => page.getByLabel("Database").fill("postgres"));
+  await expect(field(page, "Table").locator("option")).toHaveText(["No tables"]);
+  await expect(screen(page)).toContainText("Choose a table first.");
+  await expect(target(page, "id")).toHaveCount(0);
+});
+
+test("a refusal is gone when another table is chosen", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; create table pets(id int, name text)`);
+  await page.route(/\/connections\/[^/]+\/imports$/, (route) =>
+    route.fulfill({ status: 422, json: { error: { code: "invalid", message: "This role may not write to people." } } }));
+  await give(page, "people.csv", "id,name\n1,x\n");
+  await reviewButton(page).click();
+  await expect(screen(page).getByRole("alert")).toContainText("may not write to people");
+  await field(page, "Table").selectOption("pets");
+  await expect(target(page, "id")).toHaveValue("id");
+  await expect(screen(page).getByRole("alert")).toHaveCount(0);
+});
+
 test("a byte order mark counts more than a choice for another file", async ({ workspace: page, backend }) => {
   await start(page, backend);
   await give(page, "a.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
