@@ -499,6 +499,57 @@ test("cancelling without an answer ends with what is known", async ({ workspace:
   await expect(ended(page, UNKNOWN)).toBeVisible({ timeout: 30_000 });
 });
 
+test("a tab closed without an answer says that nobody knows", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  await silence(page);
+  await page.route(ONE_IMPORT, (route) => route.abort());
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await page.getByRole("button", { name: "Close Import into people" }).click();
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(page.getByText("Nobody can tell whether the rows of the import into people were saved.")).toBeVisible({ timeout: 30_000 });
+});
+
+test("a tab closed after the login has run out says that nobody knows", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await silence(page);
+  await page.route(ONE_IMPORT, (route) =>
+    route.fulfill({ status: 401, json: { error: { code: "login_required", message: "Log in first." } } }));
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await page.getByRole("button", { name: "Close Import into people" }).click();
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(page.getByText("Nobody can tell whether the rows of the import into people were saved.")).toBeVisible();
+});
+
+test("an import that ends behind the question says that its rows were saved", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const { open, opened } = gate();
+  await page.route(FINISH, async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await begin(page, "people.csv", TWO);
+  await page.getByRole("button", { name: "Close Import into people" }).click();
+  await expect(question(page)).toBeVisible();
+  open();
+  await expect(page.locator(".import h2")).toHaveText(SAVED);
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(screen(page)).toHaveCount(0);
+  await expect(page.getByText("It was too late to stop the import into people. Its rows were saved.")).toBeVisible();
+});
+
+test("a page closed while Postgres writes lets it finish", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE};${SLOW.replace("30", "2")}`);
+  await begin(page, "people.csv", "id,name\n1,Ann\n");
+  await sleeping(backend);
+  const asked = page.waitForEvent("dialog");
+  await page.close({ runBeforeUnload: true });
+  await (await asked).accept();
+  await expect.poll(() => count(backend)).toBe(1);
+});
+
 test("a table tab does not claim that rows were imported when nobody knows", async ({ workspace: page, backend }) => {
   await targets(page, backend);
   await backend.sql(`${PEOPLE}; insert into people values (7, 'old')`);
@@ -518,4 +569,25 @@ test("a table tab does not claim that rows were imported when nobody knows", asy
   await expect(page.getByText("Rows were imported")).toHaveCount(0);
   await expect(cell(page, "mine")).toBeVisible();
   await expect(button(page, "Reload rows")).toBeVisible();
+});
+
+test("deleting the connection says that an import is stopped", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeVisible();
+  const choose = async () => {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("delete connection");
+    await page.keyboard.press("Enter");
+  };
+  await choose();
+  const dialog = page.getByRole("dialog", { name: "Delete shop?" });
+  await expect(dialog).toContainText("It also stops the import into people.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await cancel(page).click();
+  await expect(ended(page, "The import was cancelled")).toBeVisible();
+  await choose();
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toContainText("import");
 });

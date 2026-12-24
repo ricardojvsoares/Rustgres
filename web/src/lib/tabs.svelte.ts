@@ -60,6 +60,8 @@ export type View =
 export interface Importing {
   /** Whether the file is being sent or written. */
   readonly busy: boolean;
+  /** The name of the table. */
+  readonly into: string;
   /** Takes a file that was dropped. False while it is busy with another one. */
   take(file: File): boolean;
   cancel(): Promise<void>;

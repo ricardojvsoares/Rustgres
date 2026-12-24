@@ -39,9 +39,11 @@ export function explain(analyze: boolean) {
 
 export async function deleteConnection(connection: Connection | undefined = currentConnection()) {
   if (!connection) return;
+  const running = tabs.list.flatMap(({ connectionId, importing }) => (connectionId === connection.id && importing?.busy ? [importing.into] : []));
   const sure = await ask({
     title: `Delete ${connection.name}?`,
-    text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched.",
+    text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched."
+      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : ""),
     confirm: "Delete connection",
   });
   if (!sure) return;

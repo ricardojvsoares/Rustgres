@@ -552,13 +552,27 @@ export class ImportState implements Importing {
     return true;
   }
 
+  /** The table that rows go into, for a sentence about it. */
+  get into() {
+    return this.object?.name ?? "";
+  }
+
   async mayLeave(action: string) {
     if (!this.busy) return true;
-    return ask({
+    const sure = await ask({
       title: `Stop the import into ${this.object!.name}?`,
       text: `${action} stops it, and nothing is written to the table. Only when Postgres has saved the rows already, they stay.`,
       confirm: "Stop the import",
     });
+    // It may have ended behind the question, and its screen is about to go.
+    if (sure && this.step.name === "end") this.say(this.step.end);
+    return sure;
+  }
+
+  /** Says how an import ended that has no screen any more. When it was stopped, that is what was asked for. */
+  private say(end: End) {
+    if (end.kind === "saved") app.notice = `It was too late to stop the import into ${this.into}. Its rows were saved.`;
+    if (end.kind === "unknown") app.notice = `Nobody can tell whether the rows of the import into ${this.into} were saved. Look before you import them again.`;
   }
 
   async leave(closing = false) {
@@ -574,11 +588,9 @@ export class ImportState implements Importing {
     this.stopWatching();
     if (step.name === "review" && step.id) await this.undo(step.id).catch(() => {});
     if (step.name !== "run") return;
-    const { name } = this.object!;
-    const stopped = transfer!.cancel().then(async (end) => {
-      await transfer!.forgotten;
-      if (end.kind === "saved") app.notice = `It was too late to stop the import into ${name}. Its rows were saved.`;
-      if (end.kind === "unknown") app.notice = `Nobody can tell whether the rows of the import into ${name} were saved. Look before you import them again.`;
+    const stopped = transfer!.cancel(true).then((end) => {
+      this.say(end);
+      return transfer!.forgotten;
     });
     await Promise.race([stopped, new Promise((done) => setTimeout(done, LEAVE_WITHIN))]);
   }
