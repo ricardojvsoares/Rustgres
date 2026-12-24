@@ -111,6 +111,47 @@ test("a file dropped elsewhere does not make the browser leave", async ({ worksp
   await expect(page.getByLabel("Database")).toBeVisible();
 });
 
+test("a covered workspace takes no file", async ({ workspace: page, backend }, info) => {
+  const file = info.outputPath("people.csv");
+  await start(page, backend, file);
+  const at = await table(page).boundingBox();
+  const behind = async (cover: Locator) => {
+    await expect(cover).toBeVisible();
+    // Where the lower left corner of the table was.
+    const place = { boundingBox: async () => ({ x: at!.x, y: at!.y + at!.height - 40, width: 40, height: 40 }) } as Locator;
+    await drag(page, place, { files: [file] }, false);
+    await expect(page.locator("[data-dropping]")).toHaveCount(0);
+    await drag(page, place, { files: [file] });
+  };
+  const command = async (name: string) => {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type(name);
+    await page.keyboard.press("Enter");
+  };
+  await page.keyboard.press("Control+,");
+  await behind(page.getByRole("dialog", { name: "Settings" }));
+  await page.keyboard.press("Escape");
+  await command("Manage connections");
+  await behind(page.getByRole("heading", { name: "Connections" }));
+  await button(page, "Open shop").click();
+  await button(page, "Add connection").click();
+  await behind(page.getByLabel("Database"));
+  await button(page, "Cancel").click();
+  await expect(table(page)).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Import into people" })).toHaveCount(0);
+});
+
+test("a dropped file is kept when the screen cannot be loaded at first", async ({ workspace: page, backend }, info) => {
+  const file = info.outputPath("people.csv");
+  await start(page, backend, file);
+  await page.route("**/assets/*", (route) => route.abort());
+  await drag(page, table(page), { files: [file] });
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await page.unroute("**/assets/*");
+  await button(page, "Try again").click();
+  await expect(rows(page)).toContainText("Ann");
+});
+
 test("the editor still takes a dropped file as text", async ({ workspace: page }, info) => {
   const file = info.outputPath("query.sql");
   writeFileSync(file, "select 'dropped'");
