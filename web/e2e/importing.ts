@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, type Backend } from "./fixtures";
 import { button, menuItem, treeItem } from "./helpers";
+import type { Affected } from "../src/lib/import/words";
 
 /** What `GET …/imports/target` answers, read from the database by hand. */
 const TARGET = (schema: string, table: string) => `
@@ -25,8 +26,8 @@ export async function hasRowsStep(backend: Backend) {
   return (await reply.json()).error.message !== "Not found.";
 }
 
-/** Answers for the columns of a table while the server cannot. */
-export async function targets(page: Page, backend: Backend) {
+/** Answers for the columns of a table while the server cannot. Without `affects`, it is left out as an older server would. */
+export async function targets(page: Page, backend: Backend, affects?: Affected[]) {
   if (await hasRowsStep(backend)) return;
   await page.route("**/imports/target?*", async (route) => {
     const { pathname, searchParams: query } = new URL(route.request().url());
@@ -35,7 +36,7 @@ export async function targets(page: Page, backend: Backend) {
       // In a session of its own, because the test may be using the one of `backend.sql` now.
       const reply = await backend.api.post("/api/tabs/targets/run", { data: { connectionId: pathname.split("/")[3], script } });
       const row = (await reply.text()).split("\n").find((line) => line.startsWith("["))!;
-      await route.fulfill({ json: JSON.parse(JSON.parse(row)[0]) });
+      await route.fulfill({ json: { ...JSON.parse(JSON.parse(row)[0]), affects } });
     } catch {
       // The test has ended, and its database is gone. Otherwise the screen says that this failed.
       await route.abort().catch(() => {});

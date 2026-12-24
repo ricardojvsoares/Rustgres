@@ -136,7 +136,7 @@
     <div class="scroll">
       <p>
         {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {place}.
-        {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first.</strong>{/if}
+        {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first. {screen.sideEffects}</strong>{/if}
         {#if screen.skipInvalid}Invalid rows are skipped and listed.{/if}
       </p>
       {@render leftOver()}
@@ -412,7 +412,7 @@
   .key { max-width: 320px; margin: 2px 0 8px 23px; }
   p:has(> :global(svg)) { display: flex; gap: 8px; }
   p > :global(svg) { flex: none; margin-top: 2px; }
-  .warning { color: var(--warning-text); }
+  .warning { color: var(--warning-text); overflow-wrap: anywhere; }
   .names { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
   .problem { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 8px; background: var(--danger-soft); }
   .problem > :global(svg) { flex: none; color: var(--danger-text); }

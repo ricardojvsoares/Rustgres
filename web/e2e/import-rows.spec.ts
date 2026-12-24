@@ -4,6 +4,7 @@ import { button, cell } from "./helpers";
 import {
   ended, field, gate, give, importButton, openImport, pretend, reviewButton, rows, screen, target, targets, type Pretended,
 } from "./importing";
+import type { Affected } from "../src/lib/import/words";
 
 // These need step 3 of importing. While the server does not have it, `pretend` answers in its place.
 // With a server that has it, nothing is pretended, and the tests look into the database as well.
@@ -12,8 +13,8 @@ const PEOPLE = "create table people(id int primary key, name text not null, pric
 const SAVED = "public.people has the rows of the file";
 
 /** Opens the screen. Returns whether the server does all of the work itself. */
-async function start(page: Page, backend: Backend, sql: string, pretended: Pretended) {
-  await targets(page, backend);
+async function start(page: Page, backend: Backend, sql: string, pretended: Pretended, affects?: Affected[]) {
+  await targets(page, backend, affects);
   await backend.sql(sql);
   await openImport(page, "people");
   return pretend(page, backend, pretended);
@@ -50,6 +51,8 @@ test("replacing the rows asks for a confirmation that names the table", async ({
   await importButton(page).click();
   await expect(question).toContainText("Every row that is in public.people now is deleted, and the rows of people.csv take their place.");
   await expect(question).toContainText(`This is the database ${backend.database} on ${server.host}, the connection shop.`);
+  // No other table refers to this one, or the server does not say so.
+  await expect(question).not.toContainText(/refer|undefined/);
   await question.getByRole("button", { name: "Cancel" }).click();
   await expect(importButton(page)).toBeVisible();
   expect(await backend.sql("select count(*) from people")).toEqual([["2"]]);
@@ -61,6 +64,31 @@ test("replacing the rows asks for a confirmation that names the table", async ({
   // The next file starts with the choice that deletes nothing.
   await button(page, "Import another file").click();
   await expect(radio(page, KEEP)).toBeChecked();
+});
+
+test("replacing the rows says what happens to other tables", async ({ workspace: page, backend }) => {
+  const refers = (table: string, action: string) => `create table ${table}(id int primary key, person int default 1 references people on delete ${action})`;
+  await start(
+    page, backend,
+    [PEOPLE, refers("invoices", "cascade"), refers("orders", "cascade"), refers("notes", "set null"), refers("marks", "set default")].join(";"), {},
+    [
+      { schema: "public", table: "invoices", action: "delete" },
+      { schema: "public", table: "orders", action: "delete" },
+      { schema: "public", table: "notes", action: "setNull" },
+      { schema: "public", table: "marks", action: "setDefault" },
+    ],
+  );
+  const effects = "Rows of public.invoices and public.orders that refer to the old rows are deleted too. "
+    + "In public.notes the reference is set to NULL. In public.marks the reference is set to its default.";
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await review(page);
+  await expect(screen(page)).not.toContainText("refer");
+  await button(page, "Back to the choices").click();
+  await radio(page, REPLACE).check();
+  await review(page);
+  await expect(screen(page)).toContainText(`Every row that is there now is deleted first. ${effects}`);
+  await importButton(page).click();
+  await expect(page.getByRole("dialog")).toContainText(`take their place. ${effects} If anything goes wrong, the old rows stay.`);
 });
 
 test("what is confirmed behind a question is what was reviewed", async ({ workspace: page, backend }) => {

@@ -32,7 +32,7 @@
 </dialog>
 
 <style>
-  dialog { width: min(460px, 92vw); padding: 20px; }
+  dialog { width: min(460px, 92vw); padding: 20px; overflow-wrap: anywhere; }
   p { margin: 6px 0 0; color: var(--muted); }
   pre { max-height: 200px; margin: 14px 0 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   label { display: flex; align-items: center; gap: 8px; margin-top: 14px; }

@@ -6,7 +6,7 @@ import { tabs, type Importing, type Tab, type View } from "../tabs.svelte";
 import { guessEncoding, guessFormat, markedEncoding, parts, start, Unreadable, type Encoding, type FileType } from "./decode";
 import { choose, inOrder, leftOver, match, type Chosen, type TargetColumn } from "./match";
 import { Transfer, type End, type Now, type Outcome, type Problem } from "./transfer";
-import type { Existing } from "./words";
+import { sideEffects, type Affected, type Existing } from "./words";
 
 /** How much of a file a preview reads: more and more until there are enough rows. */
 const STARTS = [256 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024];
@@ -51,6 +51,8 @@ interface Target {
   columns: TargetColumn[];
   keys: { name: string; primary: boolean; columns: string[] }[];
   reason: string | null;
+  /** Other tables that change when all rows are deleted. A server that does not say so leaves it out. */
+  affects?: Affected[];
 }
 
 /** Which part of the screen is shown. */
@@ -418,6 +420,11 @@ export class ImportState implements Importing {
     return this.target?.keys.find((key) => key.name === this.key)?.columns.filter((name) => !filled.has(name)) ?? [];
   });
 
+  /** What replacing the rows does to other tables. */
+  get sideEffects() {
+    return this.existing === "replace" ? sideEffects(this.target?.affects ?? []) : "";
+  }
+
   /** What must be done before the import can be reviewed. */
   get blocked(): string | null {
     if (!this.file) return "Choose a file first.";
@@ -503,7 +510,7 @@ export class ImportState implements Importing {
       const { database, host, name } = this.connection!;
       const sure = await ask({
         title: `Replace all rows of ${object!.name}?`,
-        text: `Every row that is in ${object!.schema}.${object!.name} now is deleted, and the rows of ${file!.name} take their place. If anything goes wrong, the old rows stay. This is the database ${database} on ${host}, the connection ${name}.`,
+        text: `Every row that is in ${object!.schema}.${object!.name} now is deleted, and the rows of ${file!.name} take their place.${this.sideEffects && ` ${this.sideEffects}`} If anything goes wrong, the old rows stay. This is the database ${database} on ${host}, the connection ${name}.`,
         sql,
         confirm: "Replace all rows",
       });

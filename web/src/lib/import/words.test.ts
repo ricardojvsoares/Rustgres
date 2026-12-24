@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { fileSize, notWritten, summary } from "./words";
+import { fileSize, notWritten, sideEffects, summary, type Affected } from "./words";
 import type { Outcome } from "./transfer";
 
 const outcome = (change: Partial<Outcome>): Outcome => ({
@@ -22,4 +22,20 @@ test("the result says exactly what happened", () => {
 test("rows that are missing without a reason are named", () => {
   expect(notWritten(outcome({ read: 9, inserted: 2, updated: 1, kept: 1, invalid: { rows: 2, first: [] } }))).toBe(3);
   expect(notWritten(outcome({ read: 2, inserted: 2 }))).toBe(0);
+});
+
+test("what replacing does to other tables is said in sentences", () => {
+  const tables = (action: Affected["action"], ...names: string[]) => names.map((table) => ({ schema: "public", table, action }));
+  expect(sideEffects([])).toBe("");
+  expect(sideEffects(tables("delete", "orders"))).toBe("Rows of public.orders that refer to the old rows are deleted too.");
+  expect(sideEffects([...tables("setNull", "notes"), ...tables("delete", "orders", "invoices"), ...tables("setDefault", "marks")])).toBe(
+    "Rows of public.orders and public.invoices that refer to the old rows are deleted too. "
+      + "In public.notes the reference is set to NULL. In public.marks the reference is set to its default.",
+  );
+  // Two foreign keys of one table are one table.
+  expect(sideEffects(tables("setNull", "notes", "notes"))).toBe("In public.notes the reference is set to NULL.");
+  expect(sideEffects(tables("setNull", "a", "b", "c", "d", "e"))).toBe(
+    "In public.a, public.b, public.c, public.d and public.e the reference is set to NULL.");
+  expect(sideEffects(tables("delete", "a", "b", "c", "d", "e", "f", "g", "h"))).toBe(
+    "Rows of public.a, public.b, public.c, public.d, public.e and 3 more that refer to the old rows are deleted too.");
 });

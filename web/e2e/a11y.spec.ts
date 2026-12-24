@@ -130,8 +130,11 @@ for (const theme of ["dark", "light"] as const) {
   test(`importing a file has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {
     test.setTimeout(60_000);
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
-    await targets(page, backend);
-    await backend.sql("create table people(id int primary key, name text not null, price numeric(6, 2))");
+    // Long names must not widen the question.
+    const others = Array.from({ length: 5 }, (_, i) => `${i}${"_long".repeat(12)}`);
+    await targets(page, backend, others.map((table, i) => ({ schema: "public", table, action: i ? "delete" : "setNull" })));
+    await backend.sql(["create table people(id int primary key, name text not null, price numeric(6, 2))",
+      ...others.map((name, i) => `create table "${name}"(id int references people on delete ${i ? "cascade" : "set null"})`)].join(";"));
     const message = 'invalid input syntax for type integer: "x"';
     const pretended: Pretended = {
       warnings: [
@@ -156,11 +159,13 @@ for (const theme of ["dark", "light"] as const) {
     await screen(page).getByRole("radio", { name: "Delete them all first" }).check();
     await reviewButton(page).click();
     await expect(importButton(page)).toBeEnabled();
+    await expect(screen(page)).toContainText("that refer to the old rows are deleted too");
     await check(page, "import review");
     let lost = true;
     await page.route("**/imports/*/chunks/*", (route) => (lost ? route.abort() : route.fallback()));
     await importButton(page).click();
-    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByRole("dialog")).toContainText("the reference is set to NULL");
+    expect(await page.getByRole("dialog").evaluate((dialog) => dialog.scrollWidth - dialog.clientWidth)).toBe(0);
     await check(page, "import question");
     await button(page, "Replace all rows").click();
     await expect(screen(page)).toContainText("Trying again…");
