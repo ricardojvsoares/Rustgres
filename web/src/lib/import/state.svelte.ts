@@ -1,5 +1,5 @@
 import { untrack } from "svelte";
-import { api, ApiFail, errorText, request, type Cell } from "../api";
+import { api, ApiFail, errorText, request, wordless, type Cell } from "../api";
 import { app, ask, report } from "../app.svelte";
 import type { CatalogObject } from "../catalog.svelte";
 import { tabs, type Importing, type Tab, type View } from "../tabs.svelte";
@@ -403,7 +403,10 @@ export class ImportState implements Importing {
     }
   }
 
-  private undo = (id: string, keepalive = false) => request("DELETE", `/imports/${id}`, undefined, { keepalive }).then(() => {});
+  private async undo(id: string, keepalive = false) {
+    const { status } = await request("DELETE", `/imports/${id}`, undefined, { keepalive });
+    if (status !== 204) throw wordless(status);
+  }
 
   /** Returns to the choices. What was prepared is undone, so another review is needed. */
   back() {
@@ -445,9 +448,16 @@ export class ImportState implements Importing {
     }
     const none = { updated: 0, kept: 0, deleted: 0, invalid: { rows: 0, first: [] } };
     const calls = {
-      part: async (number: number, text: string, signal: AbortSignal) =>
-        (await request("PUT", `/imports/${id}/chunks/${number}`, text, { signal })).json(),
-      finish: async (count: number): Promise<Outcome> => ({ ...none, ...(await api<Outcome>("POST", `/imports/${id}/finish`, { parts: count })) }),
+      part: async (number: number, text: string, signal: AbortSignal) => {
+        const taken = await api<{ rows: number }>("PUT", `/imports/${id}/chunks/${number}`, text, { signal });
+        if (typeof taken?.rows !== "number") throw wordless(200);
+        return taken;
+      },
+      finish: async (count: number): Promise<Outcome> => {
+        const outcome = await api<Outcome>("POST", `/imports/${id}/finish`, { parts: count });
+        if (typeof outcome?.inserted !== "number") throw wordless(200);
+        return { ...none, ...outcome };
+      },
       undo: () => this.undo(id),
     };
     this.transfer = new Transfer(calls, parts(file!, this.encoding), (now) => {

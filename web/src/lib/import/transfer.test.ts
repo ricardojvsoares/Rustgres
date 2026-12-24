@@ -11,8 +11,11 @@ const ended = () => new ApiFail(410, "import_ended", "This import has ended and 
 const pg = (kind: PgFail["kind"]) =>
   new ApiFail(422, "postgres", kind, { kind, message: kind, detail: null, hint: null, sqlstate: null, position: null });
 
-/** What happens to a request: it is lost on its way, or its answer is. */
-type Fate = "lost" | "unanswered" | undefined;
+/** The page of a proxy, or an answer that broke off. The status is all there is. */
+const wordless = (status: number) => new ApiFail(status, "unknown", "");
+
+/** What happens to a request: it is lost on its way, or its answer is. A number is what a proxy says instead. */
+type Fate = "lost" | "unanswered" | number | undefined;
 
 /** Behaves as `pg/import.rs` does. */
 class Server {
@@ -45,6 +48,7 @@ class Server {
       if (this.held[what]) await Promise.race([this.held[what], hungUp, this.stopped]);
       const answer = work();
       if (fate === "unanswered") throw offline();
+      if (typeof fate === "number") throw wordless(fate);
       return answer;
     } finally {
       this.busy--;
@@ -118,7 +122,7 @@ test("a file without rows is finished too", async () => {
 });
 
 test("a lost request or answer neither loses rows nor sends them twice", async () => {
-  for (const fates of [["lost"], ["unanswered"], ["lost", "unanswered"], ["unanswered", "lost"], ["lost", "lost", "unanswered"]] as Fate[][]) {
+  for (const fates of [["lost"], ["unanswered"], ["lost", "unanswered"], ["unanswered", "lost"], ["lost", "lost", "unanswered"], [200], [524, 500]] as Fate[][]) {
     for (const which of ["part 0", "part 1", "part 2"]) {
       const server = new Server();
       server.fates = { [which]: [...fates] };
@@ -167,7 +171,7 @@ test("after a login has run out only the user can go on", async () => {
 });
 
 test("a lost answer to finish is asked for again", async () => {
-  for (const fates of [["unanswered"], ["lost"], ["lost", "unanswered", "unanswered"]] as Fate[][]) {
+  for (const fates of [["unanswered"], ["lost"], ["lost", "unanswered", "unanswered"], [200], [500], [524], [403], [404, 200]] as Fate[][]) {
     const server = new Server();
     server.fates = { finish: fates };
     expect(saved(await start(server).end)).toEqual([3, false]);
@@ -302,4 +306,109 @@ test("a cancel whose answer is lost is sent again", async () => {
   await until(() => server.log.includes("finish"));
   expect(await transfer.cancel()).toEqual({ kind: "cancelled" });
   expect(server.log.filter((what) => what === "undo")).toHaveLength(3);
+});
+
+test("a part that is refused for good ends it at once", async () => {
+  const server = new Server();
+  server.fates = { "part 1": [413] };
+  expect(await start(server).end).toMatchObject({ kind: "failed", error: { status: 413 } });
+  expect(server.log).not.toContain("finish");
+});
+
+test("a mistake inside Rustgres while it saves is not taken for a failure", async () => {
+  const server = new Server();
+  const { finish } = server;
+  let asked = 0;
+  server.finish = async (parts) => {
+    const outcome = await finish(parts);
+    if (++asked === 1) throw new ApiFail(500, "internal", "task panicked");
+    return outcome;
+  };
+  expect(saved(await start(server).end)).toEqual([3, false]);
+  // Without an answer afterwards, nobody knows.
+  const gone = new Server();
+  asked = 0;
+  gone.finish = () => Promise.reject(++asked === 1 ? new ApiFail(500, "internal", "") : ended());
+  expect(await start(gone).end).toMatchObject({ kind: "unknown" });
+});
+
+test("cancelling while nobody answers ends, and claims nothing", async () => {
+  const server = new Server();
+  server.fates = { finish: ["unanswered"], undo: Array(20).fill("lost") };
+  const { transfer, told } = start(server, undefined, []);
+  await until(() => told.at(-1)?.stuck ?? false);
+  expect(server.state).toBe("committed");
+  expect(await transfer.cancel()).toMatchObject({ kind: "unknown" });
+});
+
+test("an answer that comes while a cancel is not answered counts", async () => {
+  const server = new Server();
+  let go = () => {};
+  const answer = new Promise<void>((done) => (go = done));
+  const { finish } = server;
+  server.finish = async (parts) => {
+    const outcome = await finish(parts);
+    await answer;
+    return outcome;
+  };
+  server.fates = { undo: Array(20).fill("lost") };
+  const { transfer } = start(server);
+  await until(() => server.state === "committed");
+  const end = transfer.cancel();
+  go();
+  expect(saved(await end)).toEqual([3, true]);
+});
+
+test("after a login has run out, a cancel waits for the user, but not when they leave", async () => {
+  for (const leaving of [false, true]) {
+    const server = new Server();
+    const { undo } = server;
+    let refused = false;
+    server.finish = () => new Promise(() => {});
+    server.undo = () => (refused ? undo() : ((refused = true), Promise.reject(new ApiFail(401, "login_required", ""))));
+    const { transfer, told } = start(server);
+    await until(() => told.at(-1)?.saving ?? false);
+    const end = transfer.cancel(leaving);
+    if (!leaving) {
+      await until(() => told.at(-1)?.stuck ?? false);
+      transfer.retry();
+    }
+    expect(await end).toMatchObject({ kind: leaving ? "unknown" : "cancelled" });
+  }
+});
+
+test("a refusal after a lost answer is about the same import, so nothing was saved", async () => {
+  const server = new Server();
+  let asked = 0;
+  server.finish = () => Promise.reject(++asked === 1 ? offline() : new ApiFail(422, "invalid_rows", "1 row is invalid."));
+  expect(await start(server).end).toMatchObject({ kind: "failed", error: { code: "invalid_rows" } });
+});
+
+test("when a cancel finds the import gone, the answer that is still on its way counts", async () => {
+  const server = new Server();
+  let go = () => {};
+  const answer = new Promise<void>((done) => (go = done));
+  const { finish } = server;
+  server.finish = async (parts) => {
+    const outcome = await finish(parts);
+    await answer;
+    return outcome;
+  };
+  server.undo = () => Promise.reject(ended());
+  const { transfer } = start(server);
+  await until(() => server.state === "committed");
+  const end = transfer.cancel();
+  setTimeout(go, 20);
+  expect(saved(await end)).toEqual([3, true]);
+});
+
+test("a mistake inside Rustgres while it cancels is asked about again", async () => {
+  const server = new Server();
+  const { undo } = server;
+  let asked = 0;
+  server.finish = () => new Promise(() => {});
+  server.undo = () => (++asked === 1 ? Promise.reject(new ApiFail(500, "internal", "")) : undo());
+  const { transfer, told } = start(server);
+  await until(() => told.at(-1)?.saving ?? false);
+  expect(await transfer.cancel()).toMatchObject({ kind: "cancelled" });
 });

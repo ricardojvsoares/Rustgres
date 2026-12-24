@@ -1,14 +1,17 @@
 import { createWriteStream } from "node:fs";
 import { once } from "node:events";
+import { createServer, request as forward } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Page } from "@playwright/test";
-import { expect, test, type Backend } from "./fixtures";
+import { expect, PASSWORD, test, type Backend } from "./fixtures";
 import { button, cell, treeItem } from "./helpers";
-import { begin, ended, gate, give, importButton, openImport, openImports, reviewButton, screen, targets } from "./importing";
+import { begin, ended, field, gate, give, importButton, openImport, openImports, reviewButton, screen, target, targets } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text)";
 const TWO = "id,name\n1,Ann\n2,Zoë\n";
 const PARTS = "**/imports/*/chunks/*";
 const FINISH = "**/imports/*/finish";
+const ONE_IMPORT = /\/api\/imports\/[^/]+$/;
 const SAVED = "public.people has the rows of the file";
 const UNKNOWN = "The rows may have been saved or not";
 /** Makes Postgres take its time with each row. */
@@ -403,4 +406,95 @@ test("many invalid rows are listed, and the keyboard reaches the last", async ({
   await page.keyboard.press("End");
   await expect(list.getByRole("row").last()).toBeInViewport();
   expect(await count(backend)).toBe(0);
+});
+
+for (const [name, answer] of [
+  ["the page of a proxy", { status: 200, contentType: "text/html", body: "<html>Log in</html>" }],
+  ["an answer of a proxy to something else", { status: 200, json: {} }],
+  ["status 500 of a proxy", { status: 500, body: "oops" }],
+  ["status 524 of a proxy", { status: 524, body: "timeout" }],
+] as const) {
+  test(`${name} in place of the end is not a failure`, async ({ workspace: page, backend }) => {
+    await start(page, backend);
+    let asked = 0;
+    await page.route(FINISH, async (route) => {
+      if (asked++) return route.continue();
+      await route.fetch();
+      await route.fulfill(answer);
+    });
+    await begin(page, "people.csv", TWO);
+    await expect(ended(page, SAVED)).toBeVisible();
+    await expect(screen(page)).toContainText("2 rows added");
+    expect(asked).toBe(2);
+    expect(await count(backend)).toBe(2);
+  });
+}
+
+test("an answer that breaks off is asked for again", async ({ page, backend, baseURL }) => {
+  // A real proxy, that hangs up in the middle of the first answer to a part and to the end.
+  const cut = new Set<string>();
+  const to = new URL(baseURL!);
+  const proxy = createServer((request, response) => {
+    const headers = { ...request.headers, host: to.host, ...(request.headers.origin && { origin: to.origin }) };
+    const sent = forward({ host: to.hostname, port: to.port, method: request.method, path: request.url, headers }, (answer) => {
+      const [what] = /chunks|finish$/.exec(request.url!) ?? [];
+      if (!what || cut.has(what)) {
+        response.writeHead(answer.statusCode!, answer.headers);
+        return answer.pipe(response);
+      }
+      cut.add(what);
+      response.writeHead(answer.statusCode!, { "content-type": "application/json", "content-length": "500" });
+      response.write('{"read":2,');
+      answer.resume().on("end", () => setTimeout(() => response.destroy(), 100));
+    });
+    sent.on("error", () => response.destroy());
+    request.pipe(sent);
+  });
+  await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+  try {
+    await backend.connect();
+    await page.goto(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/`);
+    await page.getByLabel("Password").fill(PASSWORD);
+    await page.getByRole("button", { name: "Log in" }).click();
+    await expect(treeItem(page, "public")).toBeVisible();
+    await start(page, backend);
+    await begin(page, "people.csv", TWO);
+    await expect(ended(page, SAVED)).toBeVisible();
+    expect([...cut]).toEqual(["chunks", "finish"]);
+    expect(await count(backend)).toBe(2);
+  } finally {
+    proxy.closeAllConnections();
+    proxy.close();
+  }
+});
+
+/** Lets the end be reached on the server, and keeps the answer from the page. */
+async function silence(page: Page) {
+  await page.route(FINISH, async (route) => void (await route.fetch().catch(() => {})));
+}
+
+test("a page in place of the answer to a cancel is not a cancelled import", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  let asked = 0;
+  await page.route(FINISH, async (route) => {
+    if (asked++) return route.continue();
+    await route.fetch();
+  });
+  let undone = 0;
+  await page.route(ONE_IMPORT, (route) => (undone++ ? route.continue() : route.fulfill({ status: 200, body: "<html>Log in</html>" })));
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await cancel(page).click();
+  await expect(screen(page)).toContainText("It was too late to cancel: the rows had been saved already.");
+});
+
+test("cancelling without an answer ends with what is known", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  await silence(page);
+  await page.route(ONE_IMPORT, (route) => route.abort());
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await cancel(page).click();
+  await expect(ended(page, UNKNOWN)).toBeVisible({ timeout: 30_000 });
 });

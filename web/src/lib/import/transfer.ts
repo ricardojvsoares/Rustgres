@@ -58,8 +58,15 @@ export type End =
 const DELAYS = [500, 1000, 2000, 4000, 8000];
 
 const has = (e: unknown, code: string): e is ApiFail => e instanceof ApiFail && e.code === code;
-/** Whether the request may have arrived or not. A proxy in between answers with one of these numbers. */
-const isLost = (e: unknown) => has(e, "offline") || (e instanceof ApiFail && [502, 503, 504].includes(e.status));
+const isLoggedOut = (e: unknown) => has(e, "login_required");
+/** Whether the request may have arrived or not. A proxy that refuses it for good, such as a part that is too large, does not. */
+const isLost = (e: unknown) =>
+  has(e, "offline") || (has(e, "unknown") && (e.status < 400 || e.status >= 500 || [408, 425, 429].includes(e.status)));
+/**
+ * Whether the rows may be saved in spite of this answer. Only what Rustgres itself says can rule that out,
+ * and not when it speaks of a mistake of its own.
+ */
+const isOpen = (e: unknown) => has(e, "offline") || has(e, "unknown") || (e instanceof ApiFail && e.status >= 500);
 const lostPostgres = (e: unknown) => e instanceof ApiFail && e.pg?.kind === "connection";
 
 /**
@@ -72,6 +79,8 @@ export class Transfer {
   private readonly stopped = new AbortController();
   private now: Now = { saving: false, read: 0, rows: 0, waiting: false, stuck: false };
   private wake = () => {};
+  /** Whether nobody is there any more who could try again. */
+  private leaving = false;
   private end?: Promise<End>;
   /** Settles once the server was told that nothing more comes, or could not be told. */
   forgotten: Promise<void> = Promise.resolve();
@@ -92,8 +101,9 @@ export class Transfer {
     return (this.end ??= this.work());
   }
 
-  /** Stops it, and says how it ended. */
-  cancel(): Promise<End> {
+  /** Stops it, and says how it ended. When the user is `leaving`, nothing waits for them. */
+  cancel(leaving = false): Promise<End> {
+    this.leaving ||= leaving;
     this.stopped.abort();
     this.wake();
     return this.run();
@@ -139,29 +149,31 @@ export class Transfer {
         const { expected } = ((e as ApiFail).body ?? {}) as { expected?: number };
         // Only the answer was lost. Sending the part once more was refused, and it is there once.
         if (attempt && has(e, "out_of_order") && expected === number + 1) return undefined;
-        await this.pause(e, attempt);
+        await this.pause(e, attempt, isLost(e), this.stopped.signal);
       }
     }
   }
 
-  /** Waits before a request is repeated. Fails when that cannot help, or the user cancels. */
-  private async pause(e: unknown, attempt: number, stopped: AbortSignal = this.stopped.signal) {
-    stopped.throwIfAborted();
-    const loggedOut = has(e, "login_required");
-    if (!isLost(e) && !loggedOut) throw e;
+  /**
+   * Waits before a request is repeated. Fails when that cannot help, or the user cancels. Without a
+   * `stopped` it was cancelled already, and does not wait for the user to try again, unless a login does.
+   */
+  private async pause(e: unknown, attempt: number, helps: boolean, stopped?: AbortSignal) {
+    stopped?.throwIfAborted();
+    const loggedOut = isLoggedOut(e);
+    if (!helps && !loggedOut) throw e;
     const delay = loggedOut ? undefined : this.delays[attempt];
+    if (delay === undefined && !stopped && (this.leaving || !loggedOut)) throw e;
     this.set({ waiting: true, stuck: delay === undefined });
     await new Promise<void>((done) => {
       this.wake = done;
       if (delay !== undefined) setTimeout(done, delay);
     });
-    stopped.throwIfAborted();
+    stopped?.throwIfAborted();
     this.set({ waiting: true });
   }
 
   private async finish(parts: number, late = false): Promise<End> {
-    // Once the user has cancelled, only the answer is of interest.
-    const signal = late ? new AbortController().signal : this.stopped.signal;
     let answerLost = false;
     let failure: unknown;
     for (let attempt = 0; ; attempt++) {
@@ -178,12 +190,15 @@ export class Transfer {
           answerLost = false;
           continue;
         }
-        answerLost ||= isLost(error);
+        answerLost ||= isOpen(error);
         try {
-          await this.pause(error, attempt, signal);
+          // Once the user has cancelled, only the answer is of interest.
+          await this.pause(error, attempt, isOpen(error), late ? undefined : this.stopped.signal);
         } catch {
           if (!this.stopped.signal.aborted) this.forgotten = this.forget();
-          return { kind: "failed", error };
+          // These words of Rustgres are about this very request, so an earlier one did not arrive.
+          const sure = !isOpen(error) && !isLoggedOut(error);
+          return { kind: sure || !answerLost ? "failed" : "unknown", error };
         }
       }
     }
@@ -196,10 +211,13 @@ export class Transfer {
       return { kind: "cancelled" };
     } catch (error) {
       if (has(error, "already_imported")) return this.finish(parts, true);
-      // It is gone. Perhaps because of this request, when an earlier answer to it was lost.
-      const end = await finished;
-      if (end.kind === "failed") return isLost(end.error) ? { kind: "unknown", error } : { kind: "cancelled" };
-      return end.kind === "saved" ? { ...end, late: true } : end;
+      // It is gone, perhaps because of this request, when an earlier answer to it was lost. Or nobody
+      // answers, and then what is known already has to do.
+      const now = new Promise<void>((done) => setTimeout(done));
+      const end = await (has(error, "import_ended") ? finished : Promise.race([finished, now]));
+      if (end?.kind === "failed" || end?.kind === "cancelled") return { kind: "cancelled" };
+      if (end?.kind === "saved") return { ...end, late: true };
+      return end?.kind === "unknown" ? end : { kind: "unknown", error };
     }
   }
 
@@ -208,7 +226,7 @@ export class Transfer {
       try {
         return await this.calls.undo();
       } catch (e) {
-        await this.pause(e, attempt, new AbortController().signal);
+        await this.pause(e, attempt, isOpen(e));
       }
     }
   }
