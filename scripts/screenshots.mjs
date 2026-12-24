@@ -34,6 +34,11 @@ ORDER BY
   spent DESC;
 `;
 
+/** One price has too many decimals. */
+const PRODUCTS = ["id,category_id,name,price,stock", ...["Oat teapot,24.50,60", "Sage notebook,8.125,140", "Clay planter,31.00,25",
+  "Linen desk lamp,79.90,12", "Walnut mug,14.00,88", "Stone grinder,52.75,31", "Oat seed box,11.20,64", "Sage teapot,26.00,45",
+  "Clay notebook,9.40,120", "Linen planter,18.60,37"].map((row, i) => `${78 + i},${1 + i % 8},${row}`)].join("\n");
+
 const api = await request.newContext({ baseURL: URL_ });
 const send = async (method, path, data) => {
   const reply = await api[method](`/api${path}`, { data });
@@ -137,6 +142,12 @@ for (const theme of ["light", "dark"]) {
   await shot(page, `settings-${theme}`);
   await page.keyboard.press("Escape");
   await page.getByRole("tab", { name: "Explorer" }).click();
+  await menu(page, item(page, "products"), "Import a file…");
+  const screen = page.getByRole("region", { name: "Import", exact: true });
+  await screen.locator("input[type=file]").setInputFiles({ name: "products-spring.csv", mimeType: "text/csv", buffer: Buffer.from(PRODUCTS) });
+  await screen.getByRole("radio", { name: /^Update those/ }).check();
+  await screen.getByText("1 value would be changed").waitFor();
+  await shot(page, `import-${theme}`);
   await item(page, "products").click();
   await page.getByRole("gridcell").nth(8).dblclick();
   await page.getByLabel("Edit value").fill("Sage notebook, lined");

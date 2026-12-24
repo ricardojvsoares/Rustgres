@@ -120,6 +120,20 @@ it. Nothing changes before you choose **Apply**.
   <img alt="The DELETE and UPDATE statements for these changes, with an Apply button" src="docs/images/review-light.png">
 </picture>
 
+### Import a file
+
+**Import a file** in the menu of a table or schema adds the rows of a CSV, JSON
+or JSONL file to a table. You can also drop a file on an open table. Match the
+columns, and choose what happens to rows that are there already: keep them,
+update or keep those with the same key, or delete them all first. Values that do
+not fit are marked before you import. You see the SQL first, and if anything
+fails, nothing changes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/import-dark.png">
+  <img alt="A CSV file matched with the columns of a table, and a note that one value would be changed" src="docs/images/import-light.png">
+</picture>
+
 ### Explorer and menus
 
 Right-click a table, view, function, sequence, type or schema, or press
@@ -277,6 +291,9 @@ other sites.
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that
   you opened.
+- **Replacing the rows of a table can change other tables**, when their foreign
+  keys delete or clear the rows that refer to it. Rustgres names those tables
+  before you confirm.
 - **"Explain analyze" runs the statement** and rolls it back. Some effects, such
   as used sequence numbers, are not undone.
 - Statements that return rows but are not queries, such as `INSERT … RETURNING`,
