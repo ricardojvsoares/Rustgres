@@ -96,14 +96,15 @@ export class Transfer {
 ## How it works
 
 - **Reading.** One slice of the file becomes one part. Slices are small enough that a part has at most 4 MB in UTF-8, whatever the encoding: a third of that for encodings in which one byte can become three. The decoder is strict and keeps an unfinished character for the next slice. When it fails, the longest beginning without an error is found by halving, from a place where a character is sure to start. Lines are counted as the server counts them.
-- **Encodings.** A byte order mark decides. Without one, zero bytes in every second place mean UTF-16, and everything else is UTF-8. When UTF-8 does not fit, the message offers Windows-1252, but does not choose it: every file fits that, right or wrong.
-- **Preview.** The first 256 KB, and up to 8 MB when these hold fewer than 100 rows. The first answer gives the names and the delimiter, and the next one, with `into`, the warnings. Each refresh has a number, and only the newest answer counts.
+- **Encodings.** A byte order mark decides, also against an encoding that was chosen for an earlier file. Without one, zero bytes in every second place mean UTF-16, and everything else is UTF-8. When UTF-8 does not fit, the message offers Windows-1252, but does not choose it: every file fits that, right or wrong.
+- **Preview.** The first 256 KB, and up to 8 MB when these hold fewer than 100 rows. The first answer gives the names and the delimiter, and the next one, with `into`, the warnings. Each refresh has a number, and only the newest answer counts. As JSON, a character can take six bytes, and the server may hang up on more than 16 MB without a word. So the page measures the request itself, and reads less when it is too long.
 - **Matching.** Exact names, then names that differ only in case, if there is exactly one of each. A target that the user gives to another column is taken from the first. Without names in the file, a button matches the columns in order.
-- **Review.** `POST …/imports` returns the SQL and an id. Going back undoes that import, so each change needs a new review. When it is replaced, the confirmation names the table.
-- **Lost answers.** A request that got no answer is repeated after 0.5, 1, 2, 4 and 8 seconds, then only when the user asks. `out_of_order` with the number after a repeated part means that it had arrived. `finish` can be asked again: the server gives the same answer. When it then says that the import has ended, nobody knows how.
+- **Review.** `POST …/imports` returns the SQL and an id. Going back undoes that import, so each change needs a new review. When rows are replaced, the confirmation names the table, the database, its host and the connection. "Delete them all first" is chosen for one import: afterwards, and in another database, the choice is back at the one that deletes nothing. The second half of a double click and a key that is still held do not press "Import".
+- **Lost answers.** A request that got no answer is repeated after 0.5, 1, 2, 4 and 8 seconds, then only when the user asks. `out_of_order` with the number after a repeated part means that it had arrived. `finish` can be asked again: the server gives the same answer. When it then says that the import has ended, nobody knows how. Only an error in the JSON shape of Rustgres can say that nothing was saved, and not one with a status of 500 or more. The page of a proxy, an answer of another shape and one that breaks off count as no answer, whatever their status.
 - **A connection that is lost during `finish`.** `finish` is asked once more. The same error means that it is uncertain, and `import_ended` that nothing was written.
-- **Cancel.** The upload stops and `DELETE` is sent. On 409 the answer of `finish` tells what was saved.
-- **Leaving.** Closing the tab, logging out and closing the page ask while rows are on their way. Then the import is undone, with `keepalive` when the page closes. Only when Postgres is already writing and the page closes, it finishes, as the spec says.
+- **Cancel.** The upload stops and `DELETE` is sent. On 409 the answer of `finish` tells what was saved. After five attempts without an answer the end is unknown.
+- **Leaving.** Closing the tab, logging out and closing the page ask while rows are on their way. Then the import is undone, with `keepalive` when the page closes. Only when Postgres is already writing and the page closes, it finishes, as the spec says. When the tab is gone, a message says that the rows were saved or that nobody knows, also when that was decided while the question was open.
+- **A narrow window.** The workspace is one `Split` with and without the sidebar, so what is open is not built again at 1,024 pixels. Before, a file chosen in the dialog of the system at that moment was lost, for people as well as in tests.
 
 ## Task 1: reading and matching
 
@@ -199,7 +200,25 @@ In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows
 - [x] Write the tests with pretended answers, commit.
 - [ ] Run them against a server with step 3, and correct what differs: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
 
-## Task 7: finish
+## Task 7: after the review
+
+**State on 2026-12-24:** done. A reviewer tried the screen in Chromium. Each finding got a test that failed first.
+
+| Test | What it proves |
+|---|---|
+| `… in place of the end is not a failure`, `an answer that breaks off is asked for again` | the page of a proxy with status 200, other JSON, 500, 524, and a real proxy that hangs up in the middle |
+| `a page in place of the answer to a cancel…`, `cancelling without an answer…` | nothing is called cancelled that may be saved |
+| `an import that ends behind the question…`, `a tab closed without an answer…` | a message after the tab is gone |
+| `a page closed while Postgres writes lets it finish` | the rows are there |
+| `a table of the old schema…`, `a late answer about the old connection…` | late lists and late columns change nothing |
+| `another database behind the connection…` | no table is chosen, and nothing is deleted |
+| `warnings about one table…`, `a refusal is gone…` | neither belongs to another table |
+| `a double click or a key that is held…`, `what is confirmed behind a question…` | only what was reviewed runs |
+| `another file is asked for…`, `a window that becomes narrow…` | the dialog opens, the old file is not ready again, and no file is lost |
+| `a first row that is too long…`, `a preview that is too long…`, `a byte order mark counts…` | words and fallbacks of the preview |
+| `the focus stays…` | after "Read it as…", "Try again" and scrolling many columns |
+
+## Task 8: finish
 
 **State on 2026-12-24:** done, except `scripts/budgets.mjs` as a whole. The first page load was measured from the compressed files.
 
