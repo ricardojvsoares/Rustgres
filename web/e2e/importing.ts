@@ -45,3 +45,25 @@ export function gate() {
   const opened = new Promise<void>((done) => (open = done));
   return { open, opened };
 }
+
+/** The import is finished or not, and then nobody can ask any more how it ended. */
+export async function forget(page: Page, finished: boolean) {
+  let asked = 0;
+  await page.route("**/imports/*/finish", async (route) => {
+    if (!asked++) {
+      if (finished) await route.fetch();
+      return route.abort();
+    }
+    await route.fulfill({ status: 410, json: { error: { code: "import_ended", message: "This import has ended and cannot go on." } } });
+  });
+}
+
+/** Points the connection of the page to something else, or changes it in another way. */
+export async function edit(page: Page, change: () => Promise<unknown>) {
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("edit connection");
+  await page.keyboard.press("Enter");
+  await change();
+  await page.getByRole("button", { name: /^Save/ }).click();
+  await expect(screen(page)).toBeVisible();
+}
