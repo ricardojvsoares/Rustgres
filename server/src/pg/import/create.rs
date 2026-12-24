@@ -6,11 +6,11 @@
 
 use super::{
     Described, Existing, Import, ImportFail, Layout, Mapped, Request, Target, can_check_quickly,
-    existing::Plan, insert_sql,
+    existing::Plan, insert_sql, strange_name,
 };
 use crate::{
     import::{Format, detect::Kind, shorten},
-    pg::{catalog::Object, edit::quote},
+    pg::{catalog::Object, edit::quote, event::PgFail},
 };
 use tokio_postgres::{Client, error::SqlState, types::Type};
 
@@ -69,15 +69,19 @@ pub(super) async fn describe(client: &Client, request: &Request) -> Result<Descr
         table: request.table.clone(),
         sql: format!("CREATE TABLE {table} (\n{}\n)", columns.join(",\n")),
     };
+    let quick = can_check_quickly(client).await?;
     let lacks = match wrong_name(request) {
         Some(problem) => Some(problem),
-        None => refused_place(client, &request.schema, &request.table).await?,
+        None => match refused_name(client, request).await? {
+            Some(problem) => Some(problem),
+            None => refused_place(client, &request.schema, &request.table).await?,
+        },
     };
     Ok(Described {
         layout: Layout::of_new(&table, &targets),
         plan: Plan::create(create, insert_sql(&table, &targets)),
         targets,
-        quick: can_check_quickly(client).await?,
+        quick,
         lacks,
     })
 }
@@ -136,6 +140,21 @@ fn wrong_name(request: &Request) -> Option<String> {
     }
     let hidden = columns.iter().find(|column| HIDDEN.contains(&&*column.to))?;
     Some(format!("Every table of Postgres has a hidden column {} already.", hidden.to))
+}
+
+/// Says which name has a character that the database cannot store. Postgres then answers nothing
+/// more in this transaction.
+async fn refused_name(client: &Client, request: &Request) -> Result<Option<String>, ImportFail> {
+    let columns = request.columns.iter().map(|column| &*column.to);
+    let names: Vec<&str> = [&*request.schema, &*request.table].into_iter().chain(columns).collect();
+    let all = names.join(" ");
+    match client.query_typed("SELECT $1", &[(&all, Type::TEXT)]).await {
+        Ok(_) => Ok(None),
+        Err(e) => {
+            let fail = PgFail::from(e);
+            strange_name(&fail, names).map(Some).ok_or(ImportFail::Pg(fail))
+        }
+    }
 }
 
 /// Says why no table with this name can be created in this schema.

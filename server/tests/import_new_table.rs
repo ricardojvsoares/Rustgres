@@ -292,6 +292,70 @@ async fn names_that_cannot_be_are_refused() {
     .await;
 }
 
+/// Postgres converts names to the encoding of the database, and not every one has all characters.
+#[tokio::test]
+async fn a_name_that_the_database_cannot_store_is_refused() {
+    both(|db| async move {
+        let client = db.client().await;
+        let mut latin = db.clone();
+        latin.config.database += "_names";
+        let name = latin.config.database.clone();
+        let create =
+            format!("create database {name} encoding 'LATIN1' locale 'C' template template0");
+        client.batch_execute(&create).await.unwrap();
+        let inside = latin.client().await;
+        inside.batch_execute("create table old(a text)").await.unwrap();
+        let message = |name: &str, character: &str| {
+            format!(
+                "The name \"{name}\" has the character {character}, which this database cannot \
+                 store."
+            )
+        };
+
+        let table = message("x😀 €", "\"😀\" (U+1F600)");
+        assert_eq!(refused(begin(&latin, numbers("x😀 €")).await), table);
+        let columns = [("a", "é", "text"), ("b", "b€", "text"), ("c", "c😀", "text")];
+        let column = message("b€", "\"€\" (U+20AC)");
+        let wanted = new("csv", "t", &columns);
+        assert_eq!(refused(begin(&latin, wanted).await), column);
+        let mut wanted = numbers("t");
+        wanted["schema"] = json!("s\u{200b}");
+        let schema = message("s\u{200b}", "\"\\u{200b}\" (U+200B)");
+        assert_eq!(refused(begin(&latin, wanted).await), schema);
+
+        // The preview still says what is wrong with the values.
+        let (app, id) = connected(&latin).await;
+        let columns = json!([{ "from": "a", "to": "b€", "kind": "bigint" }]);
+        let body = json!({
+            "format": numbers("t")["format"], "text": "a\nx\n", "last": true,
+            "into": { "schema": "public", "table": "t", "create": true, "columns": columns },
+        });
+        let path = format!("/api/connections/{id}/imports/preview");
+        let answer = app.post(&path, body).await.ok().json();
+        assert_eq!(answer["reason"], column);
+        assert_eq!(answer["warnings"][0]["message"], BIGINT);
+
+        // No table that exists has such a name.
+        assert_eq!(refused(begin(&latin, same("csv", "x😀 €", &["a"])).await), table);
+        let mut wanted = same("csv", "old", &["a"]);
+        wanted["schema"] = json!("s\u{200b}");
+        assert_eq!(refused(begin(&latin, wanted).await), schema);
+        let target = format!("/api/connections/{id}/imports/target?schema=public&table=%E2%82%AC");
+        let answer = app.get(&target).await;
+        assert_eq!(answer.status, 400);
+        assert_eq!(answer.json()["error"]["message"], message("€", "\"€\" (U+20AC)"));
+        let missing = refused(begin(&latin, same("csv", "old", &["b€"])).await);
+        assert!(missing.contains("b€") && !missing.contains("encoding"), "{missing}");
+
+        // The names in the file may have any character, and other names work.
+        let wanted = new("csv", "tä", &[("a😀", "é", "text")]);
+        assert_eq!(import(&latin, wanted, "a😀\nü\n").await.unwrap().inserted, 1);
+        assert_eq!(texts(&inside, "select \"é\" from \"tä\"").await, ["(ü)"]);
+        client.batch_execute(&format!("drop database {name} with (force)")).await.unwrap();
+    })
+    .await;
+}
+
 /// Postgres itself is asked about the same names.
 #[tokio::test]
 async fn begin_and_postgres_agree_about_names() {

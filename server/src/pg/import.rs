@@ -19,7 +19,7 @@ pub use existing::{Affected, Existing};
 pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
-    catalog::{self, Object},
+    catalog::{self, Object, TableMeta},
     connect::{ConnConfig, Connected},
     edit::{self, quote},
     event::{FailKind, PgFail},
@@ -526,10 +526,8 @@ impl Import {
             && let Some(c) = named_character(&fail.message)
         {
             fail.message = format!(
-                "This database cannot store the character \"{}\" (U+{:04X}), so nothing was \
-                 imported. ({})",
-                c.escape_debug(),
-                u32::from(c),
+                "This database cannot store the character {}, so nothing was imported. ({})",
+                shown(c),
                 fail.message
             );
         }
@@ -555,6 +553,31 @@ fn named_character(message: &str) -> Option<char> {
     let byte = |word: &str| u8::from_str_radix(word.strip_prefix("0x")?, 16).ok();
     let bytes: Vec<u8> = message.split_whitespace().filter_map(byte).collect();
     std::str::from_utf8(&bytes).ok()?.chars().next()
+}
+
+fn shown(c: char) -> String {
+    format!("\"{}\" (U+{:04X})", c.escape_debug(), u32::from(c))
+}
+
+/// Says which of these names the encoding of the database cannot store, when Postgres said that
+/// about one.
+fn strange_name<'a>(fail: &PgFail, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let message = fail.is(&SqlState::UNTRANSLATABLE_CHARACTER).then_some(&fail.message)?;
+    let character = named_character(message)?;
+    let name = shorten(names.into_iter().find(|name| name.contains(character))?);
+    Some(format!(
+        "The name \"{name}\" has the character {}, which this database cannot store.",
+        shown(character)
+    ))
+}
+
+/// Finds a table that exists.
+async fn find_table(client: &Client, schema: &str, table: &str) -> Result<TableMeta, ImportFail> {
+    let found = catalog::table_meta(client, schema, table).await;
+    found.map_err(|fail| match strange_name(&fail, [schema, table]) {
+        Some(message) => ImportFail::Refused(message),
+        None => fail.into(),
+    })
 }
 
 /// Says which table was meant when somebody else keeps it locked.
@@ -715,7 +738,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
 }
 
 async fn describe_existing(client: &Client, request: &Request) -> Result<Described, ImportFail> {
-    let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
+    let meta = find_table(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
         return Err(ImportFail::Refused(no_table(meta.kind)));
     }

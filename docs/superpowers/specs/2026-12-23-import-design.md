@@ -175,7 +175,8 @@ other ones of the nine. All allow NULL, and there is no key and no default:
 - Refused at the beginning: a name that a table, view, sequence, index or type of
   the schema has; a schema that belongs to Postgres or in which the role may not
   create tables; a name that is empty or longer than 63 bytes, which Postgres would
-  cut; and one that every table has already, such as `ctid`.
+  cut, or that the encoding of the database cannot store; and one that every table
+  has already, such as `ctid`.
 - When somebody else takes the name while the file is sent, nothing is written. It
   is never `CREATE TABLE IF NOT EXISTS`, which would add to the table of somebody
   else.

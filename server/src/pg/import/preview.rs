@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     import::{Format, shorten},
-    pg::catalog::{self, ColumnMeta},
+    pg::catalog::ColumnMeta,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -203,7 +203,7 @@ pub async fn target(
     table: &str,
     read_only: bool,
 ) -> Result<Described, ImportFail> {
-    let meta = catalog::table_meta(client, schema, table).await?;
+    let meta = super::find_table(client, schema, table).await?;
     let state = State::read(client, meta.oid).await?;
     let reason = if meta.kind != "table" {
         Some(super::no_table(meta.kind))
