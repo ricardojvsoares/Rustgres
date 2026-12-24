@@ -5,7 +5,6 @@
   import { pressKey } from "../lib/grid/keys";
   import { cellMenu } from "../lib/grid/menu";
   import { trackHeight } from "../lib/grid/scroll";
-  import { sortBy, sorted } from "../lib/grid/sort";
   import { GridState } from "../lib/grid/state.svelte";
   import { isNumeric } from "../lib/grid/text";
   import type { Result } from "../lib/result.svelte";
@@ -13,6 +12,7 @@
   import type { Table } from "../lib/table.svelte";
   import CellEditor from "./CellEditor.svelte";
   import CellView from "./CellView.svelte";
+  import GridHead from "./GridHead.svelte";
 
   interface Props {
     tab: Tab;
@@ -65,16 +65,6 @@
     selection.move(row, column, event.shiftKey);
   }
 
-  function resize(event: PointerEvent, column: number) {
-    event.preventDefault();
-    event.stopPropagation();
-    const handle = event.currentTarget as HTMLElement;
-    const start = event.clientX - columns.widths[column]!;
-    handle.setPointerCapture(event.pointerId);
-    handle.onpointermove = (e) => columns.resize(column, e.clientX - start);
-    handle.onpointerup = () => (handle.onpointermove = handle.onpointerup = null);
-  }
-
   function closeValue() {
     grid.viewed = null;
     view.box.focus();
@@ -105,29 +95,7 @@
     onscroll={() => view.scrolled()}
     onkeydown={(event) => pressKey(grid, event)}
   >
-    <div class="head" role="row" aria-rowindex={1} style:width="{columns.lefts.at(-1)}px">
-      <span class="number" role="columnheader" aria-label="Row number"></span>
-      {#each view.columns as i (i)}
-        <!-- The grid handles the keys: Alt+Up and Alt+Down sort. -->
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
-        <span
-          class={["cell", { right: isNumeric(result.columns[i]!.typeName) }]}
-          role="columnheader"
-          aria-colindex={i + 2}
-          aria-sort={sorted(of, i) ? (sorted(of, i)!.descending ? "descending" : "ascending") : undefined}
-          onclick={() => sortBy(of, i)}
-          style:left="{columns.lefts[i]}px"
-          style:width="{columns.widths[i]}px"
-          title="{result.columns[i]!.name} ({result.columns[i]!.typeName}).{" "}Click to sort, or press Alt+Up or Alt+Down."
-        >
-          <span class="name">{result.columns[i]!.name}</span>
-          <span class="type">{result.columns[i]!.typeName}</span>
-          {#if sorted(of, i)}<span class="arrow" aria-hidden="true">{sorted(of, i)!.descending ? "↓" : "↑"}</span>{/if}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <span class="resize" aria-hidden="true" onclick={(event) => event.stopPropagation()} onpointerdown={(event) => resize(event, i)}></span>
-        </span>
-      {/each}
-    </div>
+    <GridHead {grid} />
     <div class="track" style:height="{trackHeight(cells.tracked, view.rowHeight)}px" style:width="{columns.lefts.at(-1)}px">
       {#each view.rows as r (r)}
         {@render line(r)}
@@ -207,7 +175,6 @@
   /* The active cell shows the focus. */
   .grid:has(.active):focus-visible { outline: none; }
   .grid:focus-visible { outline-offset: -2px; }
-  .head { position: sticky; top: 0; z-index: 2; height: 32px; min-width: 100%; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 32px; }
   .track { position: relative; }
   .row { position: absolute; left: 0; min-width: 100%; height: var(--row); border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); contain: layout style; }
   .row:hover { background: var(--surface); }
@@ -227,12 +194,5 @@
   .selected.null, .selected.default { color: var(--on-selected); }
   .active { outline: 1px solid var(--field); outline-offset: -1px; border-radius: 2px; }
   .grid:focus .active { outline: 2px solid var(--accent); outline-offset: -2px; }
-  .head .cell { border-right: 1px solid var(--border); font-family: var(--sans); cursor: pointer; }
-  .head .cell:hover { background: var(--raised); }
-  .name { font-weight: 600; }
-  .type { margin-left: 5px; color: var(--muted); font-size: 11px; }
-  .arrow { margin-left: 4px; color: var(--accent); font-weight: 600; }
-  .resize { position: absolute; top: 0; right: 0; width: 7px; height: 100%; cursor: col-resize; touch-action: none; }
-  .resize:hover { background: var(--field); }
   .none { position: sticky; left: 0; padding: 20px; font: 13px/1.5 var(--sans); }
 </style>
