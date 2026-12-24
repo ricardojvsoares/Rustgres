@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, menuItem, treeItem } from "./helpers";
-import { field, give, importButton, openImport, openImports, reviewButton, rows, screen, target, targets } from "./importing";
+import { field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target, targets } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text not null, note text default 'none')";
 
@@ -321,4 +321,22 @@ test("a file with very many columns stays usable", async ({ workspace: page, bac
   await importButton(page).click();
   await expect(screen(page)).toContainText("120 rows added");
   expect(await backend.sql("select sum(c999), count(*) from wide")).toEqual([["119880", "120"]]);
+});
+
+test("a window that becomes narrow loses no file and no choice", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const wide = page.getByRole("separator", { name: "Tree width" });
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await target(page, "name").selectOption("");
+  const chooser = page.waitForEvent("filechooser");
+  await button(page, "Choose another file…").click();
+  const files = await chooser;
+  await page.setViewportSize({ width: 420, height: 800 });
+  await expect(wide).toHaveCount(0);
+  await expect(screen(page)).toContainText("people.csv");
+  await expect(target(page, "name")).toHaveValue("");
+  // The dialog of the system was open all the time.
+  await files.setFiles({ name: "more.csv", mimeType: "", buffer: Buffer.from("id,name\n2,Bob\n") });
+  await expect(screen(page)).toContainText("more.csv");
+  await expect(rows(page)).toContainText("Bob");
 });

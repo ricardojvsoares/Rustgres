@@ -42,15 +42,12 @@
 <svelte:window onkeydown={keys} />
 
 <div class="workspace">
-  {#if layout.wide && layout.showTree}
-    <Split direction="row" label="Tree width" size={layout.tree} min={200} resized={(tree) => setLayout({ tree })}>
-      {#snippet first()}<Sidebar />{/snippet}
-      {#snippet second()}{@render work()}{/snippet}
-    </Split>
-  {:else}
-    {@render work()}
-    {#if layout.overlay && !layout.wide}<div class="overlay"><Sidebar /></div>{/if}
-  {/if}
+  <!-- One element with and without the sidebar. Otherwise what is open would start anew when the window becomes narrow. -->
+  <Split direction="row" label="Tree width" size={layout.tree} min={200} resized={(tree) => setLayout({ tree })} alone={!layout.wide || !layout.showTree}>
+    {#snippet first()}<Sidebar />{/snippet}
+    {#snippet second()}{@render work()}{/snippet}
+  </Split>
+  {#if layout.overlay && !layout.wide}<div class="overlay"><Sidebar /></div>{/if}
 </div>
 
 {#snippet work()}
