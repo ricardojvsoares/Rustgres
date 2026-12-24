@@ -24,7 +24,7 @@ use super::{
     event::{FailKind, PgFail},
 };
 use crate::import::{Broken, Format, Reader, Row, Value, json::each_item, shorten};
-use existing::{Counts, Plan, State};
+use existing::{Counts, Plan, State, affected};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -249,7 +249,7 @@ impl Import {
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, tls, lost, .. } = config.connect().await?;
         let described = describe(&client, &request).await;
-        let Described { meta, layout, state, targets, quick } =
+        let Described { meta, layout, state, affects, targets, quick } =
             described.map_err(|fail| locked(fail, &request.table))?;
         begin_transaction(&client, request.existing.begin()).await?;
         let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
@@ -265,7 +265,7 @@ impl Import {
             problems: Problems::default(),
             limit: MAX_PROBLEMS,
         };
-        let plan = Plan::new(request.existing, &meta, &state, &rows.targets);
+        let plan = Plan::new(request.existing, &meta, &state, affects, &rows.targets);
         let sql = plan.sql();
         let token = client.cancel_token();
         let open = Open {
@@ -629,6 +629,8 @@ struct Described {
     meta: TableMeta,
     layout: Layout,
     state: State,
+    /// Empty unless the table is to be replaced.
+    affects: Vec<existing::Affected>,
     targets: Vec<Target>,
     quick: bool,
 }
@@ -666,6 +668,10 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     }
     let shapes = shapes(client, meta.oid).await?;
     let state = State::read(client, meta.oid).await?;
+    let affects = match request.existing {
+        Existing::Replace => affected(client, meta.oid).await?,
+        Existing::Keep | Existing::Match { .. } => Vec::new(),
+    };
     let chosen: Vec<&str> = request.columns.iter().map(|column| column.to.as_str()).collect();
     // New in Postgres 16.
     let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
@@ -723,7 +729,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         return Err(ImportFail::Refused(message));
     }
     client.batch_execute("COMMIT").await?;
-    Ok(Described { meta, layout, state, targets, quick })
+    Ok(Described { meta, layout, state, affects, targets, quick })
 }
 
 /// How the values of a column are written.

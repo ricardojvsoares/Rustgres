@@ -3,7 +3,7 @@
 use super::{
     Existing, Import, ImportFail, Mapped, Problem, Request, STAGE, Target,
     check::{Check, Columns, texts},
-    existing::State,
+    existing::{State, affected},
     record,
 };
 use crate::{
@@ -191,6 +191,7 @@ pub async fn target(
 ) -> Result<Described, ImportFail> {
     let meta = catalog::table_meta(client, schema, table).await?;
     let state = State::read(client, meta.oid).await?;
+    let affects = affected(client, meta.oid).await?;
     let reason = if meta.kind != "table" {
         Some(super::no_table(meta.kind))
     } else if read_only {
@@ -210,6 +211,6 @@ pub async fn target(
         columns: meta.columns.into_iter().map(column).collect(),
         keys: state.keys,
         reason,
-        affects: state.affects,
+        affects,
     })
 }

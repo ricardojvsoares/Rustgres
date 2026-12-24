@@ -539,6 +539,8 @@ const FAMILY: &str = "
     alter table half_low add foreign key (t) references t on delete set null;
     alter table half_high add primary key (id);
     create table of_high(id int references half_high on delete cascade);
+    create table heir(primary key (id)) inherits (gone);
+    create table of_heir(id int references heir on delete cascade);
 
     insert into t values (0), (1);
     insert into gone values (0, 0), (1, 1);
@@ -604,6 +606,18 @@ async fn target_names_the_tables_that_change_with_it() {
         assert_eq!(affects(&id, "lowest").await, parts);
         assert_eq!(affects(&id, "high").await, json!([affected("public", "of_parts", "setNull")]));
         assert_eq!(affects(&id, "stays").await, json!([]));
+        // Somebody takes the partition out at this moment, and no DELETE comes to it any more.
+        let detaching = async |pending: bool| {
+            let sql = format!(
+                "update pg_inherits set inhdetachpending = {pending}
+                 where inhrelid = 'lowest'::regclass"
+            );
+            client.batch_execute(&sql).await.unwrap();
+        };
+        detaching(true).await;
+        let without = json!([affected("public", "of_parts", "setNull")]);
+        assert_eq!(affects(&id, "parts").await, without);
+        detaching(false).await;
 
         // What Postgres does is what was said.
         let tables = "select format('%I.%I', nspname, relname) from pg_class c

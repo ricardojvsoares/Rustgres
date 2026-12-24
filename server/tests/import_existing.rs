@@ -13,6 +13,7 @@ use rustgres::pg::{
     import::{ImportFail, Outcome, Problems},
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 use tokio_postgres::Client;
 
 const LEVELS: [&str; 3] = ["read committed", "repeatable read", "serializable"];
@@ -443,6 +444,61 @@ async fn a_foreign_key_that_comes_during_the_delete_is_noticed() {
     .await;
 }
 
+/// Another session can work on a table for hours, and only what needs that table waits for it.
+#[tokio::test]
+async fn a_lock_on_another_table_is_in_nobodys_way() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(id int primary key, v text) partition by range (id);
+                 create table low partition of t for values from (0) to (10);
+                 create table high partition of t for values from (10) to (20);
+                 insert into t values (1, 'old');
+                 create table child(id int, r int references t on delete cascade)
+                     partition by range (id);
+                 create table child_low partition of child for values from (0) to (10);
+                 insert into child values (1, 1)",
+            )
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let columns = ["id", "v"];
+        let other = db.client().await;
+        // Also a partition of the table itself, when no row goes there.
+        let lock = "begin; lock table child_low, high in access exclusive mode";
+        other.batch_execute(lock).await.unwrap();
+        let at_once = async {
+            let done = import(&db, same("csv", "t", &columns), "id,v\n2,new\n").await;
+            assert_eq!(done.unwrap(), outcome(1));
+            for update in [true, false] {
+                let request = matching("t", &columns, &["id"], update);
+                let done = import(&db, request, "id,v\n1,new\n").await.unwrap();
+                assert_eq!(done.updated + done.kept, 1);
+            }
+            let path = format!("/api/connections/{id}/imports/target?schema=public&table=t");
+            let affects = app.get(&path).await.ok().json()["affects"].take();
+            let expected = json!([{ "schema": "public", "table": "child", "action": "delete" }]);
+            assert_eq!(affects, expected);
+            begin(&db, replace("t", &columns)).await.unwrap()
+        };
+        // Postgres would give up after 3 seconds.
+        let at_once = tokio::time::timeout(Duration::from_millis(2500), at_once).await;
+        let begun = at_once.expect("something waits for the lock");
+        begun.part(0, b"id,v\n3,new\n").await.unwrap();
+        let ((), done) = tokio::join!(
+            async {
+                until(&client, &waiting(1)).await;
+                other.batch_execute("rollback").await.unwrap();
+            },
+            begun.finish(1)
+        );
+        assert_eq!(done.unwrap(), replaced(1, 2));
+        assert_eq!(texts(&client, "select * from child").await, Vec::<String>::new());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn hidden_rows_are_not_left_behind() {
     both(|db| async move {
@@ -552,7 +608,9 @@ async fn a_table_whose_rows_go_elsewhere_is_not_replaced() {
                       create table t1 partition of t for values from (0) to (10);
                       create table t2 partition of t for values from (10) to (20)
                           partition by range (a);
-                      insert into t values (1), (2);";
+                      insert into t values (1), (2);
+                      create rule off as on insert to t do instead insert into log values (new.a);
+                      alter table t disable rule off;";
         let rule = "This table has a rule for INSERT, which could send the new rows elsewhere, so \
                     the table cannot be replaced.";
         let foreign = "A partition of this table is a foreign table. Nobody can lock its rows from \
@@ -565,6 +623,8 @@ async fn a_table_whose_rows_go_elsewhere_is_not_replaced() {
                      server far options (table_name 'far')",
                 foreign,
             ),
+            ("alter table t enable rule off", rule),
+            ("alter table t enable always rule off", rule),
         ];
         for level in LEVELS {
             set_isolation(&db, &client, level).await;
@@ -583,6 +643,20 @@ async fn a_table_whose_rows_go_elsewhere_is_not_replaced() {
                 assert_eq!(done.unwrap().inserted, 1, "{change}");
             }
         }
+
+        // Which rules work depends on the session, and a rule that does not takes no row away.
+        client.batch_execute(create).await.unwrap();
+        let done = import(&db, replace("t", &["a"]), "a\n3\n").await;
+        assert_eq!(done.unwrap(), replaced(1, 2));
+        client.batch_execute("alter table t enable replica rule off").await.unwrap();
+        let done = import(&db, replace("t", &["a"]), "a\n4\n").await;
+        assert_eq!(done.unwrap(), replaced(1, 1));
+        let replica = format!("alter database {name} set session_replication_role = 'replica'");
+        client.batch_execute(&replica).await.unwrap();
+        assert_eq!(refused(begin(&db, replace("t", &["a"])).await), rule);
+        client.batch_execute("alter table t enable rule off").await.unwrap();
+        let done = import(&db, replace("t", &["a"]), "a\n5\n").await;
+        assert_eq!(done.unwrap(), replaced(1, 1));
     })
     .await;
 }
@@ -985,6 +1059,11 @@ async fn only_real_keys_are_offered() {
             "create unique index on t(k)",
             "create unique index on t(k desc) include (v)",
             "alter table t add unique (k); create unique index on t(k) where k > 1",
+            // These rules do nothing here.
+            "alter table t add primary key (k); create rule r as on insert to t do also select 1;
+             alter table t disable rule r",
+            "alter table t add primary key (k); create rule r as on insert to t do also select 1;
+             alter table t enable replica rule r",
         ];
         let bad = [
             "create index on t(k)",
@@ -1001,10 +1080,13 @@ async fn only_real_keys_are_offered() {
             // Left behind by a CREATE INDEX that failed.
             "create unique index on t(k); update pg_index set indisvalid = false
              where indrelid = 't'::regclass",
-            // Postgres refuses to match rows then.
+            // Postgres refuses to match rows then, for UPDATE even when the rule is disabled.
             "alter table t add primary key (k); create rule r as on update to t do also select 1",
-            "alter table t add primary key (k); create rule r as on insert to t do also select 1;
+            "alter table t add primary key (k); create rule r as on update to t do also select 1;
              alter table t disable rule r",
+            "alter table t add primary key (k); create rule r as on insert to t do also select 1",
+            "alter table t add primary key (k); create rule r as on insert to t do also select 1;
+             alter table t enable always rule r",
         ];
         for (index, expected) in good.map(|i| (i, true)).into_iter().chain(bad.map(|i| (i, false)))
         {
@@ -1013,7 +1095,9 @@ async fn only_real_keys_are_offered() {
             for update in [true, false] {
                 let begun = begin(&db, matching("t", &["k", "v"], &["k"], update)).await;
                 if expected {
-                    begun.unwrap().part(0, b"k,v\n").await.unwrap();
+                    let begun = begun.unwrap();
+                    begun.part(0, b"k,v\n1,a\n").await.unwrap();
+                    begun.finish(1).await.unwrap();
                 } else {
                     assert_eq!(refused(begun), format!("{NO_KEY} k."), "{index}");
                 }
@@ -1452,6 +1536,11 @@ async fn a_needed_column_that_is_not_chosen_is_named() {
         client.batch_execute(rule).await.unwrap();
         assert_eq!(required().await, Vec::<String>::new());
         begin(&db, same("csv", "t", &["f"])).await.unwrap();
+        client.batch_execute("alter table t disable rule r").await.unwrap();
+        assert_eq!(required().await, all);
+        assert_eq!(refused(begin(&db, same("csv", "t", &["f"])).await), needs("id"));
+        let null = import(&db, same("csv", "t", &all), "id,a,e,g\n2,,3,4\n").await;
+        assert_eq!(listed(&invalid(null))[0].2, "a");
     })
     .await;
 }
