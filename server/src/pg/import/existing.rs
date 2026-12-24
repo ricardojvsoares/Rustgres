@@ -106,6 +106,66 @@ async fn keys(client: &Client, table: u32) -> Result<Vec<Key>, tokio_postgres::E
     Ok(usable.map(key).collect())
 }
 
+/// A table whose rows change when all rows of another one are deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Affected {
+    schema: String,
+    table: String,
+    action: Action,
+}
+
+/// What a foreign key does to the rows that lose the one they point to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Action {
+    Delete,
+    SetNull,
+    SetDefault,
+}
+
+/// Follows the foreign keys from a table to every other one that a DELETE of all rows changes.
+/// Needs an empty search path.
+async fn affected(client: &Client, table: u32) -> Result<Vec<Affected>, tokio_postgres::Error> {
+    // The triggers of a foreign key do its work, so one that is not enforced or is disabled does
+    // nothing. The bit 8 of `tgtype` is for DELETE. Each partition has triggers of its own, and
+    // the same foreign key can lead to a partitioned table and to its partitions.
+    let sql = "
+        WITH RECURSIVE reached(id, action) AS (
+            SELECT $1::oid, 'c'::\"char\"
+            UNION
+            SELECT next.id, next.action
+            FROM reached CROSS JOIN LATERAL (
+                SELECT relid::oid, 'c'::\"char\" FROM pg_catalog.pg_partition_tree(reached.id)
+                UNION ALL
+                SELECT k.conrelid, k.confdeltype
+                FROM pg_catalog.pg_trigger g
+                JOIN pg_catalog.pg_constraint k ON k.oid = g.tgconstraint
+                WHERE g.tgrelid = reached.id AND g.tgtype & 8 = 8 AND g.tgenabled IN ('O', 'A')
+                  AND k.confdeltype IN ('c', 'n', 'd')
+            ) AS next(id, action)
+            WHERE reached.action = 'c'
+        )
+        SELECT DISTINCT n.nspname::text, c.relname::text, r.action
+        FROM reached r
+        JOIN pg_catalog.pg_class c
+            ON c.oid = coalesce(pg_catalog.pg_partition_root(r.id)::oid, r.id)
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE r.id <> $1
+          AND r.id NOT IN (SELECT relid FROM pg_catalog.pg_partition_tree($1))
+        ORDER BY 1, 2, 3";
+    let rows = client.query_typed(sql, &[(&table, Type::OID)]).await?;
+    let affected = |row: &Row| Affected {
+        schema: row.get(0),
+        table: row.get(1),
+        action: match row.get::<_, i8>(2) as u8 {
+            b'n' => Action::SetNull,
+            b'd' => Action::SetDefault,
+            _ => Action::Delete,
+        },
+    };
+    Ok(rows.iter().map(affected).collect())
+}
+
 /// What decides how a table can be written to.
 pub(super) struct State {
     /// Whether the role may set at least one column of a new row.
@@ -125,6 +185,8 @@ pub(super) struct State {
     /// The columns that the role may not change.
     fixed: Vec<String>,
     pub(super) keys: Vec<Key>,
+    /// The other tables whose rows change when all rows of this one are deleted.
+    pub(super) affects: Vec<Affected>,
 }
 
 impl State {
@@ -180,6 +242,7 @@ impl State {
             unreadable: names(6),
             fixed: names(7),
             keys,
+            affects: affected(client, table).await?,
         })
     }
 
@@ -262,6 +325,8 @@ pub(super) struct Plan {
     table: u32,
     /// Whether the statements leave the tables alone that inherit from this one.
     only: bool,
+    /// The user was told about these.
+    affects: Vec<Affected>,
     lock: String,
     delete: String,
     /// Tells whether a row was not deleted.
@@ -300,6 +365,7 @@ impl Plan {
             existing,
             table: meta.oid,
             only: state.has_heirs,
+            affects: state.affects.clone(),
             lock: format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"),
             delete: format!("DELETE FROM {table}"),
             left: format!("SELECT EXISTS (SELECT FROM {table})"),
@@ -422,6 +488,8 @@ impl Import {
         self.step(client.batch_execute(&plan.lock)).await.map_err(unsuitable)?;
         self.keep_state(client, plan, rows).await?;
         let deleted = self.step(client.execute(&plan.delete, &[])).await?;
+        // The lock is on this table alone. The DELETE has now locked the others that it changed.
+        self.keep_state(client, plan, rows).await?;
         let left = self.step(client.query_typed(&plan.left, &[])).await?;
         if left.first().is_none_or(|row| row.get(0)) {
             let message = "A trigger or rule of the table kept rows from being deleted, so nothing \
@@ -448,7 +516,8 @@ impl Import {
         if let Err(why) = plan.existing.check(&chosen, &state) {
             return Err(ImportFail::Refused(format!("{CHANGED} ({why})")));
         }
-        match plan.existing == Existing::Replace && state.has_heirs != plan.only {
+        let more = state.affects.iter().any(|table| !plan.affects.contains(table));
+        match plan.existing == Existing::Replace && (state.has_heirs != plan.only || more) {
             true => Err(ImportFail::Refused(CHANGED.into())),
             false => Ok(state),
         }

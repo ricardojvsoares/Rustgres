@@ -400,6 +400,7 @@ async fn target_describes_a_table() {
                 { "name": "t_needed_free_key", "primary": false, "columns": ["needed", "free"] },
             ],
             "reason": null,
+            "affects": [],
         });
         assert_eq!(target(&id, "t").await.ok().json(), expected);
         let view = target(&id, "v").await.ok().json();
@@ -426,6 +427,133 @@ async fn target_describes_a_table() {
         let missing = target("none", "t").await;
         assert_eq!(missing.status, 404);
         assert_eq!(missing.json()["error"]["message"], "The connection was not found.");
+    })
+    .await;
+}
+
+/// Tables whose rows a DELETE in `t` changes in every way, and some that it leaves alone.
+const FAMILY: &str = "
+    create schema other;
+    create table t(id int primary key, up int references t on delete cascade);
+    create table gone(id int primary key, t int references t on delete cascade);
+    alter table t add circle int references gone on delete cascade;
+    create table \"Two\"(a int references t on delete set null, d int references t on delete set null,
+                       c int references t on delete cascade,
+                       b int references gone on delete cascade);
+    create table other.gone(id int primary key, gone int references gone on delete cascade);
+    alter table gone add other int references other.gone on delete cascade;
+    create table nulls(id int primary key, other int references other.gone on delete set null);
+    alter table gone add nothing int references nulls on delete set null;
+    create table defaults(other int default 0 references other.gone on delete set default);
+    create table after(nulls int references nulls on delete cascade);
+    create table stays(a int references t, b int references t on delete restrict);
+    create table off(t int references t on delete cascade);
+
+    create table parts(id int primary key, t int references t on delete cascade)
+        partition by range (id);
+    create table low partition of parts for values from (0) to (10) partition by range (id);
+    create table lowest partition of low for values from (0) to (5);
+    create table high partition of parts for values from (10) to (20);
+    create table of_parts(part int references parts on delete set null);
+    create table of_lowest(part int references lowest on delete cascade);
+    create table half(id int, t int) partition by range (id);
+    create table half_low partition of half for values from (0) to (10);
+    create table half_high partition of half for values from (10) to (20);
+    alter table half_low add foreign key (t) references t on delete set null;
+    alter table half_high add primary key (id);
+    create table of_high(id int references half_high on delete cascade);
+
+    insert into t values (0), (1);
+    insert into gone values (0, 0), (1, 1);
+    insert into \"Two\" values (1, 1, null, null), (null, null, null, 1);
+    insert into other.gone values (0, null), (1, 1);
+    insert into nulls values (1, 1);
+    insert into defaults values (1);
+    insert into after values (1);
+    insert into parts values (1, 1), (11, 1);
+    insert into of_parts values (11);
+    insert into of_lowest values (1);
+    insert into half values (1, 1), (11, 1);
+";
+
+#[tokio::test]
+async fn target_names_the_tables_that_change_with_it() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(FAMILY).await.unwrap();
+        // A foreign key that does nothing changes nothing.
+        client.batch_execute("alter table t disable trigger all").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let affects = async |id: &str, table: &str| {
+            let path = format!("/api/connections/{id}/imports/target?schema=public&table={table}");
+            app.get(&path).await.ok().json()["affects"].take()
+        };
+        assert_eq!(affects(&id, "t").await, json!([]));
+        client.batch_execute("alter table t enable trigger all").await.unwrap();
+        client.batch_execute("alter table off drop constraint off_t_fkey").await.unwrap();
+        if db.version > 17 {
+            let idle = "alter table off add foreign key (t) references t on delete cascade \
+                        not enforced";
+            client.batch_execute(idle).await.unwrap();
+        }
+
+        let affected = |schema: &str, table: &str, action: &str| {
+            json!({ "schema": schema, "table": table, "action": action })
+        };
+        let expected = json!([
+            affected("other", "gone", "delete"),
+            affected("public", "Two", "delete"),
+            affected("public", "Two", "setNull"),
+            affected("public", "defaults", "setDefault"),
+            affected("public", "gone", "delete"),
+            affected("public", "half", "setNull"),
+            affected("public", "nulls", "setNull"),
+            affected("public", "of_lowest", "delete"),
+            affected("public", "of_parts", "setNull"),
+            affected("public", "parts", "delete"),
+        ]);
+        assert_eq!(affects(&id, "t").await, expected);
+        // The catalogs show the names to everybody.
+        let (role, weak) = limited(&db, &app, "grant select on t to ROLE").await;
+        assert_eq!(affects(&weak, "t").await, expected);
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+
+        // A partitioned table is one table, and so are the others with its partitions.
+        let parts = json!([
+            affected("public", "of_lowest", "delete"),
+            affected("public", "of_parts", "setNull"),
+        ]);
+        assert_eq!(affects(&id, "parts").await, parts);
+        assert_eq!(affects(&id, "lowest").await, parts);
+        assert_eq!(affects(&id, "high").await, json!([affected("public", "of_parts", "setNull")]));
+        assert_eq!(affects(&id, "stays").await, json!([]));
+
+        // What Postgres does is what was said.
+        let tables = "select format('%I.%I', nspname, relname) from pg_class c
+                      join pg_namespace n on n.oid = relnamespace
+                      where relkind in ('r', 'p') and not relispartition
+                        and nspname in ('public', 'other') and c.oid <> 't'::regclass order by 1";
+        let tables = client.query(tables, &[]).await.unwrap();
+        let tables: Vec<&str> = tables.iter().map(|row| row.get(0)).collect();
+        let rows = async || {
+            let mut all = Vec::new();
+            for table in &tables {
+                all.push(texts(&client, &format!("select * from {table} order by 1")).await);
+            }
+            all
+        };
+        let before = rows().await;
+        client.batch_execute("delete from t where id = 1").await.unwrap();
+        let after = rows().await;
+        let changed = (0..tables.len()).filter(|&n| before[n] != after[n]).map(|n| tables[n]);
+        let name = |one: &Value| {
+            let (schema, table) = (one["schema"].as_str().unwrap(), one["table"].as_str().unwrap());
+            format!("{schema}.{table}").replace("Two", "\"Two\"")
+        };
+        let mut named: Vec<String> = expected.as_array().unwrap().iter().map(name).collect();
+        named.dedup();
+        named.sort();
+        assert_eq!(changed.collect::<Vec<_>>(), named);
     })
     .await;
 }

@@ -348,6 +348,101 @@ async fn replacing_a_partitioned_table() {
     .await;
 }
 
+/// The user agreed to what the foreign keys did when the import began, and to nothing else.
+#[tokio::test]
+async fn other_tables_change_only_as_agreed() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "drop table if exists t, child, grandchild, strict;
+                      create table t(id int primary key); insert into t values (1);
+                      create table child(id int primary key references t on delete cascade);
+                      insert into child values (1);
+                      create table grandchild(id int); insert into grandchild values (1);";
+        let point = |table: &str, to: &str, action: &str| {
+            format!("alter table {table} add foreign key (id) references {to} on delete {action};")
+        };
+        let known = point("grandchild", "t", "set null");
+        // This is said before the DELETE, which here would fail with another message.
+        let strict = "create table strict(id int references t); insert into strict values (1);";
+        let changes = [
+            ("", point("grandchild", "t", "cascade")),
+            ("", point("grandchild", "t", "cascade") + strict),
+            ("", point("grandchild", "t", "set null")),
+            ("", point("grandchild", "child", "cascade")),
+            // The table is known, but not that its rows will be gone.
+            (known.as_str(), point("grandchild", "child", "cascade")),
+        ];
+        let begun = async |more: &str, request: Value| {
+            client.batch_execute(&format!("{create}{more}")).await.unwrap();
+            let import = begin(&db, request).await.unwrap();
+            import.part(0, b"id\n7\n").await.unwrap();
+            import
+        };
+        let all = "select id, 't' from t union all select id, 'child' from child
+                   union all select id, 'grandchild' from grandchild";
+        for level in LEVELS {
+            set_isolation(&db, &client, level).await;
+            for (before, change) in &changes {
+                let import = begun(before, replace("t", &["id"])).await;
+                client.batch_execute(change).await.unwrap();
+                let message = refused(import.finish(1).await);
+                assert_eq!(message, format!("{CHANGED} Import the file again."), "{change}");
+                let rows = texts(&client, all).await;
+                assert_eq!(rows, ["(1,t)", "(1,child)", "(1,grandchild)"], "{level}: {change}");
+            }
+            // Less than agreed is fine, and so is what does not matter.
+            let import = begun(&known, replace("t", &["id"])).await;
+            let less = "alter table grandchild drop constraint grandchild_id_fkey;
+                        alter table grandchild add foreign key (id) references t
+                            deferrable initially deferred;
+                        delete from grandchild";
+            client.batch_execute(less).await.unwrap();
+            assert_eq!(import.finish(1).await.unwrap(), replaced(1, 1), "{level}");
+            assert_eq!(texts(&client, all).await, ["(7,t)"], "{level}");
+            for request in [same("csv", "t", &["id"]), matching("t", &["id"], &["id"], false)] {
+                let import = begun("", request).await;
+                client.batch_execute(&point("grandchild", "t", "cascade")).await.unwrap();
+                assert_eq!(import.finish(1).await.unwrap(), outcome(1), "{level}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The lock is on the table alone, so the others can get new foreign keys until the DELETE comes
+/// to them.
+#[tokio::test]
+async fn a_foreign_key_that_comes_during_the_delete_is_noticed() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create table t(id int primary key); insert into t values (1);
+                 create table child(id int primary key references t on delete cascade);
+                 insert into child values (1);
+                 create function wait() returns trigger language plpgsql
+                     as $$ begin perform pg_advisory_xact_lock(1); return old; end $$;
+                 create trigger wait before delete on t for each row execute function wait();
+                 select pg_advisory_lock(1)",
+            )
+            .await
+            .unwrap();
+        let ((), done) = tokio::join!(
+            async {
+                until(&client, &waiting(1)).await;
+                let change = "create table grandchild(id int references child on delete cascade);
+                              insert into grandchild values (1); select pg_advisory_unlock(1)";
+                client.batch_execute(change).await.unwrap();
+            },
+            import(&db, replace("t", &["id"]), "id\n7\n")
+        );
+        assert_eq!(refused(done), format!("{CHANGED} Import the file again."));
+        assert_eq!(texts(&client, "select * from t").await, ["(1)"]);
+        assert_eq!(texts(&client, "select * from grandchild").await, ["(1)"]);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn hidden_rows_are_not_left_behind() {
     both(|db| async move {

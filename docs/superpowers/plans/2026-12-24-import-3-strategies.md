@@ -53,7 +53,7 @@ While building this, three things turned out otherwise:
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /connections/{id}/imports/target?schema=…&table=…` | none | `{ columns: [{ name, typeName, writable, required }], keys: [{ name, primary, columns }], reason }`. `required`: NOT NULL, without a default, and not filled in by Postgres. `reason`: why nothing can be imported here, or null |
+| `GET /connections/{id}/imports/target?schema=…&table=…` | none | `{ columns: [{ name, typeName, writable, required }], keys: [{ name, primary, columns }], reason, affects: [{ schema, table, action }] }`. `required`: NOT NULL, without a default, and not filled in by Postgres. `reason`: why nothing can be imported here, or null. `affects`: the other tables whose rows change when this one is replaced, by `delete`, `setNull` or `setDefault` |
 | `POST /connections/{id}/imports/preview` | as before, and optionally `into: { schema, table, columns: [{ from, to }] }` | as before, and `warnings: [{ row, column, kind, message }]`. `column` is the name in the file. `kind` is `invalid` or `changed` |
 | `POST /connections/{id}/imports` | `Request` | `{ id, sql }`, with all statements |
 | `POST /imports/{import}/finish` | `{ parts }` | `Outcome`; 422 `invalid_rows` with `problems`; 422 `repeated_keys` with `problems` |

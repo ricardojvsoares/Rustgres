@@ -91,7 +91,7 @@ therefore text. A JSON string is never taken for a number or a boolean.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, and why nothing can be imported |
+| `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, why nothing can be imported, and which other tables change when it is replaced |
 | `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows, and warnings when the target is chosen |
 | `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id and the SQL |
 | `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
@@ -125,8 +125,15 @@ request that names none of them appends.
   stay, and when the role may not read the table.
 - It stops when a trigger or rule keeps a row, or skips every new one.
 - A file without valid rows deletes nothing.
-- Tables that inherit from the target keep their rows. A foreign key with
-  `ON DELETE CASCADE` deletes rows of other tables, which are not counted.
+- Tables that inherit from the target keep their rows.
+- Foreign keys can delete rows of other tables, or set their columns to NULL or
+  to a default. Those rows are not counted, but the tables are named before, with
+  what happens to them, also when `CASCADE` leads from one to the next. Partitions
+  go by the name of their table. What `ON UPDATE` does after a column was set to
+  NULL or to a default is not followed, and neither are triggers of the user.
+- It is refused when a foreign key does more than it did when the import began.
+  The list is compared before the `DELETE`, and again after it, because only then
+  nobody can add foreign keys to the tables that it changed.
 
 **Upsert** matches by the index and not by the text of a value:
 

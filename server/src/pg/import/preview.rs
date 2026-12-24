@@ -204,6 +204,8 @@ pub struct Described {
     keys: Vec<super::existing::Key>,
     /// Why nothing can be imported.
     reason: Option<String>,
+    /// The other tables whose rows change when this one is replaced.
+    affects: Vec<super::existing::Affected>,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,5 +250,6 @@ pub async fn target(
         columns: meta.columns.into_iter().map(column).collect(),
         keys: state.keys,
         reason,
+        affects: state.affects,
     })
 }
