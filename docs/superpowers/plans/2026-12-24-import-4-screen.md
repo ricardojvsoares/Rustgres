@@ -228,10 +228,10 @@ Only what no server says on request is still made up in the browser tests: the a
 
 ## Task 8: finish
 
-**State on 2026-12-24:** done, except `scripts/budgets.mjs` as a whole. The first page load was measured from the compressed files.
+**State on 2026-12-24:** done. `scripts/budgets.mjs` stays within every limit. The first page load is 280.8 KB with the fonts, and the limit is 300 KB.
 
 - [x] Extend `a11y.spec.ts`: choices with warnings, review, progress, result, invalid rows.
 - [x] Look at the screen in both themes, wide and narrow, and correct it.
 - [x] Measure the first page load before and after.
-- [ ] Run `scripts/budgets.mjs`.
+- [x] Run `scripts/budgets.mjs`.
 - [x] Update `docs/ARCHITECTURE.md` and the roadmap.
