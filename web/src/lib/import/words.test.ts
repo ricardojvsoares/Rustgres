@@ -39,3 +39,10 @@ test("what replacing does to other tables is said in sentences", () => {
   expect(sideEffects(tables("delete", "a", "b", "c", "d", "e", "f", "g", "h"))).toBe(
     "Rows of public.a, public.b, public.c, public.d, public.e and 3 more that refer to the old rows are deleted too.");
 });
+
+test("rows that were added or updated are not told apart when the server cannot", () => {
+  // A trigger skipped one of three rows. The server then counts every written row as updated.
+  expect(summary(outcome({ read: 3, updated: 2 }), "update")).toEqual(["2 rows added or updated"]);
+  expect(summary(outcome({ read: 2, updated: 2 }), "update")).toEqual(["0 rows added", "2 rows updated"]);
+  expect(summary(outcome({ read: 3, inserted: 1, updated: 1 }), "update")).toEqual(["1 row added", "1 row updated"]);
+});

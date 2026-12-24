@@ -38,10 +38,13 @@ export function fileSize(bytes: number): string {
   return `${Number((bytes / 1000 ** power).toFixed(1))} ${UNITS[power - 1]}`;
 }
 
-export function summary({ inserted, updated, kept, deleted, invalid }: Outcome, existing: Existing): string[] {
+export function summary(outcome: Outcome, existing: Existing): string[] {
+  const { inserted, updated, kept, deleted, invalid } = outcome;
   const lines = [`${rowCount(inserted)} added`];
   if (existing === "replace") lines.unshift(`${rowCount(deleted)} deleted`);
-  if (existing === "update") lines.push(`${rowCount(updated)} updated`);
+  // When triggers skipped rows, the server cannot always tell these two apart, and calls them all updated.
+  if (existing === "update" && !inserted && notWritten(outcome)) lines[0] = `${rowCount(updated)} added or updated`;
+  else if (existing === "update") lines.push(`${rowCount(updated)} updated`);
   if (kept) lines.push(`${rowCount(kept)} left as ${kept === 1 ? "it was" : "they were"}`);
   if (invalid.rows) lines.push(`${invalid.rows.toLocaleString("en")} invalid ${invalid.rows === 1 ? "row" : "rows"} skipped`);
   return lines;
