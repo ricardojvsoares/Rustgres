@@ -101,7 +101,7 @@ fn slow_functions(columns: &Columns, typed: bool) -> String {
         // A query inside a function has to be started for each row. This is no query, so it is
         // several times faster. It reads the values as `json_to_record` does.
         true => {
-            let read = columns.iter().filter(|(_, target)| target.json_type);
+            let read = columns.iter().filter(|(_, target)| target.json_type.is_some());
             let read = read.map(|(column, target)| {
                 // This is never true, but makes Postgres read the text.
                 let text = format!("r.{column}");

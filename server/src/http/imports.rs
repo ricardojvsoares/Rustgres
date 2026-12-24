@@ -161,6 +161,8 @@ pub async fn begin(
     let sql = import.sql().to_owned();
     let entry = Entry { connection: id, config, import };
     let id = app.imports.add(entry).map_err(|e| ApiError::internal(e.to_string()))?;
+    // Whoever deletes the connection from now on finds this import. Before, nobody could.
+    unchanged(&app, &id).await?;
     Ok(Json(json!({ "id": id, "sql": sql })).into_response())
 }
 

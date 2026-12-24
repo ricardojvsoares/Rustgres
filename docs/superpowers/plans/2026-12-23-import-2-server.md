@@ -107,11 +107,12 @@ impl Imports {
 - **Timeouts.** `SET LOCAL statement_timeout = 0` and `idle_in_transaction_session_timeout = 0`. Rustgres has its own limit.
 - **A part** is one `COPY … FROM STDIN` in text format, read and sent in pieces of about 64 KB. Rows that the reader calls invalid are counted and listed, not sent.
 - **Lists.** A JSON list for a column of category `A` becomes an array literal with nested lists as nested braces and every other element, except numbers, in quotes. An object, an empty list inside a list, and more than 6 dimensions are invalid values. For `json[]` and `jsonb[]` only the outermost list is taken apart.
+- **A changed table.** `finish` first prepares the `INSERT`, which takes its lock. Then it prepares `SELECT tableoid, <the chosen columns>` and compares what Postgres says about the result, namely the table, the place, type and length or precision of each column, with the same from the beginning. `SELECT NULL::type, …` tells in the same way what the names of the types mean now, because the name of a domain can be given to another one. The policies of a table for reading apply to the first `SELECT`, so a table where these refer to each other in a circle is refused, although an `INSERT` works. A query of the catalogs would show an old state when `default_transaction_isolation` is `repeatable read` or `serializable`. `LOCK TABLE` needs a right on the whole table, and some roles may insert into some columns only.
 - **Checking** on Postgres 16 and later: `pg_input_is_valid(c, type)` and `pg_input_error_info`. When this query itself fails, because a type does not support it, and always on Postgres 15: temporary functions that read values as the `INSERT` does, and return the error. One takes a whole row, with `json_populate_record` and a temporary type, which converts exactly like `json_to_record` but is no query. A query inside a function has to be started for each row, which took 2 to 10 times longer, most of all on Alpine images. Without USAGE on one of the types that type cannot be created, and the function uses `json_to_record`. When every row can be read, one more query looks for cut texts, and that is all. Only when something is wrong, one function for each column finds out which values it is. A savepoint guards the first way. Both name the row, the line and the column. Without USAGE on `plpgsql` the message says that it is missing.
-- **Cut texts.** `varchar(n)`, `name` and `"char"` lose characters without an error, also in arrays. For these the value is compared, as Postgres writes it, with the same text read as `text` or `text[]`. For fields of a composite type, and for lists inside other types, this is not detected: any `INSERT` does the same.
-- **Inserting:** `INSERT INTO "s"."t" ("a", …) SELECT r.c1, … FROM pg_temp.rustgres_import AS i CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) AS r(c1 type, …)`. This gives each text to the input function of the type, with its length or precision. A cast is not the same: `'5'::text::interval year` is 0, and a user can define a cast from `text` to an enum. `json` and `jsonb` are the exception: they are read as `text` and cast afterwards, because `json_to_record` would make a JSON string of them. A temporary table is read in the order in which it was written, so generated keys follow the file.
+- **Cut texts.** `varchar(n)`, `name` and `"char"` lose characters without an error, also in arrays. For these the value is compared, as Postgres writes it, with the same text read as `text` or `text[]`. For fields of a composite type, for arrays of a domain over an array, and for ranges over `name`, this is not detected: any `INSERT` does the same.
+- **Inserting:** `INSERT INTO "s"."t" ("a", …) SELECT r.c1, … FROM pg_temp.rustgres_import AS i CROSS JOIN LATERAL pg_catalog.json_to_record(i.data) AS r(c1 type, …)`. This gives each text to the input function of the type, with its length or precision. A cast is not the same: `'5'::text::interval year` is 0, and a user can define a cast from `text` to an enum. `json` and `jsonb` are the exception: they are read as `text` and then given to `json_in` or `jsonb_in`, because `json_to_record` would make a JSON string of them. A cast would do the same, but a superuser can replace it. A temporary table is read in the order in which it was written, so generated keys follow the file.
 - **State.** A `tokio::sync::Mutex` holds the client, the reader and the next part number. `cancel` sets a flag, then asks Postgres to stop every second until it gets the lock, and closes the connection. Work looks at the flag before each statement, and last before `COMMIT`. Any failure closes the connection too; later calls get `Ended`. When the connection was lost during `COMMIT`, later calls to `finish` repeat that nobody knows how it ended.
-- **The saved connection.** Each part and `finish` compare its settings with those from the beginning, as tabs do, and undo the import when they differ, for example because it is read-only now. Deleting it undoes its imports at once. What was saved stays saved.
+- **The saved connection.** Each part and `finish` compare its settings with those from the beginning, as tabs do, and undo the import when they differ, for example because it is read-only now. So a change takes effect at the next request and not at once. `begin` compares them again when the import can be found. Deleting the connection undoes its imports at once. What was saved stays saved.
 
 ## Task 1: staging and appending
 
@@ -124,11 +125,22 @@ Test file: `server/tests/import_table.rs`.
 | `a_csv_file_is_appended` | three parts split inside a value; rows present, `Outcome` exact, old rows kept, nothing visible to another connection before `finish` |
 | `texts_arrive_unchanged` | tab, LF, CR, backslash, `\N`, `\.` alone on a line, quotes, emoji; NULL and empty text differ |
 | `intervals_with_fields_are_read_as_postgres_reads_them` | `interval year` to `interval second(1)`, a domain, an array; from CSV and as JSON numbers |
+| `casts_to_json_are_not_used_either` | casts of a superuser from `text` to `json` and `jsonb` |
+| `a_table_that_changed_meanwhile_gets_nothing` | another type, length, table or view, at each isolation level |
+| `a_change_that_does_not_matter_stops_nothing` | other columns, a new partition, an index |
+| `an_import_waits_for_a_change_of_the_table` | an open `ALTER TABLE` that ends either way, and a cancel while waiting |
+| `an_import_begins_with_the_table_as_it_is` | an open `ALTER TABLE` while the import begins, at each isolation level |
+| `a_locked_table_is_named` | the message after 3 seconds |
+| `a_table_that_takes_no_rows_is_not_called_changed` | rules that go round in a circle |
+| `a_refused_temporary_table_is_explained_by_who_refused_it` | an event trigger |
+| `a_role_without_the_schema_of_a_type_is_told_at_once` | an enum, an array and a domain in such a schema |
 | `casts_of_a_user_are_not_used` | a cast from `text` to an enum that changes the value |
 | `rows_can_be_as_wide_as_a_table` | 1,600 and 800 columns of ten digits, with a mistake in the last |
 | `a_search_path_does_not_change_the_meaning` | 49 built-in types behind a schema with the same names, and other operators |
 | `a_list_must_have_the_shape_of_an_array` | objects, empty lists in lists, 7 and 100,000 dimensions |
 | `a_json_file_without_rows_adds_nothing` | `[]` and an empty JSONL file; with rows, a missing column is still an error |
+| `long_texts_and_control_characters_arrive_unchanged` | lengths around 1,024, 65,536 and 131,072 bytes, with characters across those limits; U+0001 to U+001F |
+| `a_character_that_the_database_cannot_store_is_named` | a LATIN1 database |
 | `every_kind_of_type` | `int4[]`, `text[][]`, `jsonb`, `json`, enum, domain, `bytea`, `int4range`, `numeric(20,5)`, `timestamptz(3)`, `uuid`, `inet`, `bit(3)`, `interval`, composite, a type in another schema; from CSV and from JSON, compared with a plain `INSERT` of the same texts |
 | `lists_become_arrays` | `[1,null]`, `["a\"b","c\\d","NULL",""]`, `[[1,2],[3,4]]`, `[{"a":1},[2]]` for `jsonb[]` |
 | `columns_that_are_left_out_get_their_default` | a serial key follows the order of the file |
@@ -172,6 +184,7 @@ Test file: `server/tests/import_table.rs`.
 | `parts_must_come_in_order` | the same number again, and a gap: 409, nothing twice |
 | `finish_must_know_every_part` | too few and too many: nothing written, the import stays open |
 | `a_preview_shortens_long_values` | a value of 8 MB |
+| `an_import_does_not_begin_on_a_connection_that_is_gone` | deleted or changed while the import begins |
 | `an_import_ends_with_its_connection` | read-only, another schema, deleted while one waits and one is written |
 | `an_uncertain_end_stays_uncertain` | asking again after the connection was lost during `COMMIT` |
 | `cancel_asks_until_it_is_heard` | a trigger that catches the first request |

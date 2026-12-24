@@ -415,6 +415,47 @@ async fn an_import_ends_with_its_connection() {
     .await;
 }
 
+/// The connection can be deleted or changed before anybody knows the id of the import.
+#[tokio::test]
+async fn an_import_does_not_begin_on_a_connection_that_is_gone() {
+    both(|db| async move {
+        let client = db.client().await;
+        // Creating the temporary table waits until this test lets it go on.
+        let hold = "create table t(a int);
+                    create function hold() returns event_trigger language plpgsql
+                        as $$ begin perform pg_advisory_xact_lock(1); end $$;
+                    create event trigger hold on ddl_command_start execute function hold()";
+        client.batch_execute(hold).await.unwrap();
+        for change in ["name", "readOnly", "delete"] {
+            let (app, id) = connected(&db).await;
+            let path = format!("/api/connections/{id}");
+            client.batch_execute("select pg_advisory_lock(1)").await.unwrap();
+            let imports = format!("{path}/imports");
+            let (begun, ()) = tokio::join!(app.post(&imports, request("t", &["a"])), async {
+                until(&client, &running("CREATE TEMPORARY TABLE")).await;
+                let mut settings = form(&db);
+                match change {
+                    "name" => settings["name"] = json!("another name"),
+                    _ => settings["readOnly"] = json!(true),
+                }
+                match change {
+                    "delete" => assert_eq!(app.delete(&path).await.status, 204),
+                    _ => drop(app.put(&path, settings).await.ok()),
+                }
+                client.batch_execute("select pg_advisory_unlock(1)").await.unwrap();
+            });
+            if change == "name" {
+                let import = format!("/api/imports/{}", begun.ok().json()["id"].as_str().unwrap());
+                assert_eq!(app.delete(&import).await.status, 204);
+            } else {
+                failed(&begun, 410, "import_ended");
+            }
+            until(&client, NO_CONNECTION).await;
+        }
+    })
+    .await;
+}
+
 /// The browser asks again when it got no answer, and must not hear that nothing happened.
 #[tokio::test]
 async fn an_uncertain_end_stays_uncertain() {

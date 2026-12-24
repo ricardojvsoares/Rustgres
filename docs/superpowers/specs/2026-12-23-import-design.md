@@ -118,25 +118,39 @@ primary key or unique constraint, and either updates the row or leaves it.
   drops the time of day for `date`, the offset for `timestamp` and the smaller
   units for `interval year` and the like, and rounds what a `real` cannot hold.
 - A text that is too long for `varchar(n)`, `name` or `"char"` is an invalid
-  value, also in an array, even where Postgres would cut it without an error. In
-  the fields of a composite type Postgres does that too, and it is not detected.
+  value, also in an array, even where Postgres would cut it without an error.
+  Postgres also cuts such texts deeper inside a value, and there it is not
+  detected: in the fields of a composite type, in an array whose elements are a
+  domain over an array, and in a range over `name`.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
+- A database that is not in UTF-8 may have no place for a character. That stops
+  the import while the file is being sent. The message names the character, but
+  not the line, because Postgres only counts the lines of what it was sent.
 - The same key twice in one file is an error, because the result would depend on
   the order.
 - Names in later rows that the preview did not show are not imported. The result
   lists them.
 - Columns that Postgres always fills in are not offered. Views, foreign tables
   and read-only connections are refused.
+- The values are judged by the columns as they were when the import began. Before
+  the check the table is locked as an `INSERT` locks it. The import is refused
+  when the name means another table or a view by then, when a chosen column is
+  gone, was replaced, or has another type, length or precision, or when the name
+  of its type means another type. A change that does not touch the chosen columns,
+  such as a new one that may be NULL, is no reason to stop.
 - An import that is idle for 10 minutes is undone. One that is being written
   finishes when the browser leaves, because the user has confirmed it.
-- An import is undone when its saved connection is deleted, or changed in
-  anything but its name and colour.
+- An import is undone at once when its saved connection is deleted. When the
+  connection is changed in anything but its name and colour, the next request of
+  the import undoes it, and nothing is written.
 - When the connection is lost while Postgres saves the rows, nobody can know how
   it ended. The answer says so, however often one asks.
-- A role without the right to create temporary tables, or to use PL/pgSQL where
-  the check needs it, gets a message that says so.
+- A role without the right to create temporary tables, to use the schema of a
+  column's type, or to use PL/pgSQL where the check needs it, gets a message that
+  says so. An `INSERT` of a literal does not need the right to that schema, but an
+  import has to name the type.
 
 ## Approaches considered
 

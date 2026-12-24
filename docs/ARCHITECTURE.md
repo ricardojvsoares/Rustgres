@@ -32,7 +32,8 @@ place that opens one.
   and does not see a tab's uncommitted changes.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
-  saved connection was changed or deleted.
+  saved connection is deleted. If the connection was changed, the next request
+  undoes it.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -53,11 +54,11 @@ is one transaction, and each statement must affect exactly one row.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
-piece at a time. At the end, `pg/import/check.rs` checks every value against its
-column's type, one `INSERT … SELECT` moves the rows with `json_to_record`, and the
-transaction is committed. An import
-that fails, is cancelled or is dropped halfway loses its connection, so Postgres
-undoes all of it.
+piece at a time. At the end the table is locked and compared with what the import
+began with. `pg/import/check.rs` checks every value against its column's type, one
+`INSERT … SELECT` moves the rows with `json_to_record`, and the transaction is
+committed. An import that fails, is cancelled or is dropped halfway loses its
+connection, so Postgres undoes all of it.
 
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.
@@ -103,8 +104,9 @@ the interface `Importing`, and downloads the screen when it is opened.
   as parameters. Never build SQL from raw input.
 - Never cast an imported value to its column's type. A cast cuts a long text
   short, reads some intervals wrongly, and can be replaced by a user.
-  `json_to_record` uses the input function of the type, as the check does. Only
-  `json`, `jsonb` and the search for cut texts need a cast.
+  `json_to_record` uses the input function of the type, as the check does. For
+  `json` and `jsonb` that function is called by its name. Only the search for cut
+  texts needs a cast.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
 - A saved password goes only to the host and port it was saved for.
