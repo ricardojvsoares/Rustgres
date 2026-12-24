@@ -89,7 +89,8 @@ what Postgres said, as received.
   markup. `Grid.svelte` draws only the visible cells.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
-columns with those of the table, and sends the parts one after the other.
+columns with those of the table or drafts a new one, and sends the parts one after
+the other.
 `transfer.ts` repeats only what the server recognises as repeated, and when nobody
 can know whether the rows were saved, it says so. `ImportState` belongs to the tab,
 so an import goes on while another tab is shown. The rest of the page knows only

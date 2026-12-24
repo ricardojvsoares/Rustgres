@@ -23,9 +23,16 @@ menu of a table or schema, from the command palette, or when a file is dropped
 on a table tab. Everything is visible at once:
 
 - the file, its format, encoding and options;
-- the target, and what happens to rows that are there already;
-- which column of the file goes to which column of the table, or nowhere;
+- the target, which can be a new table, and what happens to rows that are there
+  already;
+- which column of the file goes to which column of the table, or nowhere. For a
+  new table, the name and type of each column;
 - the first 100 rows, with a warning on each cell that does not fit.
+
+A new table is called like the file until the user types a name. Names and types
+that the user chose stay when the file is read again, and after an import that
+failed. Then the screen leads to the columns whose values did not fit. After an
+end that nobody knows, it can look for the table by its name.
 
 "Import" first shows the SQL. Replacing the contents of a table also asks for a
 confirmation that names the table.

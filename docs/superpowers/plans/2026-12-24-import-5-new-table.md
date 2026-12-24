@@ -111,7 +111,7 @@ Tests of tasks 5 to 7 are in `web/e2e/import-new-table.spec.ts`, on the real ser
 - The field for the name appears with the focus and with its text selected. The text comes from the name of the file until the user types one.
 - "Rows that are there already" is gone, and "Skip invalid rows" stays. Another schema keeps the draft.
 
-- [ ] Tests first, then the code: `a new table is created from the file`, `the name comes from the file until one is typed`, `the list starts at no table`, and unit tests of `nameFrom`.
+- [x] Tests first, then the code: `a new table is created from the file`, `the name comes from the file until one is typed`, `the list starts at no table, also when there is none`, and unit tests of `nameFrom`.
 
 ## Task 6: names and types
 
@@ -119,7 +119,7 @@ Tests of tasks 5 to 7 are in `web/e2e/import-new-table.spec.ts`, on the real ser
 - Each change asks for the preview again. A warning is shown only when it was found for the type that is chosen now.
 - A line above the preview says how many rows the types were suggested from.
 
-- [ ] Tests first, then the code: `names and types are chosen in the preview`, `a mark is always about the type that is shown`, `what was chosen stays`, `why the table cannot be created is said`, `a new table with very many columns stays usable`, and unit tests of `drafted`.
+- [x] Tests first, then the code: `names and types are chosen in the preview`, `a mark is always about the type that is shown`, `what was chosen stays when the file is read in another way`, `why the table cannot be created is said, and the values are checked anyway`, `a new table with very many columns stays usable`, and unit tests of `drafted`.
 
 ## Task 7: the review and the end
 
@@ -128,8 +128,8 @@ Tests of tasks 5 to 7 are in `web/e2e/import-new-table.spec.ts`, on the real ser
 - After a success the screen is about the table that exists now. The explorer shows it, "Open table" opens it, and another file is added to it.
 - After an end that nobody knows, "Look for the table" opens the table when it exists, and otherwise says that it does not.
 
-- [ ] Tests first, then the code: `later values that do not fit lead back to their type`, `another file is added to the table that exists now`, `a name that is taken meanwhile`, `an end that nobody knows leads to a look for the table`, `no sentence claims that the new table exists`.
+- [x] Tests first, then the code: `later values that do not fit lead back to their type`, `another file is added to the table that exists now`, `a name that is taken meanwhile`, `an end that nobody knows leads to a look for the table`, `no sentence claims that the new table exists`.
 
 ## Task 8: the rest
 
-- [ ] `a11y.spec.ts` in both themes, screenshots at 1280 and 420, `README.md`, the spec, and row 1.1 of the roadmap.
+- [x] `a11y.spec.ts` in both themes, screenshots at 1280 and 420, `README.md`, the spec, and row 1.1 of the roadmap.

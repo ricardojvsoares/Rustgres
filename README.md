@@ -125,9 +125,10 @@ it. Nothing changes before you choose **Apply**.
 **Import a file** in the menu of a table or schema adds the rows of a CSV, JSON
 or JSONL file to a table. You can also drop a file on an open table. Match the
 columns, and choose what happens to rows that are there already: keep them,
-update or keep those with the same key, or delete them all first. Values that do
-not fit are marked before you import. You see the SQL first, and if anything
-fails, nothing changes.
+update or keep those with the same key, or delete them all first. Choose **New
+table…** to create the table from the file, with names and types that you can
+change. Values that do not fit are marked before you import. You see the SQL
+first, and if anything fails, nothing changes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/import-dark.png">
