@@ -633,8 +633,9 @@ struct Described {
 async fn describe(client: &Client, request: &Request) -> Result<Described, ImportFail> {
     // Without a search path, Postgres writes the names of types in full.
     // What is read after the table was locked must be as new as the lock.
-    let settings = "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path = '';
-                    SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = '30s'";
+    begin_unlimited(client, "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED").await?;
+    let settings = "SET LOCAL search_path = ''; SET LOCAL lock_timeout = '3s';
+                    SET LOCAL statement_timeout = '30s'";
     client.batch_execute(settings).await?;
     let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
@@ -793,15 +794,23 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
     Ok(rows.iter().map(shape).collect())
 }
 
+/// Runs the statement `begin`, and turns off the time limits of the server for this transaction,
+/// because Rustgres has its own. Both go in one message, so that no limit can end the transaction
+/// between them.
+async fn begin_unlimited(client: &Client, begin: &str) -> Result<(), tokio_postgres::Error> {
+    // The last of these is new in Postgres 17.
+    let sql = format!(
+        "{begin};
+         SELECT pg_catalog.set_config(name, '0', true) FROM pg_catalog.pg_settings
+         WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['statement_timeout',
+             'idle_in_transaction_session_timeout', 'transaction_timeout']::pg_catalog.text[])"
+    );
+    client.batch_execute(&sql).await
+}
+
 /// Opens the transaction of the import with the statement `begin`, and makes its temporary table.
 async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFail> {
-    client.batch_execute(begin).await?;
-    // Rustgres has a limit of its own. The last of these is new in Postgres 17.
-    let limits = "
-        SELECT pg_catalog.set_config(name, '0', true) FROM pg_catalog.pg_settings
-        WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['statement_timeout',
-            'idle_in_transaction_session_timeout', 'transaction_timeout']::pg_catalog.text[])";
-    client.query_typed(limits, &[]).await?;
+    begin_unlimited(client, begin).await?;
     let right =
         "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
     let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));

@@ -430,6 +430,37 @@ async fn time_limits_of_the_server_do_not_end_an_import() {
     .await;
 }
 
+/// On a busy computer Rustgres can be slow to send the next statement.
+#[tokio::test]
+async fn time_limits_of_the_server_do_not_end_a_slow_beginning() {
+    both(|db| async move {
+        let client = db.client().await;
+        let name = &db.config.database;
+        let mut setup = format!(
+            "create table t(a int);
+             alter database {name} set idle_in_transaction_session_timeout = '50ms';"
+        );
+        if db.version > 16 {
+            setup += &format!("alter database {name} set transaction_timeout = '300ms';");
+        }
+        client.batch_execute(&setup).await.unwrap();
+        // Everything here runs on one thread, so this delays every answer.
+        let busy = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        };
+        let import = tokio::select! {
+            import = begin(&db, same("csv", "t", &["a"])) => import.unwrap(),
+            () = busy => unreachable!(),
+        };
+        import.part(0, b"a\n1\n").await.unwrap();
+        assert_eq!(import.finish(1).await.unwrap(), outcome(1));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_file_with_nothing_but_names_adds_nothing() {
     both(|db| async move {
