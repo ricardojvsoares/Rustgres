@@ -771,44 +771,47 @@ async fn invalid_rows_are_skipped_in_a_new_table_too() {
     .await;
 }
 
+/// A type, values that it would change with the message for each, and values that are fine.
+type Case = (&'static str, &'static [(&'static str, &'static str)], &'static [&'static str]);
+
 /// The types come from the first rows. Postgres would read these later values, and drop a part.
 #[tokio::test]
 async fn a_guessed_type_drops_nothing() {
     both(|db| async move {
         let client = db.client().await;
-        let zeros = "The zeros at the start would be lost in a number.";
-        let plus = "The plus sign would be lost in a number.";
-        let time = "The time of day would be lost in a date.";
-        let zone = "The time zone would be lost in a timestamp.";
-        let cases: [(&str, &[(&str, &str)], &[&str]); 6] = [
+        const ZEROS: &str = "The zeros at the start would be lost in a number.";
+        const PLUS: &str = "The plus sign would be lost in a number.";
+        const TIME: &str = "The time of day would be lost in a date.";
+        const ZONE: &str = "The time zone would be lost in a timestamp.";
+        let cases: [Case; 6] = [
             (
                 "bigint",
-                &[("007", zeros), ("-01", zeros), (" 00", zeros), ("+49301234", plus)],
+                &[("007", ZEROS), ("-01", ZEROS), (" 00", ZEROS), ("+49301234", PLUS)],
                 &["0", "-10", "100", " 7 "],
             ),
             (
                 "numeric",
-                &[("01.5", zeros), ("+1.5", plus)],
+                &[("01.5", ZEROS), ("+1.5", PLUS)],
                 &["0", "0.05", "-0.5", "1e3", "NaN", "1.50"],
             ),
             (
                 "date",
                 &[
-                    ("2024-01-02 03:04", time),
-                    ("2024-01-02T03:04:05Z", time),
-                    ("2024-01-02 00:00:00.0000000", time),
-                    (" 2024-01-02 24:00:00", time),
+                    ("2024-01-02 03:04", TIME),
+                    ("2024-01-02T03:04:05Z", TIME),
+                    ("2024-01-02 00:00:00.0000000", TIME),
+                    (" 2024-01-02 24:00:00", TIME),
                 ],
                 &["2024-01-02", " 2024-01-02 ", "2024-01-02 BC", "infinity", "20240102"],
             ),
             (
                 "timestamp",
                 &[
-                    ("2024-01-02 03:04Z", zone),
-                    ("2024-01-02T03:04:05.123+02", zone),
-                    ("2024-01-02 03:04:05-02:30", zone),
-                    ("2024-01-02 03:04:05 UTC", zone),
-                    ("2024-01-02 03:04 PM CET", zone),
+                    ("2024-01-02 03:04Z", ZONE),
+                    ("2024-01-02T03:04:05.123+02", ZONE),
+                    ("2024-01-02 03:04:05-02:30", ZONE),
+                    ("2024-01-02 03:04:05 UTC", ZONE),
+                    ("2024-01-02 03:04 PM CET", ZONE),
                 ],
                 &["2024-01-02", "2024-01-02 03:04", "2024-01-02 03:04 pm", "2024-01-02T03:04:05"],
             ),

@@ -640,6 +640,8 @@ fn types_from_text() {
     ];
     for (values, expected) in cases {
         assert_eq!(kind_of(values), *expected, "{values:?}");
+        // An import that uses the type keeps these values.
+        assert!(values.iter().all(|text| expected.loss(text).is_none()), "{values:?}");
     }
 }
 
