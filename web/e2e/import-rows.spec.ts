@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell } from "./helpers";
 import {
-  ended, field, give, importButton, openImport, pretend, reviewButton, rows, screen, target, targets, type Pretended,
+  ended, field, gate, give, importButton, openImport, pretend, reviewButton, rows, screen, target, targets, type Pretended,
 } from "./importing";
 
 // These need step 3 of importing. While the server does not have it, `pretend` answers in its place.
@@ -174,9 +174,18 @@ test("the preview marks each value that does not fit, for the columns that are c
   const list = page.getByRole("region", { name: "What does not fit" }).getByRole("row");
   await expect(list).toHaveCount(4);
   await expect(list.nth(1)).toContainText("Will be rounded to 12.35.");
+  // What was said about the old choice is gone at once, not only when the next answer is there.
+  const { open, opened } = gate();
+  await page.route("**/imports/preview", async (route) => {
+    await opened;
+    await route.fallback();
+  });
   await target(page, "price").selectOption("");
   await expect(screen(page)).not.toContainText("would be changed");
   await expect(row(1)).not.toContainText("rounded");
+  open();
+  await expect(page.getByRole("region", { name: "Preview" })).toHaveAttribute("aria-busy", "false");
+  await expect(screen(page)).toContainText("1 row does not fit");
 });
 
 test("a preview without warnings says why", async ({ workspace: page, backend }) => {

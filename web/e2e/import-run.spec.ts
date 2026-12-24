@@ -58,8 +58,12 @@ test("a file of 50 MB arrives completely, and is never held as a whole", async (
   await screen(page).locator("input[type=file]").setInputFiles(path);
   await reviewButton(page).click();
   const cdp = await page.context().newCDPSession(page);
-  await cdp.send("Performance.enable");
-  const heap = async () => (await cdp.send("Performance.getMetrics")).metrics.find(({ name }) => name === "JSHeapUsedSize")!.value;
+  /** What the page keeps. Decoded text is not in the heap itself, but in the storage behind it. */
+  const heap = async () => {
+    await cdp.send("HeapProfiler.collectGarbage");
+    const { usedSize, backingStorageSize } = await cdp.send("Runtime.getHeapUsage");
+    return usedSize + backingStorageSize;
+  };
   const before = await heap();
   await importButton(page).click();
   let most = 0;
@@ -68,12 +72,12 @@ test("a file of 50 MB arrives completely, and is never held as a whole", async (
     most = Math.max(most, await heap());
     // It may be gone at any moment, and a single element would be waited for.
     seen = Math.max(seen, ...(await progress(page).evaluateAll((bars) => bars.map((bar) => (bar as HTMLProgressElement).value))));
-    await expect(ended(page, "Nothing was imported")).toHaveCount(0);
+    await expect(ended(page, "Nothing was imported").or(button(page, "Try again"))).toHaveCount(0);
     await page.waitForTimeout(100);
   }
   await expect(screen(page)).toContainText("1,000,000 rows added");
   expect(seen).toBeGreaterThan(0);
-  expect(most - before).toBeLessThan(40_000_000);
+  expect(most - before).toBeLessThan(25_000_000);
   expect(await backend.sql("select count(*), sum(id), min(name), count(distinct name) from people"))
     .toEqual([["1000000", "500000500000", "Zoë, number 1 of a long list of names", "1000000"]]);
 });
