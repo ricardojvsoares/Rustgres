@@ -24,7 +24,7 @@ use super::{
     event::{FailKind, PgFail},
 };
 use crate::import::{Broken, Format, Reader, Row, Value, json::each_item, shorten};
-use existing::{Counts, Plan, State};
+use existing::{Counts, Plan, State, affected};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -242,6 +242,16 @@ struct Open {
 
 impl Import {
     pub async fn begin(config: &ConnConfig, request: Request) -> Result<Import, ImportFail> {
+        Ok(Import::open(config, request, false).await?.0)
+    }
+
+    /// Begins an import. A preview goes on without a column that every new row needs, and then this
+    /// also returns what to say about it.
+    async fn open(
+        config: &ConnConfig,
+        request: Request,
+        preview: bool,
+    ) -> Result<(Import, Option<String>), ImportFail> {
         check_choice(&request)?;
         if config.read_only {
             return Err(ImportFail::Refused(READ_ONLY.into()));
@@ -249,14 +259,20 @@ impl Import {
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, tls, lost, .. } = config.connect().await?;
         let described = describe(&client, &request).await;
-        let Described { meta, layout, state, targets, quick } =
+        let Described { meta, layout, state, affects, targets, quick, lacks } =
             described.map_err(|fail| locked(fail, &request.table))?;
+        if let Some(message) = lacks.clone().filter(|_| !preview) {
+            return Err(ImportFail::Refused(message));
+        }
         begin_transaction(&client, request.existing.begin()).await?;
         let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
+        let typed = !matches!(request.format, Format::Csv(_));
         let rows = Rows {
-            header: matches!(request.format, Format::Csv(_)),
-            complete: matches!(request.existing, Existing::Match { update: true, .. })
-                && !matches!(request.format, Format::Csv(_)),
+            header: !typed,
+            updates: match &request.existing {
+                Existing::Match { key, update: true } if typed => Some(key.clone()),
+                _ => None,
+            },
             seen: request.seen.into_iter().collect(),
             targets,
             known: 0,
@@ -265,7 +281,7 @@ impl Import {
             problems: Problems::default(),
             limit: MAX_PROBLEMS,
         };
-        let plan = Plan::new(request.existing, &meta, &state, &rows.targets);
+        let plan = Plan::new(request.existing, &meta, &state, affects, &rows.targets);
         let sql = plan.sql();
         let token = client.cancel_token();
         let open = Open {
@@ -279,7 +295,7 @@ impl Import {
             quick,
             next: 0,
         };
-        Ok(Import {
+        let import = Import {
             sql,
             token,
             tls,
@@ -287,7 +303,8 @@ impl Import {
             cancelled: AtomicBool::new(false),
             last_used: SyncMutex::new(Instant::now()),
             stage: Mutex::new(Stage::Open(Box::new(open))),
-        })
+        };
+        Ok((import, lacks))
     }
 
     /// What `finish` will run.
@@ -629,8 +646,12 @@ struct Described {
     meta: TableMeta,
     layout: Layout,
     state: State,
+    /// Empty unless the table is to be replaced.
+    affects: Vec<existing::Affected>,
     targets: Vec<Target>,
     quick: bool,
+    /// Says which column every new row needs, when it was not chosen.
+    lacks: Option<String>,
 }
 
 /// Reads what the import needs to know about the table, in a transaction of its own.
@@ -666,6 +687,10 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     }
     let shapes = shapes(client, meta.oid).await?;
     let state = State::read(client, meta.oid).await?;
+    let affects = match request.existing {
+        Existing::Replace => affected(client, meta.oid).await?,
+        Existing::Keep | Existing::Match { .. } => Vec::new(),
+    };
     let chosen: Vec<&str> = request.columns.iter().map(|column| column.to.as_str()).collect();
     // New in Postgres 16.
     let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
@@ -717,13 +742,11 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         return Err(ImportFail::Refused(CHANGED.into()));
     }
     request.existing.check(&chosen, &state).map_err(ImportFail::Refused)?;
-    if let Some(name) = state.needed.iter().find(|name| !chosen.contains(&name.as_str())) {
-        let message =
-            format!("Every new row needs a value for the column {name}, but none was chosen.");
-        return Err(ImportFail::Refused(message));
-    }
+    let lacks = state.needed.iter().find(|name| !chosen.contains(&name.as_str())).map(|name| {
+        format!("Every new row needs a value for the column {name}, but none was chosen.")
+    });
     client.batch_execute("COMMIT").await?;
-    Ok(Described { meta, layout, state, targets, quick })
+    Ok(Described { meta, layout, state, affects, targets, quick, lacks })
 }
 
 /// How the values of a column are written.
@@ -987,9 +1010,9 @@ struct Rows {
     targets: Vec<Target>,
     /// Whether all names come before the first row.
     header: bool,
-    /// Whether each JSON object must have all names, because updating would clear the column of a
-    /// missing one. A CSV file has a name for every row or for none.
-    complete: bool,
+    /// The key, when JSON objects update rows. Each must then have all names, because updating
+    /// would clear the column of a missing one. A CSV file has a name for every row or for none.
+    updates: Option<Vec<String>>,
     seen: HashSet<String>,
     /// How many names of the file were looked at.
     known: usize,
@@ -1020,11 +1043,12 @@ impl Rows {
             // Nothing else needs the value.
             let value = target.place.and_then(|place| values.get_mut(place));
             let value = value.map_or(Value::Missing, |value| mem::replace(value, Value::Null));
-            if self.complete && value == Value::Missing {
-                let message = format!(
-                    "The row has no \"{}\", and updating would clear it. Write null to do that.",
-                    shorten(&target.from)
-                );
+            if let Some(key) = self.updates.as_ref().filter(|_| value == Value::Missing) {
+                let why = match key.contains(&target.to) {
+                    true => "which is needed to find the row to update.",
+                    false => "and updating would clear it. Write null to do that.",
+                };
+                let message = format!("The row has no \"{}\", {why}", shorten(&target.from));
                 return self.problems.add(number, line, Some(&target.from), &message);
             }
             match target.text(value) {

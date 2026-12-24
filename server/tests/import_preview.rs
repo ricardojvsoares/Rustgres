@@ -184,9 +184,15 @@ async fn a_preview_warns_about_null_and_decimals() {
         assert_eq!(warnings(&answer, "changed"), [(1, "c", "Will be rounded to 1.01.")]);
 
         // The import would refuse this before it reads a row.
-        let answer = preview(&app, &id, &same("csv", "t", &["a"]), "a\n1\n").await;
+        let answer =
+            preview(&app, &id, &same("csv", "t", &["a", "c"]), "a,c\n1,1.005\nx,\n,\n").await;
         let reason = "Every new row needs a value for the column b, but none was chosen.";
-        assert_eq!((&answer["reason"], &answer["warnings"]), (&json!(reason), &json!([])));
+        assert_eq!(answer["reason"], reason);
+        // The chosen columns are still checked.
+        let expected =
+            [(2, "a", "invalid input syntax for type integer: \"x\""), (3, "a", NO_NULL)];
+        assert_eq!(warnings(&answer, "invalid"), expected);
+        assert_eq!(warnings(&answer, "changed"), [(1, "c", "Will be rounded to 1.01.")]);
 
         // A trigger can set a value before Postgres looks for NULL, but not before it reads one.
         let trigger = "create function f() returns trigger language plpgsql
@@ -267,6 +273,13 @@ async fn a_preview_says_when_it_leaves_warnings_out() {
         assert_eq!(found.len(), 10_000);
         // 99 rows with 101 values, and then the first one.
         assert_eq!((found[9_998].0, found[9_999].0, found[9_999].1), (99, 100, "c1"));
+
+        // Both reasons are told.
+        client.batch_execute("alter table t add needed int not null").await.unwrap();
+        let answer = ask(line("x", "x").repeat(100)).await;
+        let needed = "Every new row needs a value for the column needed, but none was chosen.";
+        assert_eq!(answer["reason"], format!("{needed} {many}"));
+        assert_eq!(answer["warnings"].as_array().unwrap().len(), 10_000);
     })
     .await;
 }
@@ -539,6 +552,8 @@ const FAMILY: &str = "
     alter table half_low add foreign key (t) references t on delete set null;
     alter table half_high add primary key (id);
     create table of_high(id int references half_high on delete cascade);
+    create table heir(primary key (id)) inherits (gone);
+    create table of_heir(id int references heir on delete cascade);
 
     insert into t values (0), (1);
     insert into gone values (0, 0), (1, 1);
@@ -604,6 +619,18 @@ async fn target_names_the_tables_that_change_with_it() {
         assert_eq!(affects(&id, "lowest").await, parts);
         assert_eq!(affects(&id, "high").await, json!([affected("public", "of_parts", "setNull")]));
         assert_eq!(affects(&id, "stays").await, json!([]));
+        // Somebody takes the partition out at this moment, and no DELETE comes to it any more.
+        let detaching = async |pending: bool| {
+            let sql = format!(
+                "update pg_inherits set inhdetachpending = {pending}
+                 where inhrelid = 'lowest'::regclass"
+            );
+            client.batch_execute(&sql).await.unwrap();
+        };
+        detaching(true).await;
+        let without = json!([affected("public", "of_parts", "setNull")]);
+        assert_eq!(affects(&id, "parts").await, without);
+        detaching(false).await;
 
         // What Postgres does is what was said.
         let tables = "select format('%I.%I', nspname, relname) from pg_class c

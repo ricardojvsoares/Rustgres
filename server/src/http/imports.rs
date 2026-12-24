@@ -54,7 +54,7 @@ pub struct Preview {
     delimiter: Option<char>,
     /// The values that an import would refuse or change.
     warnings: Vec<Warning>,
-    /// Why there are no warnings, or not all of them.
+    /// Why there are no warnings or not all of them, or why the import would not begin.
     reason: Option<String>,
 }
 

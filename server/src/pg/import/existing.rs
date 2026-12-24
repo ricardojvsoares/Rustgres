@@ -124,24 +124,50 @@ enum Action {
     SetDefault,
 }
 
+/// The table with this oid, and all partitions below it. The functions of Postgres for this would
+/// lock each of them, and wait for everybody who works on one.
+fn with_partitions(table: &str) -> String {
+    format!(
+        "(WITH RECURSIVE part AS (
+              SELECT {table} AS id
+              UNION ALL
+              SELECT p.oid
+              FROM part
+              JOIN pg_catalog.pg_inherits i ON i.inhparent = part.id AND NOT i.inhdetachpending
+              JOIN pg_catalog.pg_class p ON p.oid = i.inhrelid AND p.relispartition)
+          SELECT id FROM part)"
+    )
+}
+
+/// Whether a trigger or rule does anything in this session. `enabled` is the column that says so.
+fn fires(enabled: &str) -> String {
+    format!(
+        "{enabled} IN ('A', CASE pg_catalog.current_setting('session_replication_role')
+                                WHEN 'replica' THEN 'R'::\"char\" ELSE 'O' END)"
+    )
+}
+
 /// Follows the foreign keys from a table to every other one that a DELETE of all rows changes.
-/// Needs an empty search path.
-async fn affected(client: &Client, table: u32) -> Result<Vec<Affected>, tokio_postgres::Error> {
+/// Needs an empty search path, and waits for nobody.
+pub(super) async fn affected(
+    client: &Client,
+    table: u32,
+) -> Result<Vec<Affected>, tokio_postgres::Error> {
     // The triggers of a foreign key do its work, so one that is not enforced or is disabled does
     // nothing. The bit 8 of `tgtype` is for DELETE. Each partition has triggers of its own, and
     // the same foreign key can lead to a partitioned table and to its partitions.
-    let sql = "
-        WITH RECURSIVE reached(id, action) AS (
+    let sql = format!(
+        "WITH RECURSIVE reached(id, action) AS (
             SELECT $1::oid, 'c'::\"char\"
             UNION
             SELECT next.id, next.action
             FROM reached CROSS JOIN LATERAL (
-                SELECT relid::oid, 'c'::\"char\" FROM pg_catalog.pg_partition_tree(reached.id)
+                SELECT part.id, 'c'::\"char\" FROM {} AS part
                 UNION ALL
                 SELECT k.conrelid, k.confdeltype
                 FROM pg_catalog.pg_trigger g
                 JOIN pg_catalog.pg_constraint k ON k.oid = g.tgconstraint
-                WHERE g.tgrelid = reached.id AND g.tgtype & 8 = 8 AND g.tgenabled IN ('O', 'A')
+                WHERE g.tgrelid = reached.id AND g.tgtype & 8 = 8 AND {}
                   AND k.confdeltype IN ('c', 'n', 'd')
             ) AS next(id, action)
             WHERE reached.action = 'c'
@@ -149,12 +175,22 @@ async fn affected(client: &Client, table: u32) -> Result<Vec<Affected>, tokio_po
         SELECT DISTINCT n.nspname::text, c.relname::text, r.action
         FROM reached r
         JOIN pg_catalog.pg_class c
-            ON c.oid = coalesce(pg_catalog.pg_partition_root(r.id)::oid, r.id)
+            ON c.oid = (WITH RECURSIVE up AS (
+                            SELECT r.id, 0 AS level
+                            UNION ALL
+                            SELECT i.inhparent, up.level + 1
+                            FROM up
+                            JOIN pg_catalog.pg_class p ON p.oid = up.id AND p.relispartition
+                            JOIN pg_catalog.pg_inherits i ON i.inhrelid = p.oid)
+                        SELECT id FROM up ORDER BY level DESC LIMIT 1)
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE r.id <> $1
-          AND r.id NOT IN (SELECT relid FROM pg_catalog.pg_partition_tree($1))
-        ORDER BY 1, 2, 3";
-    let rows = client.query_typed(sql, &[(&table, Type::OID)]).await?;
+        WHERE r.id NOT IN {}
+        ORDER BY 1, 2, 3",
+        with_partitions("reached.id"),
+        fires("g.tgenabled"),
+        with_partitions("$1")
+    );
+    let rows = client.query_typed(&sql, &[(&table, Type::OID)]).await?;
     let affected = |row: &Row| Affected {
         schema: row.get(0),
         table: row.get(1),
@@ -177,7 +213,7 @@ pub(super) struct State {
     hides_rows: bool,
     /// Whether other tables inherit from it. Their rows are not its own.
     has_heirs: bool,
-    /// Whether a rule can send new rows elsewhere.
+    /// Whether a rule that works in this session can send new rows elsewhere.
     pub(super) has_insert_rule: bool,
     /// Whether a partition is on another server, which commits first and knows no locks of ours.
     has_foreign_part: bool,
@@ -192,20 +228,20 @@ pub(super) struct State {
     pub(super) keys: Vec<Key>,
     /// The columns that every new row needs a value for, because nothing else can fill them.
     pub(super) needed: Vec<String>,
-    /// The other tables whose rows change when all rows of this one are deleted.
-    pub(super) affects: Vec<Affected>,
 }
 
 impl State {
-    /// Needs an empty search path.
+    /// Needs an empty search path. Reads only catalogs, so it waits for nobody.
     pub(super) async fn read(client: &Client, table: u32) -> Result<State, tokio_postgres::Error> {
         // The bits of `tgtype` are 1 for each row, 2 for before, 4 for INSERT and 16 for UPDATE.
         // The rows of a partitioned table meet the triggers of its partitions.
         let skips = |bits: u8| {
             format!(
-                "EXISTS (SELECT FROM pg_catalog.pg_trigger
-                         WHERE tgtype & {bits} = {bits} AND tgenabled <> 'D' AND (tgrelid = c.oid
-                             OR tgrelid IN (SELECT relid FROM pg_catalog.pg_partition_tree(c.oid))))"
+                "EXISTS (SELECT FROM {} AS part
+                         JOIN pg_catalog.pg_trigger ON tgrelid = part.id
+                         WHERE tgtype & {bits} = {bits} AND {})",
+                with_partitions("c.oid"),
+                fires("tgenabled")
             )
         };
         let without = |right: &str| {
@@ -215,8 +251,11 @@ impl State {
                          AND NOT pg_catalog.has_column_privilege(attrelid, attnum, '{right}'))"
             )
         };
-        let insert_rule = "EXISTS (SELECT FROM pg_catalog.pg_rewrite
-                                   WHERE ev_class = c.oid AND ev_type = '3')";
+        let insert_rule = format!(
+            "EXISTS (SELECT FROM pg_catalog.pg_rewrite
+                     WHERE ev_class = c.oid AND ev_type = '3' AND {})",
+            fires("ev_enabled")
+        );
         // A row whose domain refuses NULL cannot even be made, so a trigger comes too late.
         let needed = format!(
             "ARRAY(SELECT a.attname::text
@@ -243,25 +282,26 @@ impl State {
                                                WHERE inhparent = c.oid),
                     {}, {}, {}, {},
                     EXISTS (SELECT FROM pg_catalog.pg_rewrite
-                            WHERE ev_class = c.oid AND ev_type IN ('2', '3')),
+                            WHERE ev_class = c.oid AND ev_type = '2'),
                     pg_catalog.has_any_column_privilege(oid, 'INSERT'),
                     {insert_rule},
-                    EXISTS (SELECT FROM pg_catalog.pg_partition_tree(c.oid) p
-                            JOIN pg_catalog.pg_class f ON f.oid = p.relid AND f.relkind = 'f'),
+                    EXISTS (SELECT FROM {} AS part
+                            JOIN pg_catalog.pg_class f ON f.oid = part.id AND f.relkind = 'f'),
                     {needed}
              FROM pg_catalog.pg_class c WHERE oid = $1",
             skips(7),
             skips(19),
             without("SELECT"),
             without("UPDATE"),
+            with_partitions("c.oid"),
         );
         let rows = client.query_typed(&sql, &[(&table, Type::OID)]).await?;
         // A table that is gone allows nothing.
         let is = |column: usize| rows.first().is_some_and(|row| row.get(column));
         let names = |column: usize| rows.first().map_or_else(Vec::new, |row| row.get(column));
-        // Postgres refuses `ON CONFLICT` for a table with rules for INSERT or UPDATE, even when
-        // they are disabled.
-        let keys = if is(8) { Vec::new() } else { keys(client, table).await? };
+        // Postgres refuses `ON CONFLICT` for a table with a rule for INSERT that works, and with one
+        // for UPDATE even when it is disabled.
+        let keys = if is(8) || is(10) { Vec::new() } else { keys(client, table).await? };
         Ok(State {
             may_insert: is(9),
             may_delete: is(0),
@@ -276,7 +316,6 @@ impl State {
             fixed: names(7),
             keys,
             needed: names(12),
-            affects: affected(client, table).await?,
         })
     }
 
@@ -367,7 +406,7 @@ pub(super) struct Plan {
     table: u32,
     /// Whether the statements leave the tables alone that inherit from this one.
     only: bool,
-    /// The user was told about these.
+    /// The user was told about these. Empty unless the table is replaced.
     affects: Vec<Affected>,
     lock: String,
     delete: String,
@@ -390,6 +429,7 @@ impl Plan {
         existing: Existing,
         meta: &TableMeta,
         state: &State,
+        affects: Vec<Affected>,
         targets: &[Target],
     ) -> Plan {
         // An INSERT writes to the table itself, so nothing else may be deleted. All rows of a
@@ -407,7 +447,7 @@ impl Plan {
             existing,
             table: meta.oid,
             only: state.has_heirs,
-            affects: state.affects.clone(),
+            affects,
             lock: format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"),
             delete: format!("DELETE FROM {table}"),
             left: format!("SELECT EXISTS (SELECT FROM {table})"),
@@ -448,10 +488,11 @@ fn matching(insert: &str, key: &[String], update: bool, targets: &[Target]) -> S
 }
 
 /// Explains the error for a row that the same statement has written already. The keys of the file
-/// were compared before, so only a trigger can have made two of them equal.
+/// were compared before, so only a trigger can have made two of them equal. Without one, the error
+/// comes from somewhere else, such as a query in a policy that returns two rows.
 fn made_equal(e: &tokio_postgres::Error) -> Option<String> {
     let error = e.as_db_error()?;
-    // The same code inside a trigger has another reason, and then Postgres says where it was.
+    // The same code has another reason inside a trigger, and then Postgres says where it was.
     let is_this = *error.code() == SqlState::CARDINALITY_VIOLATION && error.where_().is_none();
     is_this.then(|| {
         format!(
@@ -522,8 +563,11 @@ impl Import {
                 self.check_keys(client, index, key, &rows.targets).await?;
             }
             let mut equal = None;
-            let write =
-                async { client.query(&insert, &[]).await.inspect_err(|e| equal = made_equal(e)) };
+            let write = async {
+                client.query(&insert, &[]).await.inspect_err(|e| {
+                    equal = made_equal(e).filter(|_| state.skips_new);
+                })
+            };
             let explained = self.step(write).await;
             if let Some(message) = equal {
                 return Err(ImportFail::Refused(message));
@@ -574,13 +618,17 @@ impl Import {
         let empty = format!("SAVEPOINT {SAVEPOINT}; SET LOCAL search_path = ''");
         self.step(client.batch_execute(&empty)).await?;
         let state = self.step(State::read(client, plan.table)).await?;
+        let affects = match plan.existing {
+            Existing::Replace => self.step(affected(client, plan.table)).await?,
+            Existing::Keep | Existing::Match { .. } => Vec::new(),
+        };
         let back = format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}");
         self.step(client.batch_execute(&back)).await?;
         let chosen: Vec<&str> = rows.targets.iter().map(|target| target.to.as_str()).collect();
         if let Err(why) = plan.existing.check(&chosen, &state) {
             return Err(ImportFail::Refused(format!("{CHANGED} ({why})")));
         }
-        let more = state.affects.iter().any(|table| !plan.affects.contains(table));
+        let more = affects.iter().any(|table| !plan.affects.contains(table));
         match plan.existing == Existing::Replace && (state.has_heirs != plan.only || more) {
             true => Err(ImportFail::Refused(CHANGED.into())),
             false => Ok(state),

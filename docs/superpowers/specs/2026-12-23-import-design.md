@@ -123,9 +123,9 @@ request that names none of them appends.
   works with `repeatable read` or `serializable`.
 - It is refused when row security applies to the role, because hidden rows would
   stay, and when the role may not read the table.
-- It is refused when the table has a rule for `INSERT`, which could send the new
-  rows elsewhere, and when a partition is a foreign table. No lock reaches the
-  other server, and that server commits before this one.
+- It is refused when the table has a rule for `INSERT` that works, which could send
+  the new rows elsewhere, and when a partition is a foreign table. No lock reaches
+  the other server, and that server commits before this one.
 - It stops when a trigger or rule keeps an old row, or a trigger skips every new
   one.
 - A file without valid rows deletes nothing.
@@ -143,12 +143,14 @@ request that names none of them appends.
 
 - Only a unique index that is valid, complete, on plain columns and checked at
   once is offered, and only when it compares values as their type does. Postgres
-  matches no rows of a table with rules for `INSERT` or `UPDATE`.
+  matches no rows of a table with a rule for `INSERT` that works, or with one for
+  `UPDATE` even when it is disabled.
 - All columns of the key must get values from the file. Every other chosen column
   is updated.
 - An object of a JSON file that lacks the name of a chosen column is an invalid
   row when rows are updated, because the update would clear that column. An
-  explicit `null` clears it.
+  explicit `null` clears it. An object without a column of the key is invalid too,
+  because it is most likely a mistake.
 - Repeated keys are found after the conversion, with the collation of the index:
   `1` and `01` are the same integer. NULL is never the same, unless the index
   says so. The message names the line of the first one.
@@ -182,7 +184,8 @@ rows are shown even then.
   import. A domain that refuses NULL always counts.
 - A column that every new row needs must be chosen, whatever happens to existing
   rows. It is one that does not allow NULL and that no default, trigger or rule
-  can fill. The import says so before the file is sent.
+  can fill. The import says so before the file is sent. The preview says it too,
+  and still checks the chosen columns.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
@@ -204,6 +207,11 @@ rows are shown even then.
   and for a table to replace that got rows that the role cannot see, or a table
   that inherits from it. A change that does not touch the chosen columns, such as
   a new one that may be NULL, is no reason to stop.
+- Appending to a table with a partition on another server commits there before it
+  commits here, as any `INSERT` does. When the commit here fails, those rows stay.
+- Somebody who works on another table does not keep an import from beginning. The
+  import waits for other tables only when it writes, as any `INSERT`, `UPDATE` or
+  `DELETE` does that needs them for a foreign key.
 - When the import and another transaction wait for each other, Postgres stops one
   of them. If that is the import, nothing is written, and the message says so.
 - An import that is idle for 10 minutes is undone. One that is being written
