@@ -154,6 +154,33 @@ test("an end that nobody knows is neither a success nor a failure", async ({ wor
   await expect(cell(page, "Zoë")).toBeVisible();
 });
 
+test("after an end that nobody knows, the next import deletes nothing by itself", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'old')`);
+  const radio = (name: string) => screen(page).getByRole("radio", { name });
+  await page.route(FINISH, async (route) => {
+    await route.fetch();
+    await route.fulfill({ status: 500, json: { error: { code: "internal", message: "Something went wrong." } } });
+    // Then Rustgres was started again, and has forgotten the import.
+    await page.unroute(FINISH);
+    await page.route(FINISH, (again) =>
+      again.fulfill({ status: 410, json: { error: { code: "import_ended", message: "This import has ended and cannot go on." } } }));
+  });
+  await give(page, "people.csv", TWO);
+  await radio("Delete them all first").check();
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await button(page, "Replace all rows").click();
+  await expect(ended(page, UNKNOWN)).toBeVisible();
+  await button(page, "Back to the choices").click();
+  await expect(radio("Keep them, and add the rows of the file")).toBeChecked();
+  // The rows were saved, and somebody added one since. Reviewing again without a look keeps it.
+  await backend.sql("insert into people values (9, 'newer')");
+  await expect(reviewButton(page)).toBeEnabled();
+  await reviewButton(page).click();
+  await expect(page.getByRole("region", { name: "SQL to run" })).toContainText("INSERT INTO");
+  await expect(page.getByRole("region", { name: "SQL to run" })).not.toContainText("DELETE");
+});
+
 test("while the end is not known, nothing is claimed", async ({ workspace: page, backend }) => {
   test.setTimeout(60_000);
   await start(page, backend);

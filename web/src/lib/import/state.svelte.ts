@@ -1,5 +1,5 @@
 import { untrack } from "svelte";
-import { api, ApiFail, errorText, request, wordless, type Cell } from "../api";
+import { api, ApiFail, errorText, request, wordless, type Cell, type Connection } from "../api";
 import { app, ask, report } from "../app.svelte";
 import type { CatalogObject } from "../catalog.svelte";
 import { tabs, type Importing, type Tab, type View } from "../tabs.svelte";
@@ -53,8 +53,6 @@ interface Target {
   columns: TargetColumn[];
   keys: { name: string; primary: boolean; columns: string[] }[];
   reason: string | null;
-  /** Other tables that change when all rows are deleted. */
-  affects: Affected[];
 }
 
 /** What happens to the rows that are there, as the server wants to hear it. */
@@ -63,8 +61,8 @@ type Strategy = { rows: "keep" | "replace" } | { rows: "match"; key: string[]; u
 /** Which part of the screen is shown. */
 export type Step =
   | { name: "choose" }
-  /** `id` and `sql` are missing until the server has answered. */
-  | { name: "review"; id?: string; sql?: string }
+  /** The rest is missing until the server has answered. `affects` are the other tables that change. */
+  | { name: "review"; id?: string; sql?: string; affects?: Affected[] }
   | { name: "run"; now: Now; cancelling: boolean }
   | { name: "end"; end: End };
 
@@ -468,9 +466,9 @@ export class ImportState implements Importing {
     return { rows: "match", key: this.keyColumns, update: this.existing === "update" };
   }
 
-  /** What replacing the rows does to other tables. */
+  /** What the import under review does to other tables. It is refused if it would do more by then. */
   get sideEffects() {
-    return this.existing === "replace" ? sideEffects(this.target?.affects ?? []) : "";
+    return sideEffects((this.step.name === "review" && this.step.affects) || []);
   }
 
   /** What must be done before the import can be reviewed. */
@@ -495,17 +493,35 @@ export class ImportState implements Importing {
     this.step = step;
     this.refused = undefined;
     try {
-      const { id, sql } = await api<{ id: string; sql: string }>("POST", `${this.path}/imports`, {
+      const begun = await api<{ id: string; sql: string; affects: Affected[] }>("POST", `${this.path}/imports`, {
         schema, table, format: this.format, seen: this.names, existing: this.strategy, skipInvalid: this.skipInvalid,
         columns: [...this.mapping].map(([from, to]) => ({ from, to })),
       });
-      if (this.step === step && !this.left) this.step = { name: "review", id, sql };
-      else this.undo(id).catch(() => {});
+      await this.readConnection().catch((e) => {
+        this.undo(begun.id).catch(() => {});
+        throw e;
+      });
+      if (this.step === step && !this.left) this.step = { name: "review", ...begun };
+      else this.undo(begun.id).catch(() => {});
     } catch (e) {
       if (this.step !== step) return;
       this.step = { name: "choose" };
       this.refused = e;
     }
+  }
+
+  /**
+   * Another window may have changed the connection since it was read here, and the question names its
+   * database. The server undoes an import whose connection changes after it has begun, so what is
+   * read now is what the import goes by.
+   */
+  private async readConnection() {
+    const { connectionId } = this.tab;
+    const connections = await api<Connection[]>("GET", "/connections");
+    const found = connections.find((connection) => connection.id === connectionId);
+    if (JSON.stringify(found) === JSON.stringify(this.connection)) return;
+    // `connectionChanged` then ends this review.
+    app.connections = connections;
   }
 
   private async undo(id: string, keepalive = false) {

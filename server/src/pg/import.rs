@@ -15,7 +15,7 @@ mod create;
 mod existing;
 mod preview;
 
-pub use existing::Existing;
+pub use existing::{Affected, Existing};
 pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
@@ -192,6 +192,7 @@ impl From<tokio_postgres::Error> for ImportFail {
 /// import ends.
 pub struct Import {
     sql: String,
+    affects: Vec<Affected>,
     token: CancelToken,
     tls: MakeRustlsConnect,
     lost: Arc<SyncMutex<Option<PgFail>>>,
@@ -291,6 +292,7 @@ impl Import {
             limit: MAX_PROBLEMS,
         };
         let sql = plan.sql();
+        let affects = plan.affects.clone();
         let token = client.cancel_token();
         let open = Open {
             client,
@@ -305,6 +307,7 @@ impl Import {
         };
         let import = Import {
             sql,
+            affects,
             token,
             tls,
             lost,
@@ -318,6 +321,12 @@ impl Import {
     /// What `finish` will run.
     pub fn sql(&self) -> &str {
         &self.sql
+    }
+
+    /// The other tables that `finish` may change. When there are more by then, it refuses. Empty
+    /// unless the table is replaced.
+    pub fn affects(&self) -> &[Affected] {
+        &self.affects
     }
 
     /// Takes the next part of the file. The first one has the number 0.

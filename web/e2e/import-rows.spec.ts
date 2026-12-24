@@ -110,6 +110,108 @@ test("replacing the rows says what happens to other tables", async ({ workspace:
   for (const table of ["notes", "marks"]) expect(await all(backend, table)).toEqual(["(1,)"]);
 });
 
+test("other tables are named as they are at the review, not as they were when the table was chosen", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1), (8, 'older', 1);
+    create table orders(id int, person int); insert into orders values (1, 7);
+    create table notes(id int, person int); insert into notes values (1, 8)`);
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await radio(page, REPLACE).check();
+  await expect(reviewButton(page)).toBeEnabled();
+  await backend.sql("alter table orders add foreign key (person) references people on delete cascade");
+  await review(page);
+  const effect = "Rows of public.orders that refer to the old rows are deleted too.";
+  await expect(screen(page)).toContainText(effect);
+
+  // And once more after going back.
+  await button(page, "Back to the choices").click();
+  await backend.sql("alter table notes add foreign key (person) references people on delete set null");
+  await review(page);
+  const both = `${effect} In public.notes the reference is set to NULL.`;
+  await expect(screen(page)).toContainText(both);
+  await importButton(page).click();
+  await expect(page.getByRole("dialog")).toContainText(both);
+  await page.getByRole("dialog").getByRole("button", { name: "Replace all rows" }).click();
+  await expect(ended(page, SAVED)).toBeVisible();
+  expect(await all(backend, "orders")).toEqual([]);
+  expect(await all(backend, "notes")).toEqual(["(1,)"]);
+});
+
+test("a column that came after the table was chosen makes no sentence of the review untrue", async ({ workspace: page, backend }) => {
+  await start(page, backend, PEOPLE);
+  await give(page, "people.csv", "id,name,color\n1,Ann,red\n");
+  await expect(screen(page)).toContainText("Left to the table's defaults: price");
+  await backend.sql("alter table people add size int default 3");
+  await review(page);
+  await expect(screen(page)).toContainText("Not imported from the file: color");
+  await expect(screen(page)).not.toContainText("defaults");
+});
+
+test("a connection that was changed elsewhere is never replaced under its old name", async ({ workspace: page, backend }) => {
+  const [mine] = await (await backend.api.get("/api/connections")).json();
+  const other = `${backend.database}_other`;
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'mine', 1)`);
+  await backend.sql(`create database ${other}`);
+  try {
+    const elsewhere = await backend.connect({ database: other });
+    const there = async (script: string) => {
+      const reply = await backend.api.post("/api/tabs/there/run", { data: { connectionId: elsewhere, script } });
+      return await reply.text();
+    };
+    await there(`${PEOPLE}; insert into people values (8, 'other', 1)`);
+    await give(page, "people.csv", "id,name\n1,Ann\n");
+    await radio(page, REPLACE).check();
+    await expect(reviewButton(page)).toBeEnabled();
+    // Another window of the browser points the same connection to another database.
+    const changed = await backend.api.put(`/api/connections/${mine.id}`, { data: { ...server, database: other, name: "shop", sslMode: "disable", caCert: null, readOnly: false, color: null } });
+    expect(changed.ok()).toBe(true);
+    await reviewButton(page).click();
+    await expect(screen(page)).toContainText("The connection was changed, so the import has to be reviewed again.");
+    // The table was chosen in the other database.
+    await expect(field(page, "Table")).toHaveValue("");
+    await expect(radio(page, KEEP)).toBeChecked();
+    expect(await there("select name from people")).toContain("other");
+    expect(await all(backend)).toEqual(["(7,mine,1.00)"]);
+    await backend.api.post("/api/tabs/there/disconnect");
+  } finally {
+    await backend.sql(`drop database ${other} with (force)`);
+  }
+});
+
+test("a new name of the connection is the one in the question", async ({ workspace: page, backend }) => {
+  const [mine] = await (await backend.api.get("/api/connections")).json();
+  await start(page, backend, PEOPLE);
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await radio(page, REPLACE).check();
+  await expect(reviewButton(page)).toBeEnabled();
+  await backend.api.put(`/api/connections/${mine.id}`, { data: { ...server, database: backend.database, name: "production", sslMode: "disable", caCert: null, readOnly: false, color: null } });
+  await review(page);
+  await importButton(page).click();
+  await expect(page.getByRole("dialog")).toContainText(`This is the database ${backend.database} on ${server.host}, the connection production.`);
+});
+
+test("the question gives the focus back, and a key that is held does not answer it", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1)`);
+  await give(page, "people.csv", "id,name\n1,Ann\n");
+  await radio(page, REPLACE).check();
+  await reviewButton(page).click();
+  await expect(importButton(page)).toBeFocused();
+  const question = page.getByRole("dialog", { name: "Replace all rows of people?" });
+  const no = question.getByRole("button", { name: "Cancel" });
+  // Playwright marks every "down" after the first as repeated, as a browser does.
+  for (let i = 0; i < 10; i++) await page.keyboard.down("Enter");
+  await expect(no).toBeFocused();
+  await page.keyboard.up("Enter");
+  await page.keyboard.press("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(importButton(page)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(no).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(question).toHaveCount(0);
+  await expect(importButton(page)).toBeFocused();
+  expect(await all(backend)).toEqual(["(7,old,1.00)"]);
+});
+
 test("a table that cannot be replaced says so before the review, and only then", async ({ workspace: page, backend }) => {
   const why = "This table has a rule for INSERT, which could send the new rows elsewhere, so the table cannot be replaced.";
   await start(page, backend, `${PEOPLE}; insert into people values (7, 'old', 1); create table pets(id int);

@@ -75,6 +75,7 @@ test("dropping shows the statement and asks first", async ({ workspace: page, ba
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("DROP TABLE public.orders");
   await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("tree")).toBeFocused();
   expect(await backend.sql("select count(*) from orders")).toEqual([["1"]]);
   // The view needs it, so Postgres refuses, and its reason is shown.
   await choose(page, "orders", "Drop table…");

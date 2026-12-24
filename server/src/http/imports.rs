@@ -198,12 +198,13 @@ pub async fn begin(
         Ok(import) => import,
         Err(fail) => return Ok(failure(fail)),
     };
-    let sql = import.sql().to_owned();
+    // The user agrees to this, so it is what the import itself goes by.
+    let (sql, affects) = (json!(import.sql()), json!(import.affects()));
     let entry = Entry { connection: id, config, import };
     let id = app.imports.add(entry).map_err(|e| ApiError::internal(e.to_string()))?;
     // Whoever deletes the connection from now on finds this import. Before, nobody could.
     unchanged(&app, &id).await?;
-    Ok(Json(json!({ "id": id, "sql": sql })).into_response())
+    Ok(Json(json!({ "id": id, "sql": sql, "affects": affects })).into_response())
 }
 
 /// Takes one part of the file. The first has the number 0.

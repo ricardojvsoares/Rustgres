@@ -1,9 +1,17 @@
 <script lang="ts">
   import type { Question } from "../lib/app.svelte";
+  import { closing } from "../lib/dialog";
 
   let { question }: { question: Question } = $props();
   let dialog: HTMLDialogElement;
   let option = $state(false);
+  let yes = false;
+  const { close, events } = closing(() => dialog, () => question.answer(yes, yes && option));
+
+  function confirm() {
+    yes = true;
+    close();
+  }
 
   $effect(() => dialog.showModal());
 </script>
@@ -12,10 +20,7 @@
   bind:this={dialog}
   aria-labelledby="question-title"
   aria-describedby="question-text"
-  oncancel={(event) => {
-    event.preventDefault();
-    question.answer(false, false);
-  }}
+  {...events}
 >
   <h2 id="question-title">{question.title}</h2>
   <p id="question-text">{question.text}</p>
@@ -26,8 +31,8 @@
   <div>
     <!-- The safe answer has the focus. -->
     <!-- svelte-ignore a11y_autofocus -->
-    <button autofocus onclick={() => question.answer(false, false)}>Cancel</button>
-    <button class="danger" onclick={() => question.answer(true, option)}>{question.confirm}</button>
+    <button autofocus onclick={close}>Cancel</button>
+    <button class="danger" onclick={confirm}>{question.confirm}</button>
   </div>
 </dialog>
 

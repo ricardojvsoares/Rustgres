@@ -490,7 +490,6 @@ async fn target_describes_a_table() {
                 { "name": "t_needed_free_key", "primary": false, "columns": ["needed", "free"] },
             ],
             "reason": null,
-            "affects": [],
         });
         assert_eq!(target(&id, "t").await.ok().json(), expected);
         let view = target(&id, "v").await.ok().json();
@@ -569,7 +568,7 @@ const FAMILY: &str = "
 ";
 
 #[tokio::test]
-async fn target_names_the_tables_that_change_with_it() {
+async fn begin_names_the_tables_that_change_with_it() {
     both(|db| async move {
         let client = db.client().await;
         client.batch_execute(FAMILY).await.unwrap();
@@ -577,8 +576,13 @@ async fn target_names_the_tables_that_change_with_it() {
         client.batch_execute("alter table t disable trigger all").await.unwrap();
         let (app, id) = connected(&db).await;
         let affects = async |id: &str, table: &str| {
-            let path = format!("/api/connections/{id}/imports/target?schema=public&table={table}");
-            app.get(&path).await.ok().json()["affects"].take()
+            let column = if table == "stays" { "a" } else { "id" };
+            let mut request = same("csv", table, &[column]);
+            request["existing"] = json!({ "rows": "replace" });
+            let path = format!("/api/connections/{id}/imports");
+            let mut begun = app.post(&path, request).await.ok().json();
+            app.delete(&format!("/api/imports/{}", begun["id"].as_str().unwrap())).await.ok();
+            begun["affects"].take()
         };
         assert_eq!(affects(&id, "t").await, json!([]));
         client.batch_execute("alter table t enable trigger all").await.unwrap();
@@ -606,7 +610,7 @@ async fn target_names_the_tables_that_change_with_it() {
         ]);
         assert_eq!(affects(&id, "t").await, expected);
         // The catalogs show the names to everybody.
-        let (role, weak) = limited(&db, &app, "grant select on t to ROLE").await;
+        let (role, weak) = limited(&db, &app, "grant select, insert, delete on t to ROLE").await;
         assert_eq!(affects(&weak, "t").await, expected);
         client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
 

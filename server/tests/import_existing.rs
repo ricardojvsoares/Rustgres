@@ -410,6 +410,65 @@ async fn other_tables_change_only_as_agreed() {
     .await;
 }
 
+/// The user reads this list before agreeing, so it has to be the one that is compared at the end.
+#[tokio::test]
+async fn begin_tells_what_happens_to_other_tables_now() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table t(id int primary key); insert into t values (1), (2);
+                      create table child(id int primary key); insert into child values (1);
+                      create table late(id int); insert into late values (2)";
+        client.batch_execute(create).await.unwrap();
+        let (app, id) = connected(&db).await;
+        // As a browser does, long before the import begins.
+        let target = format!("/api/connections/{id}/imports/target?schema=public&table=t");
+        let target = app.get(&target).await.ok().json();
+        assert_eq!(target.get("affects"), None, "only one answer may say this");
+
+        let path = format!("/api/connections/{id}/imports");
+        let begun = async |request: Value| app.post(&path, request).await.ok().json();
+        let end = async |begun: &Value| {
+            let import = format!("/api/imports/{}", begun["id"].as_str().unwrap());
+            app.put_bytes(&format!("{import}/chunks/0"), "id\n7\n").await.ok();
+            app.post(&format!("{import}/finish"), json!({ "parts": 1 })).await
+        };
+        let affected = |table: &str, action: &str| {
+            json!({ "schema": "public", "table": table, "action": action })
+        };
+        let first = begun(replace("t", &["id"])).await;
+        assert_eq!(first["affects"], json!([]));
+        let point = "alter table child add foreign key (id) references t on delete cascade";
+        client.batch_execute(point).await.unwrap();
+        let second = begun(replace("t", &["id"])).await;
+        assert_eq!(second["affects"], json!([affected("child", "delete")]));
+        // Nothing is deleted for the others, so there is nothing to tell.
+        for request in [same("csv", "t", &["id"]), matching("t", &["id"], &["id"], false)] {
+            assert_eq!(begun(request).await["affects"], json!([]));
+        }
+        let point = "alter table late add foreign key (id) references t on delete set null";
+        client.batch_execute(point).await.unwrap();
+
+        for begun in [&first, &second] {
+            let refused = end(begun).await;
+            assert_eq!(refused.status, 400);
+            let message = refused.json()["error"]["message"].as_str().unwrap().to_owned();
+            assert!(message.starts_with(CHANGED), "{message}");
+        }
+        for (table, rows) in [("t", &["(1)", "(2)"][..]), ("child", &["(1)"]), ("late", &["(2)"])] {
+            let sql = format!("select * from {table} order by id");
+            assert_eq!(texts(&client, &sql).await, rows, "{table}");
+        }
+
+        let third = begun(replace("t", &["id"])).await;
+        let all = json!([affected("child", "delete"), affected("late", "setNull")]);
+        assert_eq!(third["affects"], all);
+        assert_eq!(end(&third).await.ok().json()["deleted"], 2);
+        assert_eq!(texts(&client, "select * from child").await, Vec::<String>::new());
+        assert_eq!(texts(&client, "select * from late").await, ["()"]);
+    })
+    .await;
+}
+
 /// The lock is on the table alone, so the others can get new foreign keys until the DELETE comes
 /// to them.
 #[tokio::test]
@@ -477,13 +536,12 @@ async fn a_lock_on_another_table_is_in_nobodys_way() {
                 assert_eq!(done.updated + done.kept, 1);
             }
             let path = format!("/api/connections/{id}/imports/target?schema=public&table=t");
-            let affects = app.get(&path).await.ok().json()["affects"].take();
-            let expected = json!([{ "schema": "public", "table": "child", "action": "delete" }]);
-            assert_eq!(affects, expected);
+            app.get(&path).await.ok();
             begin(&db, replace("t", &columns)).await.unwrap()
         };
-        // What waits for the lock fails after 3 seconds, or never ends.
-        let at_once = tokio::time::timeout(Duration::from_secs(20), at_once).await;
+        // Beginning gives up after 3 seconds and fails here by itself. Only `finish` waits for ever,
+        // so this limit can leave a busy computer enough time.
+        let at_once = tokio::time::timeout(Duration::from_secs(30), at_once).await;
         let begun = at_once.expect("something waits for the lock");
         begun.part(0, b"id,v\n3,new\n").await.unwrap();
         let ((), done) = tokio::join!(

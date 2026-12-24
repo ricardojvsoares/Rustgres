@@ -3,7 +3,7 @@
 use super::{
     Existing, Import, ImportFail, Mapped, Problem, Request, STAGE, Target,
     check::{Check, Columns, texts},
-    existing::{State, affected},
+    existing::State,
     record,
 };
 use crate::{
@@ -183,8 +183,6 @@ pub struct Described {
     keys: Vec<super::existing::Key>,
     /// Why nothing can be imported.
     reason: Option<String>,
-    /// The other tables whose rows change when this one is replaced.
-    affects: Vec<super::existing::Affected>,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,7 +205,6 @@ pub async fn target(
 ) -> Result<Described, ImportFail> {
     let meta = catalog::table_meta(client, schema, table).await?;
     let state = State::read(client, meta.oid).await?;
-    let affects = affected(client, meta.oid).await?;
     let reason = if meta.kind != "table" {
         Some(super::no_table(meta.kind))
     } else if read_only {
@@ -227,6 +224,5 @@ pub async fn target(
         columns: meta.columns.into_iter().map(column).collect(),
         keys: state.keys,
         reason,
-        affects,
     })
 }

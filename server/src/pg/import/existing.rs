@@ -411,7 +411,7 @@ pub(super) struct Plan {
     /// Whether the statements leave the tables alone that inherit from this one.
     only: bool,
     /// The user was told about these. Empty unless the table is replaced.
-    affects: Vec<Affected>,
+    pub(super) affects: Vec<Affected>,
     /// Makes the table, when it is a new one.
     pub(super) create: Option<Create>,
     lock: String,
