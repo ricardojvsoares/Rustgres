@@ -539,8 +539,9 @@ async fn a_lock_on_another_table_is_in_nobodys_way() {
             app.get(&path).await.ok();
             begin(&db, replace("t", &columns)).await.unwrap()
         };
-        // Postgres would give up after 3 seconds.
-        let at_once = tokio::time::timeout(Duration::from_millis(2500), at_once).await;
+        // Beginning gives up after 3 seconds and fails here by itself. Only `finish` waits for ever,
+        // so this limit can leave a busy computer enough time.
+        let at_once = tokio::time::timeout(Duration::from_secs(30), at_once).await;
         let begun = at_once.expect("something waits for the lock");
         begun.part(0, b"id,v\n3,new\n").await.unwrap();
         let ((), done) = tokio::join!(
