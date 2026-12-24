@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { errorText } from "./lib/api";
   import { app, start } from "./lib/app.svelte";
   import { handleShortcut } from "./lib/commands";
   import { dragFile } from "./lib/files";
+  import { load } from "./lib/load";
   import { menu } from "./lib/menu.svelte";
   import { saved } from "./lib/saved.svelte";
   import ConnectionForm from "./components/ConnectionForm.svelte";
@@ -17,6 +19,16 @@
   import Workspace from "./components/Workspace.svelte";
 
   start();
+
+  /** Without the download nothing opens, so Settings are closed again. Shortcuts wait for as long as they are open. */
+  async function loadSettings() {
+    try {
+      return (await load(() => import("./components/Settings.svelte"))).default;
+    } catch (e) {
+      app.settings = null;
+      app.notice = errorText(e);
+    }
+  }
 </script>
 
 <svelte:window onkeydowncapture={handleShortcut} ondragover={dragFile} ondragleave={dragFile} ondrop={dragFile} />
@@ -52,7 +64,7 @@
 {#if app.properties}<Properties of={app.properties} />{/if}
 {#if saved.draft}<SaveQuery draft={saved.draft} />{/if}
 {#if app.settings}
-  {#await import("./components/Settings.svelte") then { default: Settings }}
+  {#await loadSettings() then Settings}
     <Settings />
   {/await}
 {/if}

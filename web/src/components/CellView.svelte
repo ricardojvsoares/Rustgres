@@ -2,6 +2,7 @@
   import { report } from "../lib/app.svelte";
   import { closing } from "../lib/dialog";
   import { copyText } from "../lib/grid/text";
+  import { layOutJson } from "../lib/json";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -18,14 +19,7 @@
   const { close, events } = closing(() => dialog, () => closed());
   let formatted = $state(true);
   const isJson = $derived(typeName === "json" || typeName === "jsonb");
-  const pretty = $derived.by(() => {
-    if (!isJson || value === null || incomplete) return null;
-    try {
-      return JSON.stringify(JSON.parse(value), null, 2);
-    } catch {
-      return null;
-    }
-  });
+  const pretty = $derived(isJson && value !== null && !incomplete ? layOutJson(value) : null);
   const bytes = $derived(new TextEncoder().encode(value ?? "").length);
 
   $effect(() => dialog.showModal());

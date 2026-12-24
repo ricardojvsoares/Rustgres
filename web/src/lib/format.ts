@@ -1,9 +1,14 @@
+import { load } from "./load";
 import type { Preferences } from "./options";
 
 /** Lays SQL out. Fails, with the place in the message, when the text cannot be read. */
 export async function formatSql(text: string, { tabSize, keywordCase }: Pick<Preferences, "tabSize" | "keywordCase">) {
   // Only needed when somebody formats, so it is not part of the first load.
-  const { formatDialect, postgresql } = await import("sql-formatter");
+  const { formatDialect, postgresql } = await load(async () => {
+    // Named here, so that the build leaves the other dialects out.
+    const { formatDialect, postgresql } = await import("sql-formatter");
+    return { formatDialect, postgresql };
+  });
   let formatted: string;
   try {
     formatted = formatDialect(text, { dialect: postgresql, tabWidth: tabSize, keywordCase, linesBetweenQueries: 1 });

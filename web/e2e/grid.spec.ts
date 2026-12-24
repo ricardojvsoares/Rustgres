@@ -132,6 +132,15 @@ test("a long value opens in full", async ({ workspace: page }) => {
   await expect(grid(page)).toBeFocused();
 });
 
+test("JSON is laid out without changing its values", async ({ workspace: page }) => {
+  await run(page, `select '{"id": 9007199254740993, "b": 1.10, "2": [], "b": 2}'::json as doc`);
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("Space");
+  const text = page.getByRole("dialog", { name: "Value of doc" }).locator("pre");
+  await expect(text).toHaveText('{\n  "id": 9007199254740993,\n  "b": 1.10,\n  "2": [],\n  "b": 2\n}');
+  expect(await text.innerText()).toContain('\n  "b": 1.10,\n');
+});
+
 test("a closed result keeps its rows and can be run again", async ({ workspace: page, backend }) => {
   await run(page, MILLION);
   await backend.sql(

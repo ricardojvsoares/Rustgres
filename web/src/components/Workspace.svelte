@@ -1,6 +1,8 @@
 <script lang="ts">
   import { app, report } from "../lib/app.svelte";
+  import { errorText } from "../lib/api";
   import { layout, setLayout } from "../lib/layout.svelte";
+  import { load } from "../lib/load";
   import { tabs, type View } from "../lib/tabs.svelte";
   import Details from "./Details.svelte";
   import Editor from "./Editor.svelte";
@@ -32,7 +34,9 @@
     diagram: () => import("./Diagram.svelte"),
     import: () => import("./Import.svelte"),
   };
-  const load = (view: View) => VIEWS[view.kind]();
+  /** Counts up to load a view once more. */
+  let attempt = $state(0);
+  const show = (view: View, _attempt: number) => load(() => VIEWS[view.kind]());
 </script>
 
 <svelte:window onkeydown={keys} />
@@ -55,12 +59,15 @@
       <TabBar />
       {#if tab.view}
         {#key tab.id}
-          {#await load(tab.view)}
+          {#await show(tab.view, attempt)}
             <p class="wait muted">Loading…</p>
           {:then { default: Shown }}
             <Shown {tab} view={tab.view} />
           {:catch error}
-            <div class="wait"><Failure {tab} text="This view could not be loaded: {error}" /></div>
+            <div class="wait">
+              <Failure {tab} text={errorText(error)} />
+              <button onclick={() => attempt++}>Try again</button>
+            </div>
           {/await}
         {/key}
       {:else if tab.table}
@@ -92,4 +99,5 @@
   main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; height: 100%; background: var(--bg); }
   .query { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
   .wait { padding: 16px; }
+  .wait button { margin-top: 8px; }
 </style>

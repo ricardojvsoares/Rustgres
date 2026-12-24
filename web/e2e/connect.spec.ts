@@ -1,4 +1,6 @@
+import type { Page } from "@playwright/test";
 import { expect, login, PASSWORD, server, test } from "./fixtures";
+import { button, editor } from "./helpers";
 
 test("a wrong password is explained beside the field", async ({ page, backend }) => {
   void backend;
@@ -102,4 +104,83 @@ test("read-only and colour choices are saved and can be edited", async ({ page, 
   await page.getByLabel("Name").fill("production");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Connection" })).toContainText("production");
+});
+
+const tabNames = (page: Page) => page.getByRole("tab", { name: /^query/ });
+const search = (page: Page) => page.getByRole("combobox", { name: "Search commands" });
+
+/** What the palette offers now. */
+async function offered(page: Page) {
+  await page.keyboard.press("Control+k");
+  await expect(search(page)).toBeFocused();
+  const names = await page.locator("[role=option]:not([aria-disabled=true]) .title").allTextContents();
+  await page.keyboard.press("Escape");
+  await expect(search(page)).toHaveCount(0);
+  return names;
+}
+
+test("shortcuts leave the workspace behind the connection screens alone", async ({ workspace: page }) => {
+  await editor(page).fill("select 1");
+  await page.keyboard.press("Alt+n");
+  await expect(tabNames(page)).toHaveText([/query1/, /query2/]);
+  const nothingHappens = async () => {
+    for (const keys of ["Alt+w", "Alt+n", "Control+p", "Alt+h", "Control+s", "Control+Shift+f", "Alt+e", "Alt+j", "Alt+b"]) {
+      await page.keyboard.press(keys);
+      await expect(page.getByRole("dialog"), keys).toHaveCount(0);
+    }
+  };
+
+  await button(page, "Add connection").click();
+  await page.getByLabel("Name").fill("half written");
+  await nothingHappens();
+  await expect(page.getByLabel("Name")).toHaveValue("half written");
+  await button(page, "Cancel").click();
+  await expect(tabNames(page)).toHaveText([/query1/, /query2/]);
+  await expect(page.getByRole("tree")).toBeVisible();
+
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Manage connections");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
+  await nothingHappens();
+  await button(page, "Open shop").click();
+  await expect(tabNames(page)).toHaveText([/query1/, /query2/]);
+  await expect(page.getByRole("tree")).toBeVisible();
+});
+
+test("the palette offers only what works on the connection screens", async ({ page, backend }) => {
+  await backend.connect({ name: "west" });
+  await backend.connect();
+  await login(page);
+  await editor(page).fill("select 1");
+  await expect.poll(() => offered(page)).toContain("Close tab");
+  const everywhere = [
+    "Settings", "Change theme", "Manage connections", "Add connection", "Edit connection", "Delete connection",
+    "Search commands", "Log out",
+  ];
+  await button(page, "Add connection").click();
+  expect(await offered(page)).toEqual([...everywhere, expect.stringMatching(/^Switch to (west|shop)$/)]);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Switch to");
+  await page.keyboard.press("Enter");
+  await expect(editor(page)).toBeVisible();
+  expect(await offered(page)).toContain("Close tab");
+});
+
+test("leaving the palette or Settings with Escape keeps what the form holds", async ({ workspace: page }) => {
+  await button(page, "Add connection").click();
+  const name = page.getByLabel("Name");
+  await name.fill("half written");
+  for (const [keys, title] of [["Control+k", "Search commands"], ["Control+,", "Settings"]] as const) {
+    await page.keyboard.press(keys);
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog).toBeVisible();
+    // A click beside the controls takes the focus out of the dialog.
+    if (title === "Settings") await dialog.getByRole("heading").first().click();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(name).toHaveValue("half written");
+  }
+  await page.keyboard.press("Escape");
+  await expect(editor(page)).toBeVisible();
 });

@@ -93,6 +93,8 @@
     });
 
   function cancel(event: KeyboardEvent) {
+    // What is written here must not get lost with an Escape that is meant for a dialog above it.
+    if (app.settings || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape" && app.connections.length) app.form = null;
   }
 </script>
