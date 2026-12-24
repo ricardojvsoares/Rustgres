@@ -17,16 +17,16 @@ use tokio_postgres::{Client, error::SqlState};
 const SAVEPOINT: &str = "rustgres_check";
 
 /// The columns to check, with their names in the temporary table.
-type Columns<'a> = [(String, &'a Target)];
+pub(super) type Columns<'a> = [(String, &'a Target)];
 
 /// How the rows are checked.
-struct Check {
+pub(super) struct Check {
     /// The values of the row `i`.
-    values: String,
+    pub(super) values: String,
     /// A condition on a row.
-    invalid: String,
+    pub(super) invalid: String,
     /// What is wrong with each column, or NULL.
-    messages: Vec<String>,
+    pub(super) messages: Vec<String>,
 }
 
 impl Check {
@@ -169,7 +169,7 @@ fn cut_texts(columns: &Columns) -> Option<(String, String)> {
 }
 
 /// The texts of a row, as they are in the file. A record can have as many columns as a table.
-fn texts(data: &str, columns: &Columns) -> String {
+pub(super) fn texts(data: &str, columns: &Columns) -> String {
     record(data, "t", columns.iter().map(|(column, _)| (column.clone(), "pg_catalog.text")))
 }
 
@@ -246,8 +246,11 @@ impl Import {
                 (check, found)
             }
         };
-        if skip && count > 0 {
-            self.take_out(client, &check, count).await?;
+        if skip && count > 0 && self.delete_invalid(client, &check).await? != count {
+            // Only a type whose rules are not always the same can do this.
+            let message = "The same values were valid at one time and not at another, so nothing \
+                           was imported.";
+            return Err(ImportFail::Refused(message.into()));
         }
         let problems = &mut rows.problems;
         problems.rows += count;
@@ -258,7 +261,7 @@ impl Import {
     }
 
     /// Returns nothing when Postgres refuses the work, and undoes what it did.
-    async fn attempt<T>(
+    pub(super) async fn attempt<T>(
         &self,
         client: &Client,
         work: impl Future<Output = Result<T, ImportFail>>,
@@ -296,24 +299,15 @@ impl Import {
         Ok(true)
     }
 
-    /// Deletes the invalid rows, so that the INSERT sees only the others. `count` is how many were
-    /// found.
-    async fn take_out(&self, client: &Client, check: &Check, count: u64) -> Result<(), ImportFail> {
+    /// Deletes the invalid rows, so that the INSERT sees only the others. Returns how many.
+    async fn delete_invalid(&self, client: &Client, check: &Check) -> Result<u64, ImportFail> {
         let Check { values, invalid, .. } = check;
         let sql = format!("DELETE FROM {STAGE} AS i WHERE (SELECT {invalid} FROM {values})");
-        match self.step(client.execute(&sql, &[])).await? == count {
-            true => Ok(()),
-            // Only a type whose rules are not always the same can do this.
-            false => Err(ImportFail::Refused(
-                "The same values were valid at one time and not at another, so nothing was \
-                 imported."
-                    .into(),
-            )),
-        }
+        self.step(client.execute(&sql, &[])).await
     }
 
     /// Counts the invalid rows, and describes the first mistakes.
-    async fn find(
+    pub(super) async fn find(
         &self,
         client: &Client,
         columns: &Columns<'_>,

@@ -9,14 +9,14 @@ use crate::{
     },
     pg::{
         event::{Cell, LONG_VALUES},
-        import::{Import, ImportFail, Request},
+        import::{self, Import, ImportFail, Into, Request, TargetTable, Warning},
         imports::Entry,
     },
 };
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -41,6 +41,8 @@ pub struct Start {
     text: String,
     /// Whether nothing comes after it.
     last: bool,
+    /// Where the rows would go, when that was chosen already.
+    into: Option<Into>,
 }
 
 #[derive(Default, Serialize)]
@@ -50,6 +52,10 @@ pub struct Preview {
     broken: Option<Broken>,
     /// The likeliest one of a CSV file, whatever was chosen.
     delimiter: Option<char>,
+    /// The values that an import would refuse or change.
+    warnings: Vec<Warning>,
+    /// Why there are no warnings.
+    reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -72,12 +78,41 @@ pub async fn preview(
     Path(id): Path<String>,
     Json(start): Json<Start>,
 ) -> Result<Json<Preview>> {
-    resolve(&app, &id).await?;
-    Ok(Json(read_start(&start).map_err(ApiError::invalid)?))
+    let config = resolve(&app, &id).await?;
+    let (mut preview, read) = read_start(&start).map_err(ApiError::invalid)?;
+    if let Some(into) = start.into {
+        // What comes after the rows that are shown would only take time.
+        let text = (&start.text.as_bytes()[..read], start.last);
+        let rows = PREVIEW_ROWS as u64;
+        match import::warnings(&config, into, start.format, text, rows).await {
+            Ok(warnings) => preview.warnings = warnings,
+            Err(fail) => preview.reason = Some(explain(fail).0.message),
+        }
+    }
+    Ok(Json(preview))
 }
 
-/// Reads the first rows. Names and mistakes that come after them are left out.
-fn read_start(start: &Start) -> std::result::Result<Preview, String> {
+#[derive(Deserialize)]
+pub struct Named {
+    schema: String,
+    table: String,
+}
+
+/// Describes a table that rows may go to.
+pub async fn target(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    Query(Named { schema, table }): Query<Named>,
+) -> Result<Json<TargetTable>> {
+    let config = resolve(&app, &id).await?;
+    let client = app.catalogs.client(&id, &config).await?;
+    let target = import::target(&client, &schema, &table, config.read_only).await;
+    Ok(Json(target.map_err(|fail| explain(fail).0)?))
+}
+
+/// Reads the first rows, and returns how many bytes that took. Names and mistakes that come after
+/// them are left out.
+fn read_start(start: &Start) -> std::result::Result<(Preview, usize), String> {
     let mut reader = Reader::new(&start.format)?;
     let mut preview = Preview::default();
     let quote = match &start.format {
@@ -108,11 +143,13 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
     };
     let mut result = Ok(());
     let mut count = 0;
+    let mut read = 0;
     for slice in start.text.as_bytes().chunks(PREVIEW_SLICE) {
         result = reader.push(slice, |known, row| {
             count += 1;
             add(known, row);
         });
+        read += slice.len();
         if result.is_err() || count >= PREVIEW_ROWS {
             break;
         }
@@ -135,7 +172,7 @@ fn read_start(start: &Start) -> std::result::Result<Preview, String> {
     let kinds = detectors.iter().map(Detector::kind).chain(std::iter::repeat(Kind::Text));
     preview.columns =
         names.into_iter().zip(kinds).map(|(name, kind)| Column { name, kind }).collect();
-    Ok(preview)
+    Ok((preview, read))
 }
 
 fn cell(value: &Value, allowance: &mut usize) -> Cell {
@@ -238,8 +275,18 @@ fn answer<T: Serialize>(result: std::result::Result<T, ImportFail>) -> Response 
 }
 
 fn failure(fail: ImportFail) -> Response {
+    let (error, more) = explain(fail);
+    let mut body = error.body();
+    if let Some((name, value)) = more {
+        body[name] = value;
+    }
+    (error.status, Json(body)).into_response()
+}
+
+/// The error for the browser, and a field with more about it.
+fn explain(fail: ImportFail) -> (ApiError, Option<(&'static str, serde_json::Value)>) {
     let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
-    let (error, more) = match fail {
+    match fail {
         ImportFail::Pg(fail) => (fail.into(), None),
         ImportFail::Refused(message) => (ApiError::invalid(message), None),
         ImportFail::Ended => (ended(ENDED), None),
@@ -265,10 +312,5 @@ fn failure(fail: ImportFail) -> Response {
             let error = ApiError::new(StatusCode::CONFLICT, "out_of_order", message);
             (error, Some(("expected", json!(expected))))
         }
-    };
-    let mut body = error.body();
-    if let Some((name, value)) = more {
-        body[name] = value;
     }
-    (error.status, Json(body)).into_response()
 }

@@ -12,8 +12,10 @@
 
 mod check;
 mod existing;
+mod preview;
 
 pub use existing::Existing;
+pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
     catalog::{self, TableMeta},
@@ -52,6 +54,7 @@ const MAX_PROBLEMS: usize = 1000;
 /// What to say when the rows were judged by a table that is not the same any more.
 const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
                        Import the file again.";
+const READ_ONLY: &str = "This connection is read-only.";
 /// The most dimensions that an array of Postgres can have.
 const MAX_DIMENSIONS: usize = 6;
 /// The temporary table.
@@ -240,7 +243,7 @@ impl Import {
     pub async fn begin(config: &ConnConfig, request: Request) -> Result<Import, ImportFail> {
         check_choice(&request)?;
         if config.read_only {
-            return Err(ImportFail::Refused("This connection is read-only.".into()));
+            return Err(ImportFail::Refused(READ_ONLY.into()));
         }
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, tls, lost, .. } = config.connect().await?;
@@ -396,7 +399,8 @@ impl Import {
         }
     }
 
-    /// Reads the next part, or the end of the file, and sends its rows to Postgres.
+    /// Reads the next part, or the end of the file, and sends its rows to Postgres. When the file
+    /// is broken there, these are the rows before that place.
     async fn copy(&self, open: &mut Open, part: Option<&[u8]>) -> Result<(), ImportFail> {
         let Open { client, copy, reader, rows, .. } = open;
         let sink = self.step(client.copy_in::<_, Cursor<Vec<u8>>>(&*copy)).await?;
@@ -404,12 +408,12 @@ impl Import {
         let mut lines = Lines::default();
         let last = part.is_none().then_some(None);
         let slices = part.unwrap_or_default().chunks(PIECE).map(Some);
+        let mut result = Ok(());
         for slice in slices.chain(last) {
-            let read = match slice {
+            result = match slice {
                 Some(slice) => reader.push(slice, |names, row| rows.add(names, row, &mut lines)),
                 None => reader.finish(|names, row| rows.add(names, row, &mut lines)),
             };
-            read.map_err(ImportFail::Broken)?;
             let Lines { long, mut end } = mem::take(&mut lines);
             let mut out = Vec::new();
             for (before, text) in long {
@@ -425,11 +429,14 @@ impl Import {
             if !out.is_empty() {
                 self.step(sink.send(Cursor::new(out))).await?;
             }
+            if result.is_err() {
+                break;
+            }
         }
         // A CSV file may have names but no rows.
         rows.learn(reader.columns());
         self.step(sink.finish()).await?;
-        Ok(())
+        result.map_err(ImportFail::Broken)
     }
 
     /// Makes sure that the columns and the names of their types are still what the import began
@@ -534,6 +541,10 @@ fn unsuitable(fail: ImportFail) -> ImportFail {
     }
 }
 
+fn no_table(kind: &str) -> String {
+    format!("Rows cannot be imported into a {kind}.")
+}
+
 /// Refuses what no table can take.
 fn check_choice(request: &Request) -> Result<(), ImportFail> {
     if request.columns.is_empty() {
@@ -627,8 +638,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     client.batch_execute(settings).await?;
     let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
-        let message = format!("Rows cannot be imported into a {}.", meta.kind);
-        return Err(ImportFail::Refused(message));
+        return Err(ImportFail::Refused(no_table(meta.kind)));
     }
     for column in &request.columns {
         let found = edit::find(&meta, &column.to).map_err(ImportFail::Refused)?;
@@ -657,6 +667,10 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
                IS NOT NULL";
     let quick = client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0));
     let typed = !matches!(request.format, Format::Csv(_));
+    // A trigger can still set a value.
+    let required = |column: &Mapped| {
+        !state.skips_new && edit::find(&meta, &column.to).is_ok_and(|found| !found.nullable)
+    };
     let target = |column: &Mapped| {
         let shape = shapes.iter().find(|shape| shape.column == column.to);
         let shape = shape.ok_or_else(|| format!("The table has no column {}.", column.to))?;
@@ -681,6 +695,8 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
             json_type: shape.json.filter(|_| shape.delimiter.is_none()),
             unlimited: shape.unlimited,
             is_list: shape.delimiter.is_some(),
+            unrounded: shape.unrounded,
+            required: required(column),
             place: None,
         })
     };
@@ -717,6 +733,8 @@ struct Shape {
     /// The type that keeps every text, when Postgres can shorten one for this type without an
     /// error. It drops spaces at the end for `varchar`, and anything for `name` and `"char"`.
     unlimited: Option<&'static str>,
+    /// The type that keeps every number as it is, when this one can have a limit for decimals.
+    unrounded: Option<&'static str>,
 }
 
 /// Looks behind domains, for every column of a table.
@@ -754,6 +772,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
     let shape = |row: &tokio_postgres::Row| {
         let (list, oid): (bool, u32) = (row.get(2), row.get(4));
         let is = |types: &[Type]| types.iter().any(|kind| kind.oid() == oid);
+        let numeric = if list { "pg_catalog.numeric[]" } else { "pg_catalog.numeric" };
         let unlimited = if list { "pg_catalog.text[]" } else { "pg_catalog.text" };
         Shape {
             column: row.get(0),
@@ -765,6 +784,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
                 _ => None,
             },
             unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
+            unrounded: is(&[Type::NUMERIC]).then_some(numeric),
             schema: if row.get(5) { "pg_catalog." } else { "" },
             type_name: row.get(6),
             closed: row.get(7),
@@ -838,6 +858,10 @@ struct Target {
     is_list: bool,
     /// The type that keeps every text, when Postgres can shorten one for this type.
     unlimited: Option<&'static str>,
+    /// The type that keeps every number as it is, when this type is made of numbers.
+    unrounded: Option<&'static str>,
+    /// Whether NULL is refused for sure.
+    required: bool,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
 }

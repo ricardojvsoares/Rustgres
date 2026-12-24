@@ -108,14 +108,16 @@ async fn keys(client: &Client, table: u32) -> Result<Vec<Key>, tokio_postgres::E
 
 /// What decides how a table can be written to.
 pub(super) struct State {
+    /// Whether the role may set at least one column of a new row.
+    pub(super) may_insert: bool,
     may_delete: bool,
     may_read: bool,
     /// Whether the role may not see every row.
     hides_rows: bool,
     /// Whether other tables inherit from it. Their rows are not its own.
     has_heirs: bool,
-    /// Whether a trigger can skip a new row.
-    skips_new: bool,
+    /// Whether a trigger can skip or change a new row.
+    pub(super) skips_new: bool,
     /// Whether a trigger can keep a row from being changed.
     skips_changed: bool,
     /// The columns that the role may not read.
@@ -152,7 +154,8 @@ impl State {
                                                WHERE inhparent = c.oid),
                     {}, {}, {}, {},
                     EXISTS (SELECT FROM pg_catalog.pg_rewrite
-                            WHERE ev_class = c.oid AND ev_type IN ('2', '3'))
+                            WHERE ev_class = c.oid AND ev_type IN ('2', '3')),
+                    pg_catalog.has_any_column_privilege(oid, 'INSERT')
              FROM pg_catalog.pg_class c WHERE oid = $1",
             skips(7),
             skips(19),
@@ -167,6 +170,7 @@ impl State {
         // they are disabled.
         let keys = if is(8) { Vec::new() } else { keys(client, table).await? };
         Ok(State {
+            may_insert: is(9),
             may_delete: is(0),
             may_read: is(1),
             hides_rows: is(2),

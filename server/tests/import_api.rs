@@ -73,6 +73,8 @@ async fn a_file_is_imported_over_http() {
                 { "row": 2, "line": 3, "values": ["2", null], "error": null },
             ],
             "broken": null,
+            "warnings": [],
+            "reason": null,
             "delimiter": ";",
         });
         assert_eq!(preview, expected);
