@@ -871,6 +871,40 @@ async fn a_key_twice_in_the_file_is_an_error() {
     .await;
 }
 
+/// Only the INSERT knows the keys that a trigger makes.
+#[tokio::test]
+async fn keys_that_a_trigger_makes_equal() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "drop table if exists t;
+                      create table t(mail text primary key, n int); insert into t values ('old', 0);
+                      create or replace function f() returns trigger language plpgsql
+                          as $$ begin new.mail = lower(new.mail); return new; end $$;
+                      create trigger f before insert on t for each row execute function f()";
+        let file = "mail,n\nNew,1\nnew,2\nOLD,3\n";
+        let by_mail = |update| matching("t", &["mail", "n"], &["mail"], update);
+        client.batch_execute(create).await.unwrap();
+        let message = refused(import(&db, by_mail(true), file).await);
+        let expected = "A trigger of the table gave several rows of the file the same key, so \
+                        nothing was written. (ON CONFLICT DO UPDATE command cannot affect row a \
+                        second time)";
+        assert_eq!(message, expected);
+        assert_eq!(texts(&client, "select * from t").await, ["(old,0)"]);
+        // The table has the key of the second row once the first one is in it.
+        let done = import(&db, by_mail(false), file).await.unwrap();
+        assert_eq!(done, Outcome { read: 3, inserted: 1, kept: 2, ..Outcome::default() });
+        assert_eq!(texts(&client, "select * from t order by n").await, ["(old,0)", "(new,1)"]);
+
+        // The code of this error has other reasons too.
+        let other = "create or replace function f() returns trigger language plpgsql
+                         as $$ begin new.n = (select generate_series(1, 2)); return new; end $$";
+        client.batch_execute(other).await.unwrap();
+        let fail = postgres(import(&db, by_mail(true), file).await);
+        assert_eq!(fail.sqlstate.as_deref(), Some("21000"));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn only_real_keys_are_offered() {
     both(|db| async move {

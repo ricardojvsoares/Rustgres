@@ -149,6 +149,10 @@ request that names none of them appends.
 - Repeated keys are found after the conversion, with the collation of the index:
   `1` and `01` are the same integer. NULL is never the same, unless the index
   says so. The message names the line of the first one.
+- A trigger can change keys after that, for example to small letters. When two rows
+  become the same, updating stops with a message that says so, and nothing is
+  written. Leaving rows keeps the first one, and counts the second as one that
+  was in the table already.
 - The `INSERT` runs inside `EXPLAIN ANALYZE`, because only that tells how many
   rows met another one, also in partitioned tables. `RETURNING xmax = 0` fails
   there on Postgres 15 and 19. When one trigger can skip new rows, another one

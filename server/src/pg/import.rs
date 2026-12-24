@@ -138,7 +138,8 @@ pub struct Outcome {
     /// there are such triggers for new rows and for changed ones, this includes the inserted ones,
     /// because nobody can tell them apart then.
     pub updated: u64,
-    /// Rows of the file that were left out because the table has their key.
+    /// Rows of the file that were left out because the table has their key. It can have it from
+    /// another row of the same file, when a trigger changes keys.
     pub kept: u64,
     /// Without the rows of other tables that a foreign key deleted with them.
     pub deleted: u64,

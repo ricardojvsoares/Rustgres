@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, error::Error};
 use tokio_postgres::{
     Client, Row,
+    error::SqlState,
     types::{FromSql, Type, accepts},
 };
 
@@ -423,6 +424,21 @@ fn matching(insert: &str, key: &[String], update: bool, targets: &[Target]) -> S
     )
 }
 
+/// Explains the error for a row that the same statement has written already. The keys of the file
+/// were compared before, so only a trigger can have made two of them equal.
+fn made_equal(e: &tokio_postgres::Error) -> Option<String> {
+    let error = e.as_db_error()?;
+    // The same code inside a trigger has another reason, and then Postgres says where it was.
+    let is_this = *error.code() == SqlState::CARDINALITY_VIOLATION && error.where_().is_none();
+    is_this.then(|| {
+        format!(
+            "A trigger of the table gave several rows of the file the same key, so nothing was \
+             written. ({})",
+            error.message()
+        )
+    })
+}
+
 /// The answer of `EXPLAIN`.
 struct Json(serde_json::Value);
 
@@ -482,7 +498,14 @@ impl Import {
             for index in state.keys_on(key) {
                 self.check_keys(client, index, key, &rows.targets).await?;
             }
-            let explained = self.step(client.query(&insert, &[])).await?;
+            let mut equal = None;
+            let write =
+                async { client.query(&insert, &[]).await.inspect_err(|e| equal = made_equal(e)) };
+            let explained = self.step(write).await;
+            if let Some(message) = equal {
+                return Err(ImportFail::Refused(message));
+            }
+            let explained = explained?;
             let explained = explained.first().map(|row| row.try_get::<_, Json>(0)).transpose()?;
             let counts = explained.and_then(|json| count(&json.0, rows.valid(), *update, &state));
             return counts.ok_or_else(|| {
