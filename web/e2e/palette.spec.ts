@@ -158,3 +158,44 @@ test("commands that open another list keep it open", async ({ workspace: page })
     await expect(page.getByRole("combobox", { name: list })).toHaveCount(0);
   }
 });
+
+test("a key that is held acts neither on a dialog that opens nor on the page after it", async ({ workspace: page, backend }) => {
+  await backend.sql("create table orders(id int); insert into orders values (1)");
+  const hold = async () => {
+    for (let i = 0; i < 10; i++) await page.keyboard.down("Enter");
+  };
+  const sql = "delete from orders";
+  await editor(page).fill(sql);
+  const question = page.getByRole("dialog", { name: "Delete every row?" });
+  await page.keyboard.down("Control");
+  await hold();
+  await expect(question).toBeVisible();
+  await hold();
+  await page.keyboard.up("Control");
+  await hold();
+  await page.keyboard.up("Enter");
+  await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+  expect(await backend.sql("select count(*) from orders")).toEqual([["1"]]);
+
+  // Both answers give the focus back, and the editor gets no new lines from the key.
+  await hold();
+  await page.keyboard.up("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(editor(page)).toBeFocused();
+  await expect(editor(page).locator(".cm-line")).toHaveText([sql]);
+  await page.keyboard.press("Control+Enter");
+  await expect(question.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await question.getByRole("button", { name: "Run it" }).focus();
+  await hold();
+  await page.keyboard.up("Enter");
+  await expect(question).toHaveCount(0);
+  await expect(editor(page)).toBeFocused();
+  await expect(editor(page).locator(".cm-line")).toHaveText([sql]);
+  await expect.poll(() => backend.sql("select count(*) from orders")).toEqual([["0"]]);
+
+  // The first command of the palette is not run by the key that opened it.
+  await page.getByRole("button", { name: "Commands" }).focus();
+  await hold();
+  await page.keyboard.up("Enter");
+  await expect(page.getByRole("combobox", { name: "Search commands" })).toBeFocused();
+});
