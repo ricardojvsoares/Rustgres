@@ -19,6 +19,12 @@ export async function run(page: Page, sql: string) {
   await expect(status(page)).toContainText(" ms");
 }
 
+/** Waits until reviewed changes are saved and the rows are back. The button that opened the review is gone long before. */
+export async function applied(page: Page) {
+  await expect(page.getByRole("region", { name: "Review" })).toHaveCount(0);
+  await expect(cells(page).first()).toBeVisible();
+}
+
 /** Settings are saved after a short pause. */
 export const saved = (page: Page, name: string) =>
   page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith(`/settings/${name}`) && r.ok());

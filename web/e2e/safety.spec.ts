@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, PASSWORD, test, type Backend } from "./fixtures";
+import { applied } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
@@ -148,7 +149,7 @@ test("editing keeps line endings", async ({ workspace: page, backend }) => {
   await page.keyboard.press("Enter");
   await button(page, "Review 1 change").click();
   await button(page, "Apply").click();
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await applied(page);
   await expect.poll(() => backend.sql("select name from things where id = 1")).toEqual([["a\r\nb\r\ncX"]]);
   // Which line should end how is unknowable after editing mixed endings.
   await page.getByRole("gridcell").nth(3).dblclick();
