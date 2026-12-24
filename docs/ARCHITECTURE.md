@@ -22,7 +22,8 @@ Postgres servers
 Handlers in `http/` check the request and pass it on. They hold no SQL.
 
 **Connections to Postgres.** `ConnConfig::connect` in `pg/connect.rs` is the only
-place that opens one.
+place that opens one. With it comes a `Canceller`, the only way to stop what the
+connection is running. Both give up after 10 seconds without an answer.
 
 - Each tab has its own, a `Session` in `pg/session.rs`. `pg/registry.rs` finds it
   by tab, and closes it 10 minutes after the browser's last sign of life, unless
@@ -112,6 +113,12 @@ the interface `Importing`, and downloads the screen when it is opened.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
 - A saved password goes only to the host and port it was saved for.
+- Every field that holds a password, a key, or a text with one in it, is a
+  `Secret` from `secret.rs`. It prints as stars, so keep `derive(Debug)` on the
+  type around it. Never put what `expose` returns, or a part of an address that
+  could not be read, into a message.
+- Stop a statement with the `Canceller`, never with the cancel token of the
+  library. That one can only connect directly, and an SSH tunnel will need more.
 - State that outlives a component must not be created in its scope, because every
   `$derived` in it stops with the component and keeps its last value. Give it a
   scope with `$effect.root`, as `ImportState.open` does.
