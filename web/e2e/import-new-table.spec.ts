@@ -73,9 +73,10 @@ test("the name comes from the file until one is typed", async ({ workspace: page
   await expect(screen(page)).toContainText("Choose a file first.");
   await give(page, "My Orders-2024.csv", PEOPLE);
   await expect(tableName(page)).toHaveValue("my_orders_2024");
+  // It is selected, so typing replaces it.
+  expect(await tableName(page).evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd])).toEqual([0, 14]);
   await give(page, "other.csv", PEOPLE);
   await expect(tableName(page)).toHaveValue("other");
-  // It is selected, so typing replaces it.
   await field(page, "Table").selectOption("a");
   await expect(tableName(page)).toHaveCount(0);
   await field(page, "Table").selectOption("New table…");
@@ -213,6 +214,18 @@ test("why the table cannot be created is said, and the values are checked anyway
   await typeOf(page, "name").selectOption("text");
   await tableName(page).fill("people");
   await expect(screen(page).getByText(reason)).toHaveCount(1);
+  // It is not said of the next name while that one is asked about.
+  const { open: go, opened } = gate();
+  await page.route("**/imports/preview", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await tableName(page).fill("persons");
+  await expect(screen(page).getByText(reason)).toHaveCount(0);
+  go();
+  await settled(page);
+  await tableName(page).fill("people");
+  await expect(screen(page).getByText(reason)).toHaveCount(1);
   await field(page, "Schema").selectOption("sales");
   await settled(page);
   await expect(screen(page).getByText("already")).toHaveCount(0);
@@ -277,7 +290,9 @@ test("later values that do not fit lead back to their type", async ({ workspace:
 });
 
 test("another file is added to the table that exists now", async ({ workspace: page, backend }) => {
-  await start(page);
+  await start(page, "first.csv");
+  await tableName(page).fill("people");
+  await typeOf(page, "born").selectOption("text");
   await run(page);
   await expect(ended(page, "public.people was created")).toBeVisible();
   await button(page, "Import another file").click();
@@ -298,8 +313,9 @@ test("another file is added to the table that exists now", async ({ workspace: p
   await expect(page.getByRole("tab", { name: "Import into people" })).toHaveCount(1);
   await button(page, "Import another file").click();
   await field(page, "Table").selectOption("New table…");
-  await give(page, "third.csv", "id,name\n3,Eve\n");
+  await give(page, "third.csv", PEOPLE);
   await expect(tableName(page)).toHaveValue("third");
+  await expect(typeOf(page, "born")).toHaveValue("date");
 });
 
 test("a file without valid rows creates the table, and says so", async ({ workspace: page, backend }) => {
@@ -357,6 +373,37 @@ test("a look for a table that is not there says so", async ({ workspace: page, b
   await backend.sql("create table people(id text); insert into people values ('late')");
   await button(page, "Look for the table").click();
   await expect(cell(page, "late")).toBeVisible();
+});
+
+test("a look whose answer comes late does not take the user away from another tab", async ({ workspace: page }) => {
+  await start(page);
+  await forget(page, true);
+  await run(page);
+  await expect(ended(page, UNKNOWN)).toBeFocused();
+  await expect(treeItem(page, "people")).toBeVisible();
+  const { open: go, opened } = gate();
+  await page.route("**/catalog/objects?schema=public", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await button(page, "Look for the table").click();
+  await page.getByRole("tab", { name: "query1" }).click();
+  const answered = page.waitForResponse("**/catalog/objects?schema=public");
+  go();
+  await answered;
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("tab", { name: "query1" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
+});
+
+test("a long name that the server shortens still leads back", async ({ workspace: page }) => {
+  const long = "long ".repeat(120).trim();
+  await start(page, "a.csv", late(`id,${long}`, "1,5", "2,n/a"));
+  await expect(screen(page)).toContainText("is longer than 63 bytes, and Postgres would cut it.");
+  await nameOf(page, long).fill("short");
+  await run(page);
+  await button(page, "Back to the choices").click();
+  await expect(typeOf(page, long)).toBeFocused();
 });
 
 test("no sentence claims that the new table exists", async ({ workspace: page, backend }) => {
