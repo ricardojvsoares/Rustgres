@@ -153,6 +153,8 @@ async fn failures_do_not_print_secrets() {
         let tree = "/api/connections/env/catalog/schemas";
         refused(&running, "422", "GET", tree, Value::Null).await;
 
+        // The key was used as given, so none was made.
+        assert!(!data.path().join("key").exists());
         let printed = running.end();
         assert!(printed.contains("Rustgres is ready on port"), "{printed}");
         assert_absent(&printed, &secrets);
