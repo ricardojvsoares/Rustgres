@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, editor, treeItem } from "./helpers";
-import { begin, gate, openImport, rows, screen, target, targets } from "./importing";
+import { begin, gate, openImport, rows, screen, target } from "./importing";
 
 type Drop = { files?: string[]; text?: string };
 
@@ -24,7 +24,6 @@ const notice = (page: Page, text: string) => page.getByText(text, { exact: true 
 /** Opens the rows of the table and writes a file to drop on them. */
 async function start(page: Page, backend: Backend, path: string, content = "id,name\n1,Ann\n") {
   writeFileSync(path, content);
-  await targets(page, backend);
   await backend.sql(PEOPLE);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "people").dblclick();

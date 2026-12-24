@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
 import { button, menuItem, run, treeItem } from "./helpers";
 import {
-  ended, field, give, importButton, openImport, pretend, reviewButton, screen, target, targets, type Pretended,
+  ended, field, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
 
 // Colours are measured once nothing fades in any more.
@@ -132,19 +132,9 @@ for (const theme of ["dark", "light"] as const) {
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
     // Long names must not widen the question.
     const others = Array.from({ length: 5 }, (_, i) => `${i}${"_long".repeat(12)}`);
-    await targets(page, backend, others.map((table, i) => ({ schema: "public", table, action: i ? "delete" : "setNull" })));
     await backend.sql(["create table people(id int primary key, name text not null, price numeric(6, 2))",
       ...others.map((name, i) => `create table "${name}"(id int references people on delete ${i ? "cascade" : "set null"})`)].join(";"));
-    const message = 'invalid input syntax for type integer: "x"';
-    const pretended: Pretended = {
-      warnings: [
-        { row: 1, column: "price", kind: "changed", message: "Will be rounded to 12.35." },
-        { row: 2, column: "id", kind: "invalid", message },
-      ],
-      failure: { code: "invalid_rows", message: "1 row is invalid.", problems: { rows: 1, first: [{ row: 2, line: 3, column: "id", message }] } },
-    };
     await openImport(page, "people");
-    await pretend(page, backend, pretended);
     await check(page, "import without a file");
     await give(page, "people.csv", Buffer.from("id,name\n1,Zo\xeb\n", "latin1"));
     await expect(screen(page).getByRole("alert")).toBeVisible();
@@ -152,9 +142,14 @@ for (const theme of ["dark", "light"] as const) {
     await give(page, "people.csv", "id,name,price,color\n1,Ann,12.345,\nx,Bob,1,red\n3,Eve\n");
     await screen(page).getByText("do not fit").click();
     await screen(page).getByRole("radio", { name: "Update those with the same key" }).check();
+    const ready = () => expect(page.getByRole("region", { name: "Preview" })).toHaveAttribute("aria-busy", "false");
+    await expect(screen(page)).toContainText("2 rows do not fit");
+    await ready();
+    await check(page, "import with warnings");
     await target(page, "name").selectOption("");
     await expect(screen(page)).toContainText("needs a value and gets none");
-    await check(page, "import with warnings");
+    await ready();
+    await check(page, "import without a value that is needed");
     await target(page, "name").selectOption("name");
     await screen(page).getByRole("radio", { name: "Delete them all first" }).check();
     await reviewButton(page).click();
@@ -173,8 +168,6 @@ for (const theme of ["dark", "light"] as const) {
     lost = false;
     await expect(ended(page, "Nothing was imported")).toBeVisible();
     await check(page, "import that failed");
-    pretended.failure = undefined;
-    pretended.outcome = { read: 3, inserted: 1, deleted: 1, invalid: { rows: 1, first: [{ row: 2, line: 3, column: "id", message }] } };
     await button(page, "Back to the choices").click();
     await field(page, "Skip invalid rows, and list them at the end").check();
     await reviewButton(page).click();

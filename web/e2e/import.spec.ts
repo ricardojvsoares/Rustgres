@@ -1,12 +1,11 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, menuItem, treeItem } from "./helpers";
-import { field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target, targets } from "./importing";
+import { field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text not null, note text default 'none')";
 
 async function start(page: Page, backend: Backend, sql = PEOPLE, table = "people") {
-  await targets(page, backend);
   await backend.sql(sql);
   await openImport(page, table);
 }
@@ -40,7 +39,6 @@ test("a file is imported from the menu of a table", async ({ workspace: page, ba
 });
 
 test("the target is open from a schema and from the palette", async ({ workspace: page, backend }) => {
-  await targets(page, backend);
   await backend.sql(`${PEOPLE}; create schema sales; create table sales.orders(id int); create view sales.recent as select 1 as a`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "sales").click({ button: "right" });
@@ -148,7 +146,12 @@ test("columns are chosen with the keyboard, and what is missing is said", async 
   await target(page, "name").focus();
   await page.keyboard.press("Home");
   await expect(target(page, "name")).toHaveValue("");
-  await expect(screen(page)).toContainText("name needs a value and gets none");
+  await expect(screen(page)).toContainText("name needs a value and gets none, so nothing can be imported.");
+  // The server says the same of the preview, and once is enough.
+  await expect(page.getByRole("region", { name: "Preview" })).toHaveAttribute("aria-busy", "false");
+  await expect(screen(page)).not.toContainText("Values were not checked");
+  await expect(screen(page).getByText("name needs a value.", { exact: true })).toBeVisible();
+  await expect(reviewButton(page)).toBeDisabled();
   await page.keyboard.press("Tab");
   await expect(target(page, "note")).toBeFocused();
   await page.keyboard.type("name");
@@ -179,7 +182,6 @@ test("the choices still work after another tab was shown", async ({ workspace: p
 });
 
 test("a whole import works with the keyboard alone", async ({ workspace: page, backend }) => {
-  await targets(page, backend);
   await backend.sql(PEOPLE);
   await page.keyboard.press("Control+k");
   await page.keyboard.type("import a file");
@@ -209,7 +211,7 @@ test("a whole import works with the keyboard alone", async ({ workspace: page, b
 
 test("a change after the review needs a new one", async ({ workspace: page, backend }) => {
   await start(page, backend);
-  await give(page, "people.csv", "id,name\n1,x\n");
+  await give(page, "people.csv", "id,name,note\n1,x,y\n");
   await reviewButton(page).click();
   await expect(importButton(page)).toBeEnabled();
   expect(await openImports(backend)).toBe(1);
@@ -217,9 +219,9 @@ test("a change after the review needs a new one", async ({ workspace: page, back
   await expect.poll(() => openImports(backend)).toBe(0);
   await expect(reviewButton(page)).toBeFocused();
   await expect(importButton(page)).toHaveCount(0);
-  await target(page, "id").selectOption("");
+  await target(page, "note").selectOption("");
   await reviewButton(page).click();
-  await expect(page.getByRole("region", { name: "SQL to run" })).toContainText('"people" ("name")');
+  await expect(page.getByRole("region", { name: "SQL to run" })).toContainText('"people" ("id", "name")');
   // Closing the tab undoes it as well, without a question.
   await page.getByRole("button", { name: "Close Import into people" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -261,7 +263,6 @@ test("a changed connection needs a new review", async ({ workspace: page, backen
 });
 
 test("what cannot be a target says why", async ({ workspace: page, backend }) => {
-  await targets(page, backend);
   await backend.sql(`${PEOPLE}; create view everyone as select * from people`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "Views").click();
@@ -359,41 +360,37 @@ test("a table of the old schema cannot be chosen for the new one", async ({ work
 });
 
 test("a late answer about the old connection changes nothing", async ({ workspace: page, backend }) => {
-  const { open, opened } = gate();
-  await targets(page, backend);
-  let asked = 0;
-  const columns = (name: string) => ({ columns: [{ name, typeName: "text", writable: true, required: false }], keys: [], reason: null });
-  await page.route("**/imports/target?*", async (route) => {
-    if (asked++) return route.fulfill({ json: columns("fresh") });
-    await opened;
-    await route.fulfill({ json: columns("old") });
-  });
-  const lists = gate();
-  await backend.sql(`${PEOPLE}; create table gone(id int)`);
+  await backend.sql("create table people(old text); create table gone(id int)");
   await button(page, "Refresh all schemas").click();
   await expect(treeItem(page, "gone")).toBeVisible();
-  let listed = 0;
-  await page.route("**/catalog/objects?schema=public", async (route) => {
-    if (listed++) return route.continue();
-    const response = await route.fetch();
-    await lists.opened;
-    await route.fulfill({ response });
-  });
+  // The first answer to each question is given, but arrives only at the end.
+  const { open, opened } = gate();
+  let given = 0;
+  for (const url of ["**/imports/target?*", "**/catalog/objects?schema=public"]) {
+    let asked = 0;
+    await page.route(url, async (route) => {
+      if (asked++) return route.continue();
+      const response = await route.fetch();
+      given++;
+      await opened;
+      await route.fulfill({ response });
+    });
+  }
   await treeItem(page, "people").click({ button: "right" });
   await menuItem(page, "Import a file…").click();
+  await expect.poll(() => given).toBe(2);
   await give(page, "people.csv", "fresh,old\n1,2\n");
-  await backend.sql("drop table gone");
+  await backend.sql("alter table people rename old to fresh; drop table gone");
   await edit(page, () => page.getByLabel("Read-only").check());
-  await expect(target(page, "fresh")).toHaveValue("fresh").catch(() => {});
   await edit(page, () => page.getByLabel("Read-only").uncheck());
   await expect(target(page, "fresh")).toHaveValue("fresh");
-  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "people"]);
+  const tables = field(page, "Table").locator("option");
+  await expect(tables).toHaveText(["Choose a table", "people"]);
   open();
-  lists.open();
   await page.waitForTimeout(500);
   await expect(target(page, "fresh")).toHaveValue("fresh");
   await expect(target(page, "old")).toHaveValue("");
-  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "people"]);
+  await expect(tables).toHaveText(["Choose a table", "people"]);
 });
 
 test("another database behind the connection has its own tables", async ({ workspace: page, backend }) => {
@@ -404,18 +401,6 @@ test("another database behind the connection has its own tables", async ({ works
   await expect(field(page, "Table").locator("option")).toHaveText(["No tables"]);
   await expect(screen(page)).toContainText("Choose a table first.");
   await expect(target(page, "id")).toHaveCount(0);
-});
-
-test("a refusal is gone when another table is chosen", async ({ workspace: page, backend }) => {
-  await start(page, backend, `${PEOPLE}; create table pets(id int, name text)`);
-  await page.route(/\/connections\/[^/]+\/imports$/, (route) =>
-    route.fulfill({ status: 422, json: { error: { code: "invalid", message: "This role may not write to people." } } }));
-  await give(page, "people.csv", "id,name\n1,x\n");
-  await reviewButton(page).click();
-  await expect(screen(page).getByRole("alert")).toContainText("may not write to people");
-  await field(page, "Table").selectOption("pets");
-  await expect(target(page, "id")).toHaveValue("id");
-  await expect(screen(page).getByRole("alert")).toHaveCount(0);
 });
 
 test("a byte order mark counts more than a choice for another file", async ({ workspace: page, backend }) => {

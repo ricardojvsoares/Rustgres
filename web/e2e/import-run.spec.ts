@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { Page } from "@playwright/test";
 import { expect, PASSWORD, test, type Backend } from "./fixtures";
 import { button, cell, treeItem } from "./helpers";
-import { begin, ended, field, gate, give, importButton, openImport, openImports, reviewButton, screen, target, targets } from "./importing";
+import { begin, ended, field, gate, give, importButton, openImport, openImports, reviewButton, screen, target } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text)";
 const TWO = "id,name\n1,Ann\n2,Zoë\n";
@@ -20,7 +20,6 @@ const SLOW = `
   create trigger slow before insert on people for each row execute function slow();`;
 
 async function start(page: Page, backend: Backend, sql = PEOPLE) {
-  await targets(page, backend);
   await backend.sql(sql);
   await openImport(page, "people");
 }
@@ -355,7 +354,6 @@ test("it goes on while another tab is shown", async ({ workspace: page, backend 
 });
 
 test("a table tab offers to load the new rows, and keeps staged changes until then", async ({ workspace: page, backend }) => {
-  await targets(page, backend);
   await backend.sql(`${PEOPLE}; insert into people values (7, 'old')`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "people").dblclick();
@@ -551,7 +549,6 @@ test("a page closed while Postgres writes lets it finish", async ({ workspace: p
 });
 
 test("a table tab does not claim that rows were imported when nobody knows", async ({ workspace: page, backend }) => {
-  await targets(page, backend);
   await backend.sql(`${PEOPLE}; insert into people values (7, 'old')`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "people").dblclick();
