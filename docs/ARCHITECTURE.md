@@ -54,11 +54,13 @@ is one transaction, and each statement must affect exactly one row.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
-piece at a time. At the end the table is locked and compared with what the import
-began with. `pg/import/check.rs` checks every value against its column's type, one
-`INSERT … SELECT` moves the rows with `json_to_record`, and the transaction is
-committed. An import that fails, is cancelled or is dropped halfway loses its
-connection, so Postgres undoes all of it.
+piece at a time. At the end the table is compared with what the import began with,
+and from then on nobody can change its columns. `pg/import/check.rs` checks every
+value against its column's type. Only then `pg/import/existing.rs` takes the lock
+of a writer, or a stronger one to replace all rows, looks at the table once more,
+and moves the rows with one `INSERT … SELECT` and `json_to_record`. An import that
+fails, is cancelled or is dropped halfway loses its connection, so Postgres undoes
+all of it. A preview goes the same way and always ends like that.
 
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.

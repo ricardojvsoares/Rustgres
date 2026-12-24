@@ -91,7 +91,8 @@ therefore text. A JSON string is never taken for a number or a boolean.
 
 | Route | Purpose |
 |---|---|
-| `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows and warnings |
+| `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, why nothing can be imported, and which other tables change when it is replaced |
+| `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows, and warnings when the target is chosen |
 | `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id and the SQL |
 | `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
 | `POST /api/imports/{import}/finish` | Takes the number of parts, so that a lost one is noticed. Writes to the table. Returns the counts and the invalid rows |
@@ -111,10 +112,64 @@ An import has its own connection, so tabs stay usable, and one transaction:
 
 **Append** inserts. **Replace** first runs `DELETE` in the same transaction, so
 that foreign keys and triggers apply. **Upsert** uses `ON CONFLICT` on a chosen
-primary key or unique constraint, and either updates the row or leaves it.
+primary key or unique constraint, and either updates the row or leaves it. A
+request that names none of them appends.
+
+**Replace** never leaves an old row behind, and never empties a table for nothing:
+
+- It locks the table against other writers before the `DELETE`, and until the end.
+  Others can still read. The lock is taken only after the check.
+- It sees what others saved while the file was sent, also when the role usually
+  works with `repeatable read` or `serializable`.
+- It is refused when row security applies to the role, because hidden rows would
+  stay, and when the role may not read the table.
+- It is refused when the table has a rule for `INSERT`, which could send the new
+  rows elsewhere, and when a partition is a foreign table. No lock reaches the
+  other server, and that server commits before this one.
+- It stops when a trigger or rule keeps an old row, or a trigger skips every new
+  one.
+- A file without valid rows deletes nothing.
+- Tables that inherit from the target keep their rows.
+- Foreign keys can delete rows of other tables, or set their columns to NULL or
+  to a default. Those rows are not counted, but the tables are named before, with
+  what happens to them, also when `CASCADE` leads from one to the next. Partitions
+  go by the name of their table. What `ON UPDATE` does after a column was set to
+  NULL or to a default is not followed, and neither are triggers of the user.
+- It is refused when a foreign key does more than it did when the import began.
+  The list is compared before the `DELETE`, and again after it, because only then
+  nobody can add foreign keys to the tables that it changed.
+
+**Upsert** matches by the index and not by the text of a value:
+
+- Only a unique index that is valid, complete, on plain columns and checked at
+  once is offered, and only when it compares values as their type does. Postgres
+  matches no rows of a table with rules for `INSERT` or `UPDATE`.
+- All columns of the key must get values from the file. Every other chosen column
+  is updated.
+- An object of a JSON file that lacks the name of a chosen column is an invalid
+  row when rows are updated, because the update would clear that column. An
+  explicit `null` clears it.
+- Repeated keys are found after the conversion, with the collation of the index:
+  `1` and `01` are the same integer. NULL is never the same, unless the index
+  says so. The message names the line of the first one.
+- A trigger can change keys after that, for example to small letters. When two rows
+  become the same, updating stops with a message that says so, and nothing is
+  written. Leaving rows keeps the first one, and counts the second as one that
+  was in the table already.
+- The `INSERT` runs inside `EXPLAIN ANALYZE`, because only that tells how many
+  rows met another one, also in partitioned tables. `RETURNING xmax = 0` fails
+  there on Postgres 15 and 19. When one trigger can skip new rows, another one
+  changed rows, and some were skipped, nobody can tell how many of the others are
+  new. The number of updated rows then includes them.
+
+The preview sends its rows the same way and undoes that. It marks the values that
+the import would refuse, and the numbers that would be rounded in the other rows.
+It marks at most 10,000 values, and says so when there are more. It locks the
+table only for a moment, as a reader does, and gives up after 10 seconds. The
+rows are shown even then.
 
 - Postgres rounds a number with more decimals than its column keeps, and does not
-  call that an error. The preview warns about it. As with any `INSERT`, it also
+  call that an error. The preview warns about it in the first 100 rows. As with any `INSERT`, it also
   drops the time of day for `date`, the offset for `timestamp` and the smaller
   units for `interval year` and the like, and rounds what a `real` cannot hold.
 - A text that is too long for `varchar(n)`, `name` or `"char"` is an invalid
@@ -122,6 +177,12 @@ primary key or unique constraint, and either updates the row or leaves it.
   Postgres also cuts such texts deeper inside a value, and there it is not
   detected: in the fields of a composite type, in an array whose elements are a
   domain over an array, and in a range over `name`.
+- NULL in a column that does not allow it is an invalid value. When a trigger or a
+  rule can still change the row, only Postgres knows, and its error stops the
+  import. A domain that refuses NULL always counts.
+- A column that every new row needs must be chosen, whatever happens to existing
+  rows. It is one that does not allow NULL and that no default, trigger or rule
+  can fill. The import says so before the file is sent.
 - An invalid row stops the import, unless the user chose to skip such rows. The
   result then lists the first 1,000, with their total.
 - A constraint that fails always stops the import.
@@ -134,12 +195,17 @@ primary key or unique constraint, and either updates the row or leaves it.
   lists them.
 - Columns that Postgres always fills in are not offered. Views, foreign tables
   and read-only connections are refused.
-- The values are judged by the columns as they were when the import began. Before
-  the check the table is locked as an `INSERT` locks it. The import is refused
+- The values are judged by the columns as they were when the import began. From
+  the check to the end nobody can change them, but others can write until the
+  check is done. The import is refused
   when the name means another table or a view by then, when a chosen column is
   gone, was replaced, or has another type, length or precision, or when the name
-  of its type means another type. A change that does not touch the chosen columns,
-  such as a new one that may be NULL, is no reason to stop.
+  of its type means another type. The same goes for a key that is no longer there,
+  and for a table to replace that got rows that the role cannot see, or a table
+  that inherits from it. A change that does not touch the chosen columns, such as
+  a new one that may be NULL, is no reason to stop.
+- When the import and another transaction wait for each other, Postgres stops one
+  of them. If that is the import, nothing is written, and the message says so.
 - An import that is idle for 10 minutes is undone. One that is being written
   finishes when the browser leaves, because the user has confirmed it.
 - An import is undone at once when its saved connection is deleted. When the

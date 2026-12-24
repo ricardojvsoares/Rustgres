@@ -1,4 +1,4 @@
-//! Appends the rows of a file to a table, completely or not at all.
+//! Writes the rows of a file to a table, completely or not at all.
 //!
 //! The rows go into a temporary table first, each as a JSON object of texts. One statement then
 //! moves them, so that every row can be judged before any of them is written.
@@ -11,6 +11,11 @@
 //! before `pg_catalog`, so every name in these statements says where it is from.
 
 mod check;
+mod existing;
+mod preview;
+
+pub use existing::Existing;
+pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
     catalog::{self, TableMeta},
@@ -19,6 +24,7 @@ use super::{
     event::{FailKind, PgFail},
 };
 use crate::import::{Broken, Format, Reader, Row, Value, json::each_item, shorten};
+use existing::{Counts, Plan, State};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -48,6 +54,7 @@ const MAX_PROBLEMS: usize = 1000;
 /// What to say when the rows were judged by a table that is not the same any more.
 const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
                        Import the file again.";
+const READ_ONLY: &str = "This connection is read-only.";
 /// The most dimensions that an array of Postgres can have.
 const MAX_DIMENSIONS: usize = 6;
 /// The temporary table.
@@ -66,6 +73,11 @@ pub struct Request {
     /// All names that the preview showed. Others are reported, because nobody chose to leave
     /// them out.
     pub seen: Vec<String>,
+    #[serde(default)]
+    pub existing: Existing,
+    /// Whether invalid rows are left out. Otherwise they stop the import.
+    #[serde(default)]
+    pub skip_invalid: bool,
 }
 
 /// Which column of the file goes to which column of the table.
@@ -117,11 +129,22 @@ pub struct Unexpected {
     pub rows: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Outcome {
     pub read: u64,
     /// Fewer than were read when a trigger or rule of the table skipped some.
     pub inserted: u64,
+    /// Rows of the table that have the values of the file now. When triggers skipped rows, and
+    /// there are such triggers for new rows and for changed ones, this includes the inserted ones,
+    /// because nobody can tell them apart then.
+    pub updated: u64,
+    /// Rows of the file that were left out because the table has their key. It can have it from
+    /// another row of the same file, when a trigger changes keys.
+    pub kept: u64,
+    /// Without the rows of other tables that a foreign key deleted with them.
+    pub deleted: u64,
+    /// The rows of the file that were skipped.
+    pub invalid: Problems,
     pub unexpected: Vec<Unexpected>,
 }
 
@@ -130,6 +153,8 @@ pub enum ImportFail {
     Pg(PgFail),
     Broken(Broken),
     Invalid(Problems),
+    /// Rows with the key of another row in the same file.
+    Repeated(Problems),
     Refused(String),
     /// Nothing happened, and the import is still open.
     OutOfOrder {
@@ -206,6 +231,9 @@ struct Open {
     rows: Rows,
     /// What the values are made for.
     layout: Layout,
+    plan: Plan,
+    /// Whether invalid rows are left out.
+    skip: bool,
     /// Whether this Postgres can check values without a function of ours.
     quick: bool,
     /// The number of the next part.
@@ -216,27 +244,41 @@ impl Import {
     pub async fn begin(config: &ConnConfig, request: Request) -> Result<Import, ImportFail> {
         check_choice(&request)?;
         if config.read_only {
-            return Err(ImportFail::Refused("This connection is read-only.".into()));
+            return Err(ImportFail::Refused(READ_ONLY.into()));
         }
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, tls, lost, .. } = config.connect().await?;
         let described = describe(&client, &request).await;
-        let Described { meta, layout, targets, quick } =
+        let Described { meta, layout, state, targets, quick } =
             described.map_err(|fail| locked(fail, &request.table))?;
-        begin_transaction(&client).await?;
+        begin_transaction(&client, request.existing.begin()).await?;
         let copy = client.prepare(&format!("COPY {STAGE} FROM STDIN")).await?;
         let rows = Rows {
             header: matches!(request.format, Format::Csv(_)),
+            complete: matches!(request.existing, Existing::Match { update: true, .. })
+                && !matches!(request.format, Format::Csv(_)),
             seen: request.seen.into_iter().collect(),
             targets,
             known: 0,
             unexpected: Vec::new(),
             read: 0,
             problems: Problems::default(),
+            limit: MAX_PROBLEMS,
         };
-        let sql = insert_sql(&meta, &rows.targets);
+        let plan = Plan::new(request.existing, &meta, &state, &rows.targets);
+        let sql = plan.sql();
         let token = client.cancel_token();
-        let open = Open { client, copy, reader, rows, layout, quick, next: 0 };
+        let open = Open {
+            client,
+            copy,
+            reader,
+            rows,
+            layout,
+            plan,
+            skip: request.skip_invalid,
+            quick,
+            next: 0,
+        };
         Ok(Import {
             sql,
             token,
@@ -279,18 +321,28 @@ impl Import {
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
-        let Open { client, mut rows, layout, quick, .. } = *open;
+        let Open { client, mut rows, layout, plan, skip, quick, .. } = *open;
         // A JSON file without rows has no names, and one with nothing but invalid rows neither.
-        if rows.problems.rows == 0 && (rows.header || rows.read > 0) {
+        if (skip || rows.problems.rows == 0) && (rows.header || rows.valid() > 0) {
             rows.check_names()?;
         }
-        let insert = self.keep_table(&client, &layout).await?;
-        self.check(&client, &mut rows, quick).await?;
-        if rows.problems.rows > 0 {
+        self.keep_table(&client, &layout).await?;
+        self.check(&client, &mut rows, &layout.types, quick, skip).await?;
+        if rows.problems.rows > 0 && !skip {
             return Err(ImportFail::Invalid(rows.problems));
         }
-        let inserted = self.step(client.execute(&insert, &[])).await?;
-        let outcome = Outcome { read: rows.read, inserted, unexpected: rows.unexpected() };
+        let Counts { inserted, updated, kept, deleted } =
+            self.write(&client, &plan, &layout, &rows).await?;
+        let unexpected = rows.unexpected();
+        let outcome = Outcome {
+            read: rows.read,
+            inserted,
+            updated,
+            kept,
+            deleted,
+            invalid: rows.problems,
+            unexpected,
+        };
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
         *stage = Stage::Unknown(PgFail::new(FailKind::Connection, UNKNOWN));
@@ -351,7 +403,8 @@ impl Import {
         }
     }
 
-    /// Reads the next part, or the end of the file, and sends its rows to Postgres.
+    /// Reads the next part, or the end of the file, and sends its rows to Postgres. When the file
+    /// is broken there, these are the rows before that place.
     async fn copy(&self, open: &mut Open, part: Option<&[u8]>) -> Result<(), ImportFail> {
         let Open { client, copy, reader, rows, .. } = open;
         let sink = self.step(client.copy_in::<_, Cursor<Vec<u8>>>(&*copy)).await?;
@@ -359,12 +412,12 @@ impl Import {
         let mut lines = Lines::default();
         let last = part.is_none().then_some(None);
         let slices = part.unwrap_or_default().chunks(PIECE).map(Some);
+        let mut result = Ok(());
         for slice in slices.chain(last) {
-            let read = match slice {
+            result = match slice {
                 Some(slice) => reader.push(slice, |names, row| rows.add(names, row, &mut lines)),
                 None => reader.finish(|names, row| rows.add(names, row, &mut lines)),
             };
-            read.map_err(ImportFail::Broken)?;
             let Lines { long, mut end } = mem::take(&mut lines);
             let mut out = Vec::new();
             for (before, text) in long {
@@ -380,25 +433,25 @@ impl Import {
             if !out.is_empty() {
                 self.step(sink.send(Cursor::new(out))).await?;
             }
+            if result.is_err() {
+                break;
+            }
         }
         // A CSV file may have names but no rows.
         rows.learn(reader.columns());
         self.step(sink.finish()).await?;
-        Ok(())
+        result.map_err(ImportFail::Broken)
     }
 
-    /// Makes sure that the table is still what the import began with, and stays so until the end.
-    /// Returns the statement that writes the rows.
-    async fn keep_table(&self, client: &Client, begun: &Layout) -> Result<Statement, ImportFail> {
-        // This takes the lock of an INSERT. `LOCK TABLE` would refuse a role that may insert into
-        // some columns only.
-        let insert = self.step(client.prepare(&self.sql)).await.map_err(unsuitable)?;
+    /// Makes sure that the columns and the names of their types are still what the import began
+    /// with. The columns then stay so until the end, but others can go on writing.
+    async fn keep_table(&self, client: &Client, begun: &Layout) -> Result<(), ImportFail> {
         let now = self
             .step(Layout::read(client, begun.table.clone(), begun.types.clone()))
             .await
             .map_err(unsuitable)?;
         match now == *begun {
-            true => Ok(insert),
+            true => Ok(()),
             false => Err(ImportFail::Refused(CHANGED.into())),
         }
     }
@@ -436,6 +489,11 @@ impl Import {
                 u32::from(c),
                 fail.message
             );
+        }
+        if fail.is(&SqlState::T_R_DEADLOCK_DETECTED) {
+            fail.message = "The import and another transaction waited for each other, so Postgres \
+                            stopped the import. Nothing was written. Try again."
+                .into();
         }
         match fail.is(&SqlState::QUERY_CANCELED) && self.cancelled.load(Ordering::SeqCst) {
             true => cancelled(),
@@ -485,6 +543,10 @@ fn unsuitable(fail: ImportFail) -> ImportFail {
         true => ImportFail::Refused(format!("{CHANGED} ({})", pg.message)),
         false => fail,
     }
+}
+
+fn no_table(kind: &str) -> String {
+    format!("Rows cannot be imported into a {kind}.")
 }
 
 /// Refuses what no table can take.
@@ -566,6 +628,7 @@ impl Layout {
 struct Described {
     meta: TableMeta,
     layout: Layout,
+    state: State,
     targets: Vec<Target>,
     quick: bool,
 }
@@ -574,13 +637,13 @@ struct Described {
 async fn describe(client: &Client, request: &Request) -> Result<Described, ImportFail> {
     // Without a search path, Postgres writes the names of types in full.
     // What is read after the table was locked must be as new as the lock.
-    let settings = "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path = '';
-                    SET LOCAL lock_timeout = '3s'; SET LOCAL statement_timeout = '30s'";
+    begin_unlimited(client, "BEGIN READ ONLY ISOLATION LEVEL READ COMMITTED").await?;
+    let settings = "SET LOCAL search_path = ''; SET LOCAL lock_timeout = '3s';
+                    SET LOCAL statement_timeout = '30s'";
     client.batch_execute(settings).await?;
     let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
-        let message = format!("Rows cannot be imported into a {}.", meta.kind);
-        return Err(ImportFail::Refused(message));
+        return Err(ImportFail::Refused(no_table(meta.kind)));
     }
     for column in &request.columns {
         let found = edit::find(&meta, &column.to).map_err(ImportFail::Refused)?;
@@ -602,11 +665,19 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         return Err(ImportFail::Refused(CHANGED.into()));
     }
     let shapes = shapes(client, meta.oid).await?;
+    let state = State::read(client, meta.oid).await?;
+    let chosen: Vec<&str> = request.columns.iter().map(|column| column.to.as_str()).collect();
     // New in Postgres 16.
     let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
                IS NOT NULL";
     let quick = client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0));
     let typed = !matches!(request.format, Format::Csv(_));
+    // A trigger can still set a value, and a rule can do anything with a row.
+    let required = |column: &Mapped| {
+        !state.skips_new
+            && !state.has_insert_rule
+            && edit::find(&meta, &column.to).is_ok_and(|found| !found.nullable)
+    };
     let target = |column: &Mapped| {
         let shape = shapes.iter().find(|shape| shape.column == column.to);
         let shape = shape.ok_or_else(|| format!("The table has no column {}.", column.to))?;
@@ -631,6 +702,8 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
             json_type: shape.json.filter(|_| shape.delimiter.is_none()),
             unlimited: shape.unlimited,
             is_list: shape.delimiter.is_some(),
+            unrounded: shape.unrounded,
+            required: required(column),
             place: None,
         })
     };
@@ -643,8 +716,14 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     if !layout.agrees() {
         return Err(ImportFail::Refused(CHANGED.into()));
     }
+    request.existing.check(&chosen, &state).map_err(ImportFail::Refused)?;
+    if let Some(name) = state.needed.iter().find(|name| !chosen.contains(&name.as_str())) {
+        let message =
+            format!("Every new row needs a value for the column {name}, but none was chosen.");
+        return Err(ImportFail::Refused(message));
+    }
     client.batch_execute("COMMIT").await?;
-    Ok(Described { meta, layout, targets, quick })
+    Ok(Described { meta, layout, state, targets, quick })
 }
 
 /// How the values of a column are written.
@@ -666,6 +745,8 @@ struct Shape {
     /// The type that keeps every text, when Postgres can shorten one for this type without an
     /// error. It drops spaces at the end for `varchar`, and anything for `name` and `"char"`.
     unlimited: Option<&'static str>,
+    /// The type that keeps every number as it is, when this one can have a limit for decimals.
+    unrounded: Option<&'static str>,
 }
 
 /// Looks behind domains, for every column of a table.
@@ -703,6 +784,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
     let shape = |row: &tokio_postgres::Row| {
         let (list, oid): (bool, u32) = (row.get(2), row.get(4));
         let is = |types: &[Type]| types.iter().any(|kind| kind.oid() == oid);
+        let numeric = if list { "pg_catalog.numeric[]" } else { "pg_catalog.numeric" };
         let unlimited = if list { "pg_catalog.text[]" } else { "pg_catalog.text" };
         Shape {
             column: row.get(0),
@@ -714,6 +796,7 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
                 _ => None,
             },
             unlimited: is(&[Type::VARCHAR, Type::NAME, Type::CHAR]).then_some(unlimited),
+            unrounded: is(&[Type::NUMERIC]).then_some(numeric),
             schema: if row.get(5) { "pg_catalog." } else { "" },
             type_name: row.get(6),
             closed: row.get(7),
@@ -722,15 +805,23 @@ async fn shapes(client: &Client, table: u32) -> Result<Vec<Shape>, tokio_postgre
     Ok(rows.iter().map(shape).collect())
 }
 
-/// Opens the transaction of the import, with its temporary table.
-async fn begin_transaction(client: &Client) -> Result<(), ImportFail> {
-    client.batch_execute("BEGIN").await?;
-    // Rustgres has a limit of its own. The last of these is new in Postgres 17.
-    let limits = "
-        SELECT pg_catalog.set_config(name, '0', true) FROM pg_catalog.pg_settings
-        WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['statement_timeout',
-            'idle_in_transaction_session_timeout', 'transaction_timeout']::pg_catalog.text[])";
-    client.query_typed(limits, &[]).await?;
+/// Runs the statement `begin`, and turns off the time limits of the server for this transaction,
+/// because Rustgres has its own. Both go in one message, so that no limit can end the transaction
+/// between them.
+async fn begin_unlimited(client: &Client, begin: &str) -> Result<(), tokio_postgres::Error> {
+    // The last of these is new in Postgres 17.
+    let sql = format!(
+        "{begin};
+         SELECT pg_catalog.set_config(name, '0', true) FROM pg_catalog.pg_settings
+         WHERE name OPERATOR(pg_catalog.=) ANY (ARRAY['statement_timeout',
+             'idle_in_transaction_session_timeout', 'transaction_timeout']::pg_catalog.text[])"
+    );
+    client.batch_execute(&sql).await
+}
+
+/// Opens the transaction of the import with the statement `begin`, and makes its temporary table.
+async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFail> {
+    begin_unlimited(client, begin).await?;
     let right =
         "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
     let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));
@@ -787,6 +878,10 @@ struct Target {
     is_list: bool,
     /// The type that keeps every text, when Postgres can shorten one for this type.
     unlimited: Option<&'static str>,
+    /// The type that keeps every number as it is, when this type is made of numbers.
+    unrounded: Option<&'static str>,
+    /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
+    required: bool,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
 }
@@ -817,7 +912,7 @@ impl Target {
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
         Ok(Some(match (value, self.list) {
-            (Value::Null, _) => return Ok(None),
+            (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
                 let mut out = String::new();
                 self.array(&list, delimiter, 1, &mut out)?;
@@ -837,7 +932,7 @@ impl Target {
             Value::Text(text) if self.json => serde_json::json!(text).to_string(),
             Value::Text(text) | Value::Number(text) | Value::Json(text) => text,
             Value::Bool(value) => value.to_string(),
-            Value::Null => "NULL".to_owned(),
+            Value::Null | Value::Missing => "NULL".to_owned(),
         }
     }
 
@@ -892,6 +987,9 @@ struct Rows {
     targets: Vec<Target>,
     /// Whether all names come before the first row.
     header: bool,
+    /// Whether each JSON object must have all names, because updating would clear the column of a
+    /// missing one. A CSV file has a name for every row or for none.
+    complete: bool,
     seen: HashSet<String>,
     /// How many names of the file were looked at.
     known: usize,
@@ -899,9 +997,16 @@ struct Rows {
     unexpected: Vec<(usize, Unexpected)>,
     read: u64,
     problems: Problems,
+    /// How many mistakes the check of the values lists.
+    limit: usize,
 }
 
 impl Rows {
+    /// How many rows are in the temporary table, once the invalid ones are gone.
+    fn valid(&self) -> u64 {
+        self.read - self.problems.rows
+    }
+
     fn add(&mut self, names: &[String], row: Row, lines: &mut Lines) {
         self.learn(names);
         let Row { number, line, values } = row;
@@ -914,7 +1019,14 @@ impl Rows {
         for (n, target) in (1..).zip(&self.targets) {
             // Nothing else needs the value.
             let value = target.place.and_then(|place| values.get_mut(place));
-            let value = value.map_or(Value::Null, |value| mem::replace(value, Value::Null));
+            let value = value.map_or(Value::Missing, |value| mem::replace(value, Value::Null));
+            if self.complete && value == Value::Missing {
+                let message = format!(
+                    "The row has no \"{}\", and updating would clear it. Write null to do that.",
+                    shorten(&target.from)
+                );
+                return self.problems.add(number, line, Some(&target.from), &message);
+            }
             match target.text(value) {
                 // A name that is left out is NULL.
                 Ok(None) => {}
@@ -926,7 +1038,8 @@ impl Rows {
         }
         lines.add(number, line, texts);
         for (place, unexpected) in &mut self.unexpected {
-            let has_value = values.get(*place).is_some_and(|value| *value != Value::Null);
+            let value = values.get(*place).unwrap_or(&Value::Missing);
+            let has_value = !matches!(value, Value::Null | Value::Missing);
             unexpected.rows += u64::from(has_value);
         }
     }
@@ -952,8 +1065,8 @@ impl Rows {
         }
     }
 
-    fn unexpected(self) -> Vec<Unexpected> {
-        self.unexpected.into_iter().map(|(_, unexpected)| unexpected).collect()
+    fn unexpected(&mut self) -> Vec<Unexpected> {
+        mem::take(&mut self.unexpected).into_iter().map(|(_, unexpected)| unexpected).collect()
     }
 }
 

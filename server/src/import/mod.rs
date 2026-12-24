@@ -62,6 +62,8 @@ impl Default for Csv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Null,
+    /// The JSON object does not have the name.
+    Missing,
     Text(String),
     /// A JSON number, as it was written.
     Number(String),
@@ -77,7 +79,7 @@ pub struct Row {
     /// The line of the file where the row starts, from 1.
     pub line: u64,
     /// In the order of `Reader::columns`, or why the row is invalid. JSON rows end at the
-    /// last column known when they were read.
+    /// last column known when they were read, and the later ones are missing.
     pub values: Result<Vec<Value>, String>,
 }
 

@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/connections/{id}/catalog/schema", get(catalog::schema))
         .route("/connections/{id}/catalog/statement", get(catalog::statement))
         .route("/connections/{id}/catalog/diagram", get(catalog::diagram))
+        .route("/connections/{id}/imports/target", get(imports::target))
         .route("/connections/{id}/imports/preview", post(imports::preview))
         .route("/connections/{id}/imports", post(imports::begin))
         .route(

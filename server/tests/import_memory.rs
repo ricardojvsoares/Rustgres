@@ -3,13 +3,15 @@
 
 mod common;
 
-use common::both;
-use rustgres::pg::import::{Import, Request};
+use common::{TestDb, both};
+use rustgres::pg::import::{Import, Outcome, Request};
 use serde_json::json;
 use tokio::sync::Mutex;
 
 const MB: usize = 1024 * 1024;
 const PART: usize = 8 * MB;
+/// Enough to see whether each row takes some.
+const ROWS: u64 = 200_000;
 
 /// Both versions run in this process, so they take turns.
 static TURN: Mutex<()> = Mutex::const_new(());
@@ -21,12 +23,36 @@ fn memory(name: &str) -> usize {
     line.trim_start_matches(':').trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
 }
 
+/// Imports a file, and tells how many bytes that took.
+async fn taken(db: &TestDb, request: serde_json::Value, file: &str) -> (usize, Outcome) {
+    let request: Request = serde_json::from_value(request).unwrap();
+    let import = Import::begin(&db.config, request).await.unwrap();
+    // Starts the highest value again.
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = memory("VmRSS");
+    let mut parts = 0;
+    for part in file.as_bytes().chunks(PART) {
+        import.part(parts, part).await.unwrap();
+        parts += 1;
+    }
+    let outcome = import.finish(parts).await.unwrap();
+    let taken = memory("VmHWM").saturating_sub(before);
+    (taken, outcome)
+}
+
 #[tokio::test]
 async fn an_import_takes_little_memory() {
     both(|db| async move {
         let _turn = TURN.lock().await;
         let client = db.client().await;
-        client.batch_execute("create table t(a text, docs jsonb[])").await.unwrap();
+        client
+            .batch_execute(
+                "create table t(a text, docs jsonb[]);
+                 create table k(id int primary key, a text);
+                 insert into k select n, 'old' from generate_series(1, 100000) n",
+            )
+            .await
+            .unwrap();
         // The first takes many times more space on the way than in the file.
         let short = "{\"a\":1}\n".repeat(PART / 8 * 2);
         let long = format!("{{\"a\":\"{}\"}}\n", "x".repeat(15 * MB));
@@ -46,20 +72,25 @@ async fn an_import_takes_little_memory() {
                 "schema": "public", "table": "t", "format": { "type": "jsonl" },
                 "columns": [{ "from": column, "to": column }], "seen": [column],
             });
-            let request: Request = serde_json::from_value(request).unwrap();
-            let import = Import::begin(&db.config, request).await.unwrap();
-            // Starts the highest value again.
-            std::fs::write("/proc/self/clear_refs", "5").unwrap();
-            let before = memory("VmRSS");
-            let mut parts = 0;
-            for part in file.as_bytes().chunks(PART) {
-                import.part(parts, part).await.unwrap();
-                parts += 1;
-            }
-            let outcome = import.finish(parts).await.unwrap();
+            let (taken, outcome) = taken(&db, request, &file).await;
             assert_eq!(outcome.inserted, rows as u64);
-            let taken = memory("VmHWM").saturating_sub(before);
             assert!(taken < limit, "{name} took {} MB", taken / MB);
+        }
+
+        // Postgres does this work, however many rows there are. The second time it has them all.
+        let many: String = (1..=ROWS).map(|n| format!("{{\"id\":{n},\"a\":\"x\"}}\n")).collect();
+        for existing in [
+            json!({ "rows": "replace" }),
+            json!({ "rows": "match", "key": ["id"], "update": true }),
+        ] {
+            let request = json!({
+                "schema": "public", "table": "k", "format": { "type": "jsonl" },
+                "columns": [{ "from": "id", "to": "id" }, { "from": "a", "to": "a" }],
+                "seen": ["id", "a"], "existing": existing,
+            });
+            let (taken, outcome) = taken(&db, request, &many).await;
+            assert_eq!(outcome.inserted + outcome.updated, ROWS);
+            assert!(taken < 4 * MB, "{existing} took {} MB", taken / MB);
         }
     })
     .await;

@@ -73,6 +73,8 @@ async fn a_file_is_imported_over_http() {
                 { "row": 2, "line": 3, "values": ["2", null], "error": null },
             ],
             "broken": null,
+            "warnings": [],
+            "reason": null,
             "delimiter": ";",
         });
         assert_eq!(preview, expected);
@@ -90,7 +92,11 @@ async fn a_file_is_imported_over_http() {
         assert_eq!(part(&app, &import, 1, ";three\n").await.ok().json(), json!({ "rows": 3 }));
         assert_eq!(count(&db).await, 0);
         let done = finish(&app, &import, 2).await.ok().json();
-        assert_eq!(done, json!({ "read": 3, "inserted": 3, "unexpected": [] }));
+        let expected = json!({
+            "read": 3, "inserted": 3, "updated": 0, "kept": 0, "deleted": 0,
+            "invalid": { "rows": 0, "first": [] }, "unexpected": [],
+        });
+        assert_eq!(done, expected);
         assert_eq!(count(&db).await, 3);
 
         // It cannot be undone any more, however often one asks.
@@ -415,6 +421,51 @@ async fn an_import_ends_with_its_connection() {
     .await;
 }
 
+/// Nothing may be half replaced or half updated.
+#[tokio::test]
+async fn deleting_the_connection_keeps_the_old_rows() {
+    both(|db| async move {
+        let client = db.client().await;
+        let slow = SLOW.replace("a int", "a int primary key, b text")
+            + "create trigger later before update on t for each row execute function slow();
+               insert into t values (1, 'old'), (2, 'old')";
+        client.batch_execute(&slow).await.unwrap();
+        let by_key = |update| json!({ "rows": "match", "key": ["a"], "update": update });
+        for existing in [json!({ "rows": "replace" }), by_key(true), by_key(false)] {
+            // One waits for a lock, and one writes.
+            for step in ["LOCK TABLE", "INSERT INTO"] {
+                if step == "LOCK TABLE" && existing["rows"] != "replace" {
+                    continue;
+                }
+                let (app, id) = connected(&db).await;
+                let mut wanted = request("t", &["a", "b"]);
+                wanted["existing"] = existing.clone();
+                let import = begin(&app, &id, wanted).await;
+                part(&app, &import, 0, "a,b\n1,new\n3,new\n4,new\n").await.ok();
+                let writer = db.client().await;
+                if step == "LOCK TABLE" {
+                    let hold = "begin; lock table t in row exclusive mode";
+                    writer.batch_execute(hold).await.unwrap();
+                }
+                let (finished, deleted) = tokio::join!(finish(&app, &import, 1), async {
+                    until(&client, &running(step)).await;
+                    app.delete(&format!("/api/connections/{id}")).await
+                });
+                assert_eq!(deleted.status, 204);
+                let error = failed(&finished, 422, "postgres");
+                assert_eq!(error["error"]["pg"]["kind"], "cancelled", "{existing} {step}");
+                until(&client, NO_CONNECTION).await;
+                writer.batch_execute("rollback").await.unwrap();
+                failed(&finish(&app, &import, 1).await, 410, "import_ended");
+                let rows = client.query("select b from t order by a", &[]).await.unwrap();
+                let rows: Vec<&str> = rows.iter().map(|row| row.get(0)).collect();
+                assert_eq!(rows, ["old", "old"], "{existing} {step}");
+            }
+        }
+    })
+    .await;
+}
+
 /// The connection can be deleted or changed before anybody knows the id of the import.
 #[tokio::test]
 async fn an_import_does_not_begin_on_a_connection_that_is_gone() {
@@ -485,6 +536,41 @@ async fn an_uncertain_end_stays_uncertain() {
         for _ in 0..2 {
             let again = finish(&app, &import, 1).await;
             assert_eq!((again.status, again.json()), (first.status, first.json()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn repeated_keys_are_listed_over_http() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(id int primary key, a text)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        for (file, message, rows) in [
+            ("id,a\n1,x\n1,y\n", "1 row repeats a key, so nothing was imported.", vec![(2, 3)]),
+            (
+                "id,a\n1,x\n1,y\n01,z\n",
+                "2 rows repeat a key, so nothing was imported.",
+                vec![(2, 3), (3, 4)],
+            ),
+        ] {
+            let mut request = request("t", &["id", "a"]);
+            request["existing"] = json!({ "rows": "match", "key": ["id"], "update": true });
+            let import = begin(&app, &id, request).await;
+            part(&app, &import, 0, file).await.ok();
+            let answer = finish(&app, &import, 1).await;
+            let answer = failed(&answer, 422, "repeated_keys");
+            assert_eq!(answer["error"]["message"], message);
+            let first: Vec<Value> = rows
+                .iter()
+                .map(|(row, line)| {
+                    let message = "The same key is in line 2.";
+                    json!({ "row": row, "line": line, "column": "id", "message": message })
+                })
+                .collect();
+            assert_eq!(answer["problems"], json!({ "rows": rows.len(), "first": first }));
+            assert_eq!(count(&db).await, 0);
         }
     })
     .await;

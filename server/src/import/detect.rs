@@ -40,7 +40,7 @@ impl Detector {
             return;
         }
         let found = match value {
-            Value::Null => return,
+            Value::Null | Value::Missing => return,
             Value::Bool(_) => Some(Kind::Boolean),
             Value::Number(text) => number(text),
             Value::Json(text) => json(text),
