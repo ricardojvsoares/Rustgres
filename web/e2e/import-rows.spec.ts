@@ -197,3 +197,15 @@ test("the table is opened with its new rows", async ({ workspace: page, backend 
   await button(page, "Open table").click();
   await expect(cell(page, "new")).toBeVisible();
 });
+
+test("the screen fits a narrow window, with the button for the next step on top", async ({ workspace: page, backend }) => {
+  await start(page, backend, PEOPLE, {
+    warnings: [{ row: 1, column: "price", kind: "changed", message: "Will be rounded to 12.35." }],
+  });
+  await page.setViewportSize({ width: 420, height: 800 });
+  await give(page, "people.csv", "id,name,price\n1,Ann,12.345\n");
+  await expect(rows(page)).toContainText("Will be rounded to 12.35.");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(420);
+  const top = async (name: string) => (await screen(page).getByRole(name === "File" ? "group" : "button", { name, exact: true }).boundingBox())!.y;
+  expect(await top("Review import")).toBeLessThan(await top("File"));
+});

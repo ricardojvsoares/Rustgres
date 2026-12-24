@@ -16,7 +16,7 @@
         <tr>
           <td class="number">{number(problem.row)}</td>
           <td class="number">{number(problem.line)}</td>
-          <td class="name">{#if problem.column === null}<span class="muted">whole row</span>{:else}{problem.column}{/if}</td>
+          <td class={["name", { muted: problem.column === null }]}>{problem.column ?? "whole row"}</td>
           <td class="what">{problem.message}</td>
         </tr>
       {/each}
@@ -32,5 +32,6 @@
   tr:first-child td { border-top: 0; }
   .number { width: 1%; text-align: right; }
   .name { width: 1%; min-width: 90px; max-width: 220px; overflow-wrap: anywhere; font-family: var(--mono); }
+  .name.muted { font-family: inherit; }
   .what { overflow-wrap: anywhere; }
 </style>

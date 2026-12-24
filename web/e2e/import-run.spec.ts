@@ -221,6 +221,8 @@ test("cancelling while Postgres writes stops it", async ({ workspace: page, back
   await begin(page, "people.csv", TWO);
   await expect(writing(page)).toBeVisible();
   await sleeping(backend);
+  // Nobody can say how far Postgres is, so it must not be told as 0%.
+  await expect(progress(page)).not.toHaveAttribute("value");
   await page.keyboard.press("Escape");
   await expect(ended(page, "The import was cancelled")).toBeVisible();
   await expect.poll(() => openImports(backend)).toBe(0);

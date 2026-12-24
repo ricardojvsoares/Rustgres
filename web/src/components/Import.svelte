@@ -120,7 +120,8 @@
       <div class="progress">
         <h2>{cancelling ? "Cancelling…" : now.saving ? "Postgres is checking and writing the rows…" : "Sending the file…"}</h2>
         <p class="muted">{screen.file!.name} into {place}</p>
-        <progress aria-label="Import" max="100" value={now.saving ? undefined : share(now)}></progress>
+        <!-- Two elements, because Svelte makes a missing value 0. -->
+        {#if now.saving}<progress aria-label="Import"></progress>{:else}<progress aria-label="Import" max="100" value={share(now)}></progress>{/if}
         <p class="numeric">
           {fileSize(now.read)} of {fileSize(screen.file!.size)} · {rowCount(now.rows)} read
         </p>
@@ -250,15 +251,16 @@
               <label class="choice">
                 <input type="radio" name="{uid}-existing" checked={screen.existing === value} disabled={byKey && !screen.target?.keys.length} onchange={() => (screen.existing = value)} />{label}
               </label>
+              {#if byKey && screen.existing === value && screen.target}
+                <label class="key">Key
+                  <select bind:value={screen.key}>
+                    {#each screen.target.keys as key (key.name)}<option value={key.name}>{key.columns.join(", ")}{key.primary ? " (primary key)" : ""}</option>{/each}
+                  </select>
+                </label>
+              {/if}
             {/each}
             {#if screen.target && !screen.target.keys.length}
               <p class="muted">Rows can be matched only in a table with a primary key or a unique constraint.</p>
-            {:else if screen.matches}
-              <label class="key">Key
-                <select bind:value={screen.key}>
-                  {#each screen.target!.keys as key (key.name)}<option value={key.name}>{key.columns.join(", ")}{key.primary ? " (primary key)" : ""}</option>{/each}
-                </select>
-              </label>
             {/if}
           </div>
           <label class="choice">
@@ -349,12 +351,11 @@
 {/snippet}
 
 <style>
-  .import { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; background: var(--bg); }
-  .import > .scroll:only-of-type { grid-row: 1 / -1; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 12px 20px; border-bottom: 1px solid var(--border); }
+  .import { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
+  header { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 12px 20px; border-bottom: 1px solid var(--border); }
   h2 { flex: 1 1 auto; overflow-wrap: anywhere; }
   h2:focus { outline: none; }
-  .scroll { min-width: 0; padding: 16px 20px; overflow: auto; }
+  .scroll { flex: 1; min-width: 0; min-height: 0; padding: 16px 20px; overflow: auto; }
   .scroll > :global(* + *) { margin-top: 12px; }
   .page { display: flex; flex-direction: column; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; }
@@ -378,7 +379,7 @@
   .one { flex: none; width: 44px !important; text-align: center; font-family: var(--mono); }
   .existing { display: grid; gap: 2px; margin: 14px 0 10px; }
   .title { margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
-  .key { max-width: 320px; margin: 6px 0 0 23px; }
+  .key { max-width: 320px; margin: 2px 0 8px 23px; }
   p:has(> :global(svg)) { display: flex; gap: 8px; }
   p > :global(svg) { flex: none; margin-top: 2px; }
   .warning { color: var(--warning-text); }
@@ -390,11 +391,18 @@
   .notes:empty { display: none; }
   .small { min-height: 24px; padding: 0 8px; font-size: 12px; }
   summary { cursor: pointer; }
-  .list { height: 160px; margin-top: 8px; }
+  .list { display: flex; max-height: 160px; margin-top: 8px; }
+  .list > :global(*) { flex: 1; }
   .preview { flex: 1 0 260px; min-width: 0; min-height: 0; height: 260px; }
   pre { margin: 0; padding: 12px 14px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .progress { display: grid; gap: 10px; width: min(520px, 100%); margin: 8vh auto 0; }
-  progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  progress { width: 100%; height: 6px; appearance: none; overflow: hidden; border: 0; border-radius: 3px; background: var(--raised); }
+  progress::-webkit-progress-bar { background: none; }
+  progress::-webkit-progress-value { background: var(--accent); }
+  progress::-moz-progress-bar { background: var(--accent); }
+  /* Everything was sent, and nobody can say how long the rest takes. */
+  progress:indeterminate { background: var(--accent); animation: wait 1.8s ease-in-out infinite; }
+  @keyframes wait { 50% { opacity: 0.4; } }
   .buttons { display: flex; gap: 8px; }
   ul { margin: 0; padding: 0; list-style: none; font-size: 16px; font-weight: 500; line-height: 26px; }
 </style>

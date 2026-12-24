@@ -102,12 +102,13 @@
 </div>
 
 <style>
-  .scroll { min-width: 0; height: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+  /* What only screen readers read has a position, and would otherwise widen the page. */
+  .scroll { position: relative; min-width: 0; height: 100%; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
   .scroll[aria-busy="true"] tbody { opacity: 0.6; }
   table { border-collapse: separate; border-spacing: 0; table-layout: fixed; }
   thead th, thead td { position: sticky; top: 0; z-index: 1; padding: 8px 8px 8px 10px; border-bottom: 1px solid var(--border); background: var(--surface); text-align: left; vertical-align: top; }
   .name { display: block; overflow: hidden; margin-bottom: 6px; font: 600 12px/18px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
-  select { min-height: 26px !important; padding: 2px 4px !important; font-size: 12px; text-overflow: ellipsis; }
+  select { min-height: 26px !important; padding: 2px 4px !important; font-size: 12px; font-weight: 400; text-overflow: ellipsis; }
   .out .name, thead .out select { color: var(--muted); }
   .row { left: 0; width: 52px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; font-weight: 400; text-align: right !important; }
   thead .row { z-index: 2; padding-top: 10px; }
