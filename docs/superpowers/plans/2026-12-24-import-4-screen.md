@@ -10,6 +10,11 @@
 
 **Spec:** [2026-12-23-import-design.md](../specs/2026-12-23-import-design.md)
 
+> **Before this is merged:** step 3 has to be on the server. Without it the server ignores what the
+> user chose for existing and for invalid rows, so "Delete them all first" would only add rows.
+> `import-rows.spec.ts` and the import part of `a11y.spec.ts` were run with pretended answers only.
+> They notice by themselves when the server has step 3, and must then be run again.
+
 ## Global constraints
 
 - No new dependency. Only the entry points are in the first page load, which stays below 300 KB.
@@ -154,14 +159,17 @@ export class Transfer {
 
 ## Task 4: during and after
 
-**State on 2026-12-24:** the code is written, but no browser test exists. That includes cancelling, closing a tab or the page, logging out, lost answers, the 50 MB file and reloading table tabs.
+**State on 2026-12-24:** done, in `import-run.spec.ts`, against the server as it is. The code was there first, so it was broken on purpose afterwards to see that the tests notice.
 
-- [ ] Write the tests, see them fail, implement, commit.
+- [x] Write the tests, implement, break the code, commit.
 
 | Test | What it proves |
 |---|---|
 | `a file of 50 MB arrives completely` | count and sum in the database; memory of the page stays bounded |
-| `a lost answer to a part` | count in the database |
+| `a lost part and a lost answer` | count in the database; how often each part was sent |
+| `without any answer` | it waits and goes on when the user wants; nothing is claimed while the end is not known |
+| `an end that nobody knows` | neither a success nor a failure |
+| `many invalid rows` | 1,501 of them, the first 1,000 listed, reached with the keyboard |
 | `cancel while reading and while Postgres writes` | nothing written; no connection left; too late: the rows are there and it says so |
 | `closing the tab, logging out and closing the page` | asks; undone on the server |
 | `a constraint and a lost connection` | the message of Postgres; "may be in the table or not" |
@@ -170,29 +178,33 @@ export class Transfer {
 
 ## Task 5: dropping files
 
-**State on 2026-12-24:** the code is written (`lib/files.ts`) and was never tried. No test exists.
+**State on 2026-12-24:** done, in `import-drop.spec.ts`, with drags that the browser itself handles. Only the moment in which a drag leaves the window is a made-up event, because the test protocol cannot do that.
 
-- [ ] Write the tests, see them fail, implement, commit.
+- [x] Write the tests, implement, break the code, commit.
 
 | Test | What it proves |
 |---|---|
 | `a file dropped on a table opens the import` | with a real drag of the browser |
 | `a file dropped elsewhere is refused` | sidebar, connection screen, dialog: the page stays |
 | `the editor still takes a dropped file` | as before |
+| `only one file is taken` | several files and a folder are refused in words; a dragged text does nothing |
+| `a file dropped while an import runs` | the running one is not disturbed |
 
 ## Task 6: what needs step 3
 
-**State on 2026-12-24:** the choices, the requests and the warnings are written by the contract and were never tried. `import-rows.spec.ts` does not exist. In the note above the preview, rows of the wrong length are not counted yet.
+**State on 2026-12-24:** the tests exist and pass with pretended answers. **They must be run again against the real server**, also because the words of its messages may differ. The test `the table is opened with its new rows` is skipped until then, and `a preview without warnings says why` can only be tried with pretended answers.
 
 In a file of its own, `import-rows.spec.ts`. It asks the server whether it knows `…/imports/target`. If not, the page gets answers written by the contract; if so, the same tests run against the server and also look into the database.
 
-- [ ] Write the tests, see them fail, implement, commit: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
+- [x] Write the tests with pretended answers, commit.
+- [ ] Run them against a server with step 3, and correct what differs: replacing with a confirmation that names the table; updating and keeping rows with the same key; a key that is not complete; skipping invalid rows, and the list; repeated keys; warnings of both kinds; a preview without warnings and its reason; 1,000 problems.
 
 ## Task 7: finish
 
-**State on 2026-12-24:** only the first page load was measured: 181.0 KB of script, style and page before, 181.8 KB after, without fonts. Nobody has looked at the screen yet. Accessibility, screenshots and documents are open.
+**State on 2026-12-24:** done, except `scripts/budgets.mjs` as a whole. The first page load was measured from the compressed files.
 
-- [ ] Extend `a11y.spec.ts`: choices with warnings, review, progress, result, invalid rows.
-- [ ] Look at the screen in both themes, wide and narrow, and correct it.
-- [ ] Measure the first page load before and after, with `scripts/budgets.mjs`.
-- [ ] Update `docs/ARCHITECTURE.md` and the roadmap.
+- [x] Extend `a11y.spec.ts`: choices with warnings, review, progress, result, invalid rows.
+- [x] Look at the screen in both themes, wide and narrow, and correct it.
+- [x] Measure the first page load before and after.
+- [ ] Run `scripts/budgets.mjs`.
+- [x] Update `docs/ARCHITECTURE.md` and the roadmap.
