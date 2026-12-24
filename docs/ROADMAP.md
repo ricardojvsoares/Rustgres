@@ -23,7 +23,7 @@ Blocked. Each pull request updates its own row.
 
 | Feature | Priority | Branches | PR | Status | Depends on | Remaining |
 |---|---|---|---|---|---|---|
-| 1.1 [Import CSV, JSON and JSONL](superpowers/specs/2026-12-23-import-design.md) | Critical | `feature/import-csv-json-1-parser` to `-5-new-table` | [#11](https://github.com/ricardojvsoares/Rustgres/pull/11) | In progress | | Screen, new table |
+| 1.1 [Import CSV, JSON and JSONL](superpowers/specs/2026-12-23-import-design.md) | Critical | `feature/import-csv-json-1-parser` to `-5-new-table` | [#11](https://github.com/ricardojvsoares/Rustgres/pull/11) | In progress | | New table |
 | 1.2 Data grid: paste, fill, undo and redo, columns, value editors | Critical | `refactor/grid-modules`, then `feature/data-grid-…` | | Planned | Grid copy fix | Design, all |
 | 1.3 SSH tunnels | High | `feature/ssh-tunnels-…` | | Planned | Stored data fix | Design, all |
 | 1.4 More export formats | Medium | `feature/export-formats-…` | | Planned | | Design, all |

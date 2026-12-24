@@ -9,10 +9,12 @@
     size: number;
     min?: number;
     resized: (size: number) => void;
+    /** Leaves only the second pane, which stays what it is. */
+    alone?: boolean;
     first: Snippet;
     second: Snippet;
   }
-  let { direction, label, size, min = 80, resized, first, second }: Props = $props();
+  let { direction, label, size, min = 80, resized, alone = false, first, second }: Props = $props();
 
   let box: HTMLDivElement;
   const row = $derived(direction === "row");
@@ -38,23 +40,25 @@
   }
 </script>
 
-<div class={["split", direction]} bind:this={box} style:--size={track} style:--min="{min}px">
-  <div class="pane">{@render first()}</div>
-  <!-- A focusable separator is the standard control for resizing panes. -->
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <div
-    role="separator"
-    tabindex="0"
-    aria-label={label}
-    aria-orientation={row ? "vertical" : "horizontal"}
-    aria-valuenow={Math.round(size > 1 ? size : size * 100)}
-    onpointerdown={(event) => {
-      event.preventDefault();
-      event.currentTarget.setPointerCapture(event.pointerId);
-    }}
-    onpointermove={drag}
-    onkeydown={nudge}
-  ></div>
+<div class={["split", alone ? "alone" : direction]} bind:this={box} style:--size={track} style:--min="{min}px">
+  {#if !alone}
+    <div class="pane">{@render first()}</div>
+    <!-- A focusable separator is the standard control for resizing panes. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+    <div
+      role="separator"
+      tabindex="0"
+      aria-label={label}
+      aria-orientation={row ? "vertical" : "horizontal"}
+      aria-valuenow={Math.round(size > 1 ? size : size * 100)}
+      onpointerdown={(event) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onpointermove={drag}
+      onkeydown={nudge}
+    ></div>
+  {/if}
   <div class="pane">{@render second()}</div>
 </div>
 
@@ -62,6 +66,7 @@
   .split { display: grid; height: 100%; min-width: 0; min-height: 0; }
   .row { grid-template-columns: clamp(var(--min), var(--size), 100% - var(--min)) 1px minmax(0, 1fr); }
   .column { grid-template-rows: clamp(var(--min), var(--size), 100% - var(--min)) 1px minmax(0, 1fr); }
+  .alone { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
   .pane { min-width: 0; min-height: 0; overflow: hidden; }
   [role="separator"] { position: relative; z-index: 1; background: var(--border); touch-action: none; }
   /* A wider area than the line is easier to grab. */

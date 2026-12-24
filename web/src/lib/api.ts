@@ -64,6 +64,10 @@ export class ApiFail extends Error {
   }
 }
 
+/** An answer without the words of Rustgres: it broke off, or something in between answered, such as a proxy. */
+export const wordless = (status: number) =>
+  new ApiFail(status, "unknown", "The answer of Rustgres broke off, or something else answered in its place.");
+
 let onLoggedOut = () => {};
 
 /** Called when the server no longer accepts this browser's login. */
@@ -71,6 +75,7 @@ export function whenLoggedOut(action: () => void) {
   onLoggedOut = action;
 }
 
+/** Sends a text as it is, and anything else as JSON. */
 export async function request(
   method: string,
   path: string,
@@ -81,8 +86,8 @@ export async function request(
   try {
     response = await fetch(`/api${path}`, {
       method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? null : JSON.stringify(body),
+      headers: body === undefined || typeof body === "string" ? {} : { "content-type": "application/json" },
+      body: body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body),
       ...options,
     });
   } catch (e) {
@@ -95,16 +100,22 @@ export async function request(
   if (error?.code === "login_required") onLoggedOut();
   throw new ApiFail(
     response.status,
-    error?.code ?? "unknown",
+    typeof error?.code === "string" ? error.code : "unknown",
     error?.message ?? `The request failed (${response.status}).`,
     error?.pg ?? null,
     parsed,
   );
 }
 
-export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
-  const text = await (await request(method, path, body)).text();
-  return (text ? JSON.parse(text) : undefined) as T;
+export async function api<T = void>(method: string, path: string, body?: unknown, options: { signal?: AbortSignal } = {}): Promise<T> {
+  const response = await request(method, path, body, options);
+  try {
+    const text = await response.text();
+    return (text ? JSON.parse(text) : undefined) as T;
+  } catch (e) {
+    if (options.signal?.aborted) throw e;
+    throw wordless(response.status);
+  }
 }
 
 /** Reads a streamed reply, one JSON value per line, as it arrives. */

@@ -53,9 +53,9 @@ While building this, three things turned out otherwise:
 
 | Route | Body | Answer |
 |---|---|---|
-| `GET /connections/{id}/imports/target?schema=…&table=…` | none | `{ columns: [{ name, typeName, writable, required }], keys: [{ name, primary, columns }], reason, affects: [{ schema, table, action }] }`. `required`: every new row needs a value for it, because nothing else can fill it. `reason`: why nothing can be imported here, or null. `affects`: the other tables whose rows change when this one is replaced, by `delete`, `setNull` or `setDefault` |
+| `GET /connections/{id}/imports/target?schema=…&table=…` | none | `{ columns: [{ name, typeName, writable, required }], keys: [{ name, primary, columns }], reason }`. `required`: every new row needs a value for it, because nothing else can fill it. `reason`: why nothing can be imported here, or null |
 | `POST /connections/{id}/imports/preview` | as before, and optionally `into: { schema, table, columns: [{ from, to }], existing? }` | as before, and `warnings: [{ row, column, kind, message }]`. `column` is the name in the file. `kind` is `invalid` or `changed` |
-| `POST /connections/{id}/imports` | `Request` | `{ id, sql }`, with all statements |
+| `POST /connections/{id}/imports` | `Request` | `{ id, sql, affects: [{ schema, table, action }] }`. `sql` holds all statements. `affects`: the other tables whose rows change through foreign keys when this one is replaced, by `delete`, `setNull` or `setDefault`. Empty for the other strategies. It is the list that `finish` compares with, and no other answer has it, so that the user agrees to what is compared |
 | `POST /imports/{import}/finish` | `{ parts }` | `Outcome`; 422 `invalid_rows` with `problems`; 422 `repeated_keys` with `problems` |
 
 In JSON, `existing` is `{ "rows": "keep" }`, `{ "rows": "replace" }` or `{ "rows": "match", "key": ["id"], "update": true }`.

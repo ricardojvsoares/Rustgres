@@ -1,5 +1,6 @@
 <script lang="ts">
   import { currentConnection, report } from "../lib/app.svelte";
+  import { takesFiles } from "../lib/files";
   import type { IconName } from "../lib/icons";
   import { openMenu } from "../lib/menu.svelte";
   import { tabs, type Tab } from "../lib/tabs.svelte";
@@ -7,7 +8,7 @@
 
   const color = $derived(currentConnection()?.color ?? "");
 
-  const VIEWS = { history: "history", statistics: "chart", diagram: "diagram" } as const;
+  const VIEWS = { history: "history", statistics: "chart", diagram: "diagram", import: "upload" } as const;
   const icon = (tab: Tab): IconName =>
     tab.view ? VIEWS[tab.view.kind] : tab.object ? (tab.object.kind.includes("view") ? "view" : tab.table ? "table" : "info") : "code";
 
@@ -44,7 +45,7 @@
     {#each tabs.visible as tab (tab.id)}
       <!-- The keyboard has commands for closing and opening again. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <span class={["tab", { active: tab === tabs.active }]} oncontextmenu={(event) => actions(event, tab)}>
+      <span class={["tab", { active: tab === tabs.active }]} data-takes-files={takesFiles(tab)} oncontextmenu={(event) => actions(event, tab)}>
         <button
           id="tab-{tab.id}"
           role="tab"
@@ -56,7 +57,7 @@
         >
           <Icon name={icon(tab)} />
           <span class="title">{tab.title}</span>
-          {#if tab.running}<span class="running" title="Running"></span>{/if}
+          {#if tab.running || tab.importing?.busy}<span class="running" title="Running"></span>{/if}
         </button>
         <button class="icon" aria-label="Close {tab.title}" onclick={() => report(tabs.close(tab))}>
           <Icon name="close" />

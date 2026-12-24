@@ -1,13 +1,29 @@
 import { flushSync } from "svelte";
 
 /**
+ * Keeps a key that is held down from acting on whatever has the focus now, until a key is pressed
+ * anew. It was meant for what had the focus before.
+ */
+function ignoreHeldKey() {
+  const stop = (event: KeyboardEvent) => {
+    if (!event.repeat) return removeEventListener("keydown", stop, true);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  addEventListener("keydown", stop, true);
+}
+
+/**
  * Closes a dialog so that the page knows at once.
  *
  * The browser hides a dialog first and sends its close event later. Keys can come in between, and
  * would act as if the dialog were still open. `closed` runs once, whatever closed the dialog.
+ *
+ * Call it before the dialog is shown: a key that opened it must not choose anything in it.
  */
 export function closing(dialog: () => HTMLDialogElement | undefined, closed: () => void) {
   let told = false;
+  ignoreHeldKey();
   const tell = () => {
     if (told) return;
     told = true;
@@ -16,6 +32,7 @@ export function closing(dialog: () => HTMLDialogElement | undefined, closed: () 
   const close = () => {
     // This also puts the focus back, which nothing can do while the dialog is open.
     dialog()?.close();
+    ignoreHeldKey();
     tell();
     // Take the dialog off the page, so that the next one starts afresh.
     flushSync();

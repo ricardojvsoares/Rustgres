@@ -39,15 +39,23 @@ export function explain(analyze: boolean) {
 
 export async function deleteConnection(connection: Connection | undefined = currentConnection()) {
   if (!connection) return;
+  const running = tabs.list.flatMap(({ connectionId, importing }) => (connectionId === connection.id && importing?.busy ? [importing.into] : []));
   const sure = await ask({
     title: `Delete ${connection.name}?`,
-    text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched.",
+    text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched."
+      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : ""),
     confirm: "Delete connection",
   });
   if (!sure) return;
   await api("DELETE", `/connections/${connection.id}`);
   tabs.forget(connection.id);
   await refreshConnections();
+}
+
+/** Into the table on screen, if there is one. */
+function importFile() {
+  const object = tabs.active?.table && tabs.active.object;
+  tabs.openImport(object?.schema ?? (currentConnection()?.defaultSchema || "public"), object);
 }
 
 async function leave() {
@@ -60,7 +68,7 @@ const WORKSPACE: Command[] = [
   { id: "run-all", title: "Run everything", shortcut: "Ctrl+Shift+Enter", within: "editor", enabled: idle, run: () => runAll(query()!) },
   {
     id: "cancel", title: "Stop", shortcut: "Esc", within: "editor",
-    enabled: () => !!(tabs.active?.running || tabs.active?.exporting || tabs.active?.loading), run: () => report(tabs.active!.cancel()),
+    enabled: () => !!tabs.active?.canStop, run: () => report(tabs.active!.cancel()),
   },
   { id: "format", title: "Format SQL", shortcut: "Ctrl+Shift+F", enabled: () => !!query(), run: () => report(format(query()!)) },
   { id: "save-query", title: "Save query…", shortcut: "Ctrl+S", enabled: () => !!query()?.sql.trim(), run: () => report(saved.saveTab(query()!)) },
@@ -75,6 +83,7 @@ const WORKSPACE: Command[] = [
     id: "diagram", title: "Diagram of the default schema", enabled: () => !!app.connectionId,
     run: () => tabs.openView({ kind: "diagram", schema: currentConnection()?.defaultSchema || "public" }),
   },
+  { id: "import", title: "Import a file…", enabled: () => !!app.connectionId, run: importFile },
   { id: "explain", title: "Explain", shortcut: "Alt+E", enabled: idle, run: () => explain(false) },
   { id: "analyze", title: "Explain analyze", shortcut: "Alt+Shift+E", enabled: idle, run: () => explain(true) },
   { id: "commit", title: "Commit", enabled: () => tabs.active?.tx === "open" && !tabs.active.running, run: () => report(tabs.active!.run("commit")) },

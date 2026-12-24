@@ -49,7 +49,27 @@ export interface Refinement {
 }
 
 /** What a tab shows when it holds neither SQL nor an object. */
-export type View = { kind: "history" } | { kind: "statistics"; sql?: string } | { kind: "diagram"; schema: string };
+export type View =
+  | { kind: "history" }
+  | { kind: "statistics"; sql?: string }
+  | { kind: "diagram"; schema: string }
+  /** `object` is the table, once one is chosen. `file` was dropped on it. */
+  | { kind: "import"; schema: string; object?: CatalogObject; file?: File };
+
+/** What the rest of the page needs to know about an import, whose code is loaded only when one is opened. */
+export interface Importing {
+  /** Whether the file is being sent or written. */
+  readonly busy: boolean;
+  /** The name of the table. */
+  readonly into: string;
+  /** Takes a file that was dropped. False while it is busy with another one. */
+  take(file: File): boolean;
+  cancel(): Promise<void>;
+  /** Asks before `action` stops it. */
+  mayLeave(action: string): Promise<boolean>;
+  /** Undoes what is not saved. `closing` when the page goes away, which cannot wait for an answer. */
+  leave(closing?: boolean): Promise<void>;
+}
 
 /** Where the grid was when its tab was left. */
 export interface Place {
@@ -220,6 +240,7 @@ export class Tab {
   /** Set when that object has rows. */
   readonly table?: Table;
   readonly view?: View;
+  importing = $state.raw<Importing>();
   /** Whether a statement changed the schema in a way others cannot see before COMMIT. */
   private schemaChanged = false;
 
@@ -282,6 +303,11 @@ export class Tab {
   /** Whether the tab holds SQL. Other tabs exist only in the browser. */
   get isEditor() {
     return !this.object && !this.view;
+  }
+
+  /** Whether something goes on here that the user can stop. */
+  get canStop() {
+    return this.running || this.exporting || this.loading || !!this.importing?.busy;
   }
 
   /** Whether the server does not have the tab as it is here. */
@@ -542,6 +568,7 @@ export class Tab {
   }
 
   async cancel() {
+    if (this.importing?.busy) return this.importing.cancel();
     if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running || this.waiting) {
@@ -665,11 +692,24 @@ class Tabs {
     const open = this.visible.find((tab) => tab.view && key(tab.view) === key(view));
     if (open && !("sql" in view)) return this.select(open);
     if (open) this.list = this.list.filter((tab) => tab !== open);
-    const title = { history: "History", statistics: "Statistics", diagram: "" }[view.kind];
+    const title = { history: "History", statistics: "Statistics", diagram: "", import: "" }[view.kind];
     this.add(
       new Tab({
         id: crypto.randomUUID(), connectionId: app.connectionId!, sql: "", revision: 0, view,
         title: title || `${(view as { schema: string }).schema} diagram`,
+      }),
+    );
+  }
+
+  /** Shows the import screen. An open one for the same table is used again, unless it is busy with another file. */
+  openImport(schema: string, object?: CatalogObject, file?: File) {
+    const same = ({ view }: Tab) => view?.kind === "import" && view.schema === schema && view.object?.oid === object?.oid;
+    const open = this.visible.find(same);
+    if (open && (!file || open.importing?.take(file))) return this.select(open);
+    this.add(
+      new Tab({
+        id: crypto.randomUUID(), connectionId: app.connectionId!, sql: "", revision: 0,
+        view: { kind: "import", schema, object, file }, title: object ? `Import into ${object.name}` : "Import",
       }),
     );
   }
@@ -687,6 +727,7 @@ class Tabs {
 
   async close(tab: Tab) {
     if (tab.table && !(await tab.table.mayDiscard("Closing the tab"))) return;
+    if (tab.importing && !(await tab.importing.mayLeave("Closing the tab"))) return;
     if (tab.running || tab.tx !== "auto") {
       const sure = await ask({
         title: `Close ${tab.title}?`,
@@ -704,6 +745,7 @@ class Tabs {
     this.list = this.list.filter((other) => other !== tab);
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
+    void tab.importing?.leave();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
@@ -715,7 +757,11 @@ class Tabs {
 
   /** Drops the tabs of a deleted connection. */
   forget(connectionId: string) {
-    for (const tab of this.list) if (tab.connectionId === connectionId) void tab.stopSaving();
+    for (const tab of this.list) {
+      if (tab.connectionId !== connectionId) continue;
+      void tab.stopSaving();
+      void tab.importing?.leave();
+    }
     this.list = this.list.filter((tab) => tab.connectionId !== connectionId);
     this.closed = this.closed.filter((tab) => tab.connectionId !== connectionId);
   }
@@ -724,8 +770,9 @@ class Tabs {
   async leave(): Promise<boolean> {
     for (const tab of this.list) {
       if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return false;
+      if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return false;
     }
-    await Promise.all(this.list.map((tab) => tab.save()));
+    await Promise.all(this.list.flatMap((tab) => [tab.save(), tab.importing?.leave()]));
     this.list = [];
     this.closed = [];
     return true;
@@ -756,10 +803,13 @@ setInterval(() => {
   api("POST", "/ping", { tabIds: tabs.list.map((tab) => tab.id) }).catch(() => {});
 }, PING_INTERVAL);
 
-addEventListener("pagehide", () => tabs.saveAll(true));
+addEventListener("pagehide", () => {
+  tabs.saveAll(true);
+  for (const tab of tabs.list) void tab.importing?.leave(true);
+});
 addEventListener("beforeunload", (event) => {
   // Text is saved while the page closes, if it can be. Changes to rows are not.
-  if (tabs.list.some((tab) => tab.table?.count || tab.atRisk)) event.preventDefault();
+  if (tabs.list.some((tab) => tab.table?.count || tab.atRisk || tab.importing?.busy)) event.preventDefault();
 });
 addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") tabs.saveAll();

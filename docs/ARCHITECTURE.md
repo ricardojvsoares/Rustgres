@@ -86,6 +86,14 @@ what Postgres said, as received.
 - `lib/grid/` holds the grid's arithmetic and its cache of pages, without any
   markup. `Grid.svelte` draws only the visible cells.
 
+**Importing a file.** `lib/import/` reads the file piece by piece, matches its
+columns with those of the table, and sends the parts one after the other.
+`transfer.ts` repeats only what the server recognises as repeated, and when nobody
+can know whether the rows were saved, it says so. `ImportState` belongs to the tab,
+so an import goes on while another tab is shown. The rest of the page knows only
+the interface `Importing`, and downloads the screen when it is opened.
+`lib/files.ts` decides what happens to a file that is dropped on the page.
+
 **A new kind of tab** needs an entry in the `View` type and `openView` in
 `lib/tabs.svelte.ts`, a lazy import in `VIEWS` in `Workspace.svelte`, an icon in
 `TabBar.svelte`, and a command. It is then downloaded only when it is opened.
@@ -104,6 +112,9 @@ what Postgres said, as received.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
 - A saved password goes only to the host and port it was saved for.
+- State that outlives a component must not be created in its scope, because every
+  `$derived` in it stops with the component and keeps its last value. Give it a
+  scope with `$effect.root`, as `ImportState.open` does.
 - Work that must finish cannot live only in a request handler, because the
   handler is dropped when the browser disconnects.
 - Screens that most people do not open every day are loaded on demand, through

@@ -407,7 +407,7 @@ pub(super) struct Plan {
     /// Whether the statements leave the tables alone that inherit from this one.
     only: bool,
     /// The user was told about these. Empty unless the table is replaced.
-    affects: Vec<Affected>,
+    pub(super) affects: Vec<Affected>,
     lock: String,
     delete: String,
     /// Tells whether a row was not deleted.

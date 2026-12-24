@@ -31,7 +31,7 @@
   });
 </script>
 
-<div class="table">
+<div class="table" data-takes-files={tab.id}>
   <div class="bar">
     <div role="tablist" aria-label="View">
       <button role="tab" aria-selected={table.view === "data"} onclick={() => (table.view = "data")}>Data</button>
@@ -66,6 +66,12 @@
       {#if tab.shown && !tab.failure}<ResultActions {tab} result={tab.shown} />{/if}
     {/if}
   </div>
+  {#if table.outdated && table.view === "data"}
+    <p class="outdated" role="status">
+      {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
+      <button onclick={() => report(table.reload())}><Icon name="refresh" />Reload rows</button>
+    </p>
+  {/if}
   <div class="body">
     {#if table.view === "details"}
       <Details connectionId={tab.connectionId} object={table.object} />
@@ -85,8 +91,10 @@
 </div>
 
 <style>
-  .table { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
-  .bar { display: flex; align-items: center; gap: 6px; min-width: 0; height: 44px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+  .table { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .outdated { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--selected); color: var(--on-selected); }
+  .outdated button { color: var(--text); }
+  .bar { display: flex; flex: none; align-items: center; gap: 6px; min-width: 0; height: 44px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
   [role="tablist"] { display: flex; align-self: stretch; }
   [role="tab"] { height: 100%; border: 0; border-radius: 0; background: transparent; color: var(--muted); }
   [role="tab"][aria-selected="true"] { color: var(--text); box-shadow: inset 0 -2px var(--accent); }
@@ -97,6 +105,6 @@
   input { font: 12px var(--mono) !important; }
   .rows { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100%; min-width: 0; }
   .reason { font-size: 12px; }
-  .body { min-width: 0; min-height: 0; }
+  .body { flex: 1; min-width: 0; min-height: 0; }
   .message { padding: 12px 16px; }
 </style>

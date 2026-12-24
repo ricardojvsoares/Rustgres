@@ -24,7 +24,7 @@
   function keys(event: KeyboardEvent) {
     // A dialog takes Escape for itself.
     if ((event.target as Element).closest?.("dialog")) return;
-    if (event.key === "Escape" && !event.defaultPrevented && (tab?.running || tab?.exporting || tab?.loading)) report(tab.cancel());
+    if (event.key === "Escape" && !event.defaultPrevented && tab?.canStop) report(tab.cancel());
   }
 
   /** These are loaded when they are first opened. */
@@ -32,6 +32,7 @@
     history: () => import("./HistoryView.svelte"),
     statistics: () => import("./Statistics.svelte"),
     diagram: () => import("./Diagram.svelte"),
+    import: () => import("./Import.svelte"),
   };
   /** Counts up to load a view once more. */
   let attempt = $state(0);
@@ -41,15 +42,12 @@
 <svelte:window onkeydown={keys} />
 
 <div class="workspace">
-  {#if layout.wide && layout.showTree}
-    <Split direction="row" label="Tree width" size={layout.tree} min={200} resized={(tree) => setLayout({ tree })}>
-      {#snippet first()}<Sidebar />{/snippet}
-      {#snippet second()}{@render work()}{/snippet}
-    </Split>
-  {:else}
-    {@render work()}
-    {#if layout.overlay && !layout.wide}<div class="overlay"><Sidebar /></div>{/if}
-  {/if}
+  <!-- One element with and without the sidebar. Otherwise what is open would start anew when the window becomes narrow. -->
+  <Split direction="row" label="Tree width" size={layout.tree} min={200} resized={(tree) => setLayout({ tree })} alone={!layout.wide || !layout.showTree}>
+    {#snippet first()}<Sidebar />{/snippet}
+    {#snippet second()}{@render work()}{/snippet}
+  </Split>
+  {#if layout.overlay && !layout.wide}<div class="overlay"><Sidebar /></div>{/if}
 </div>
 
 {#snippet work()}

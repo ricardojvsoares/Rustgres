@@ -74,6 +74,7 @@ function objectMenu(object: CatalogObject): MenuEntry[] {
   const entries: MenuEntry[] = [];
   if (rows) entries.push({ label: "View data", icon: "table", run: () => show(object, "data") });
   if (plain) entries.push({ label: "Edit data", icon: "edit", run: () => edit(object) });
+  if (kind === "table") entries.push({ label: "Import a file…", icon: "upload", run: () => tabs.openImport(object.schema, object) });
   entries.push(
     { label: rows ? "View structure" : "View details", icon: "column", run: () => show(object, "details") },
     { label: "Properties", icon: "info", run: () => (app.properties = object) },
@@ -116,6 +117,7 @@ function schemaMenu(name: string): MenuEntry[] {
   return [
     { label: "Refresh", icon: "refresh", run: () => void catalog.refreshSchema(name) },
     { label: "Open diagram", icon: "diagram", run: () => tabs.openView({ kind: "diagram", schema: name }) },
+    { label: "Import a file…", icon: "upload", run: () => tabs.openImport(name) },
     { label: "Properties", icon: "info", run: () => (app.properties = { schema: name }) },
     null,
     { label: "Create table…", icon: "table", run: () => write(subject, "createTable", "new table") },
