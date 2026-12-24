@@ -1,10 +1,10 @@
-# Import, step 5: a new table, on the server
+# Import, step 5: a new table
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Create the table of an import from the names and suggested types of the file, completely or not at all.
 
-**Architecture:** `Request` can say that its table is to be created, with one of the nine suggested types for each column. The rows go through the staging and the check of the steps before. The `CREATE TABLE` runs in `finish`, after the check and before the `INSERT`, in the same transaction. Everything about it is in `pg/import/create.rs`.
+**Architecture:** `Request` can say that its table is to be created, with one of the nine suggested types for each column. The rows go through the staging and the check of the steps before. The `CREATE TABLE` runs in `finish`, after the check and before the `INSERT`, in the same transaction. Everything about it is in `pg/import/create.rs`. On the screen, `ImportState` holds either a table that exists or the draft of a new one. After the import the draft becomes the table that was created.
 
 **Tech stack:** as in step 2. No new dependency.
 
@@ -15,7 +15,7 @@
 - Those of [step 2](2026-12-23-import-2-server.md) and [step 3](2026-12-24-import-3-strategies.md) stay in force.
 - A type is one of nine words and never a text of the user. Only quoted names of the user get into the statement.
 - All columns allow NULL. No key, no default, never `IF NOT EXISTS`.
-- `web/` is not changed. The screen comes after.
+- The tasks 1 to 4 are the server. The tasks 5 to 8 are the screen, and do not change the server.
 
 ## When the table is created
 
@@ -30,6 +30,9 @@ In `finish`, after all values were checked. From the `CREATE TABLE` to the end, 
 - What `begin` calls free or taken is what Postgres calls so (1).
 - A type that was guessed from 100 rows never drops a part of a later value without a word (2).
 - A preview never creates the table and never makes anybody wait (3).
+- A mark in the preview is always about the type that is shown (6).
+- Nothing the user typed or chose is replaced by a guess, by another file or by a failure (5, 6, 7).
+- No sentence speaks of a table that does not exist as if it did (7).
 
 ## Interfaces
 
@@ -77,3 +80,56 @@ pub struct Into { /* as before, and */ #[serde(default)] create: bool }
 ## Task 4: documents
 
 - [ ] Correct the spec where this plan says more, `docs/ARCHITECTURE.md` and row 1.1 of the roadmap. Run the budgets.
+
+## The screen
+
+```ts
+// lib/import/create.ts
+export const KINDS = ["boolean", …, "text"] as const;
+/** What the user decided about a column of the file. The rest is as the file suggests it. */
+export interface Draft { name?: string; kind?: Kind; out?: boolean }
+export function drafted(suggested: { name: string; kind: string }[], drafts: ReadonlyMap<string, Draft>): Drafted[];
+export function nameFrom(file: string): string;
+
+// lib/import/state.svelte.ts
+creating: boolean;            // instead of `object`
+tableName: string;            // typed, or else from the file
+setTable(object?, creating?); setName(name); setDraft(from, change);
+look(): Promise<void>;        // after an end that nobody knows
+
+// lib/import/transfer.ts
+export interface Outcome { /* as before, and */ created?: CatalogObject }
+```
+
+The answer to a preview can carry a `reason` that is not about the table, such as a time limit. So a reason is shown, but it does not lock the review: `begin` refuses what cannot be, with the same words.
+
+Tests of tasks 5 to 7 are in `web/e2e/import-new-table.spec.ts`, on the real server.
+
+## Task 5: choosing a new table
+
+- "New table…" is an entry of the list of tables, above them. The list starts at "Choose a table" as before, also when the schema has none.
+- The field for the name appears with the focus and with its text selected. The text comes from the name of the file until the user types one.
+- "Rows that are there already" is gone, and "Skip invalid rows" stays. Another schema keeps the draft.
+
+- [ ] Tests first, then the code: `a new table is created from the file`, `the name comes from the file until one is typed`, `the list starts at no table`, and unit tests of `nameFrom`.
+
+## Task 6: names and types
+
+- In the head of the preview each column has a field for its name and a list of the nine types, with "Leave out" on top as for a table that exists.
+- Each change asks for the preview again. A warning is shown only when it was found for the type that is chosen now.
+- A line above the preview says how many rows the types were suggested from.
+
+- [ ] Tests first, then the code: `names and types are chosen in the preview`, `a mark is always about the type that is shown`, `what was chosen stays`, `why the table cannot be created is said`, `a new table with very many columns stays usable`, and unit tests of `drafted`.
+
+## Task 7: the review and the end
+
+- The review shows the SQL of the server, and no other question is asked.
+- After a failure because of later values, the end names their columns. Going back puts the focus on the type of the first one, and a line leads to the others until their types are changed.
+- After a success the screen is about the table that exists now. The explorer shows it, "Open table" opens it, and another file is added to it.
+- After an end that nobody knows, "Look for the table" opens the table when it exists, and otherwise says that it does not.
+
+- [ ] Tests first, then the code: `later values that do not fit lead back to their type`, `another file is added to the table that exists now`, `a name that is taken meanwhile`, `an end that nobody knows leads to a look for the table`, `no sentence claims that the new table exists`.
+
+## Task 8: the rest
+
+- [ ] `a11y.spec.ts` in both themes, screenshots at 1280 and 420, `README.md`, the spec, and row 1.1 of the roadmap.
