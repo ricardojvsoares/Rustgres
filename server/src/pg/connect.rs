@@ -84,7 +84,9 @@ impl ConnConfig {
         let ssl_mode = match mode {
             None | Some("allow") => SslMode::Prefer,
             Some("verify-ca") => SslMode::VerifyFull,
-            Some(mode) => SslMode::parse(mode).ok_or(format!("Unknown sslmode {mode}"))?,
+            // Not repeated, because `?sslmode=require;password=…` would show the password.
+            Some(mode) => SslMode::parse(mode)
+                .ok_or("Unknown sslmode. Use disable, prefer, require or verify-full.")?,
         };
         let parsed = tokio_postgres::Config::from_str(base)
             .map_err(|_| "This is not a valid Postgres address.".to_owned())?;
