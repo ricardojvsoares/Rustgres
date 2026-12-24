@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tokio_postgres::{AsyncMessage, Client, config::Host};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, config::Host};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,9 +40,23 @@ pub struct ConnConfig {
 /// An open connection. `lost` holds the reason once Postgres has ended it.
 pub struct Connected {
     pub client: Client,
-    pub tls: MakeRustlsConnect,
+    pub canceller: Canceller,
     pub notices: mpsc::Receiver<Event>,
     pub lost: Arc<Mutex<Option<PgFail>>>,
+}
+
+/// The only way to stop what a connection is running. It knows how the server is reached.
+pub struct Canceller {
+    token: CancelToken,
+    tls: MakeRustlsConnect,
+}
+
+impl Canceller {
+    /// Asks Postgres to stop the running statement. That may come too late, and Postgres does not
+    /// say whether it did.
+    pub async fn cancel(&self) -> Result<(), PgFail> {
+        Ok(self.token.cancel_query(self.tls.clone()).await?)
+    }
 }
 
 impl ConnConfig {
@@ -145,7 +159,8 @@ impl ConnConfig {
                 }
             }
         });
-        Ok(Connected { client, tls, notices, lost })
+        let canceller = Canceller { token: client.cancel_token(), tls };
+        Ok(Connected { client, canceller, notices, lost })
     }
 
     fn tls_config(&self) -> Result<ClientConfig, PgFail> {

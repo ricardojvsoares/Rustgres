@@ -19,7 +19,7 @@ pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
     catalog::{self, TableMeta},
-    connect::{ConnConfig, Connected},
+    connect::{Canceller, ConnConfig, Connected},
     edit::{self, quote},
     event::{FailKind, PgFail},
 };
@@ -39,8 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
-use tokio_postgres::{CancelToken, Client, Statement, error::SqlState, types::Type};
-use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_postgres::{Client, Statement, error::SqlState, types::Type};
 
 /// About how much text goes to Postgres at a time.
 const PIECE: usize = 64 * 1024;
@@ -184,8 +183,7 @@ impl From<tokio_postgres::Error> for ImportFail {
 pub struct Import {
     sql: String,
     affects: Vec<Affected>,
-    token: CancelToken,
-    tls: MakeRustlsConnect,
+    canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     cancelled: AtomicBool,
     last_used: SyncMutex<Instant>,
@@ -258,7 +256,7 @@ impl Import {
             return Err(ImportFail::Refused(READ_ONLY.into()));
         }
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
-        let Connected { client, tls, lost, .. } = config.connect().await?;
+        let Connected { client, canceller, lost, .. } = config.connect().await?;
         let described = describe(&client, &request).await;
         let Described { meta, layout, state, affects, targets, quick, lacks } =
             described.map_err(|fail| locked(fail, &request.table))?;
@@ -285,7 +283,6 @@ impl Import {
         let plan = Plan::new(request.existing, &meta, &state, affects, &rows.targets);
         let sql = plan.sql();
         let affects = plan.affects.clone();
-        let token = client.cancel_token();
         let open = Open {
             client,
             copy,
@@ -300,8 +297,7 @@ impl Import {
         let import = Import {
             sql,
             affects,
-            token,
-            tls,
+            canceller,
             lost,
             cancelled: AtomicBool::new(false),
             last_used: SyncMutex::new(Instant::now()),
@@ -401,7 +397,7 @@ impl Import {
         let mut stage = loop {
             // A request that arrives between two statements has no effect, so repeat it.
             let ask = async {
-                let _ = self.token.cancel_query(self.tls.clone()).await;
+                let _ = self.canceller.cancel().await;
                 tokio::time::sleep(CANCEL_AGAIN).await;
             };
             tokio::select! {
