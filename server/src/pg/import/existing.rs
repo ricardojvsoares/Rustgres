@@ -488,10 +488,11 @@ fn matching(insert: &str, key: &[String], update: bool, targets: &[Target]) -> S
 }
 
 /// Explains the error for a row that the same statement has written already. The keys of the file
-/// were compared before, so only a trigger can have made two of them equal.
+/// were compared before, so only a trigger can have made two of them equal. Without one, the error
+/// comes from somewhere else, such as a query in a policy that returns two rows.
 fn made_equal(e: &tokio_postgres::Error) -> Option<String> {
     let error = e.as_db_error()?;
-    // The same code inside a trigger has another reason, and then Postgres says where it was.
+    // The same code has another reason inside a trigger, and then Postgres says where it was.
     let is_this = *error.code() == SqlState::CARDINALITY_VIOLATION && error.where_().is_none();
     is_this.then(|| {
         format!(
@@ -562,8 +563,11 @@ impl Import {
                 self.check_keys(client, index, key, &rows.targets).await?;
             }
             let mut equal = None;
-            let write =
-                async { client.query(&insert, &[]).await.inspect_err(|e| equal = made_equal(e)) };
+            let write = async {
+                client.query(&insert, &[]).await.inspect_err(|e| {
+                    equal = made_equal(e).filter(|_| state.skips_new);
+                })
+            };
             let explained = self.step(write).await;
             if let Some(message) = equal {
                 return Err(ImportFail::Refused(message));

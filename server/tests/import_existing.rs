@@ -825,7 +825,8 @@ async fn an_update_does_not_clear_what_a_row_does_not_name() {
                 "The row has no \"{name}\", and updating would clear it. Write null to do that."
             )
         };
-        let (a, b, id) = (lacks("a"), lacks("b"), lacks("id"));
+        let (a, b) = (lacks("a"), lacks("b"));
+        let id = "The row has no \"id\", which is needed to find the row to update.";
         for (format, file) in
             [("jsonl", rows.join("\n")), ("json", format!("[{}]", rows.join(",\n")))]
         {
@@ -834,7 +835,7 @@ async fn an_update_does_not_clear_what_a_row_does_not_name() {
                 request["format"] = json!({ "type": format });
                 request
             };
-            let expected = [(1, 1, "b", &*b), (2, 2, "a", &*a), (4, 4, "id", &*id)];
+            let expected = [(1, 1, "b", &*b), (2, 2, "a", &*a), (4, 4, "id", id)];
             client.batch_execute(create).await.unwrap();
             let problems = invalid(import(&db, request(true), &file).await);
             assert_eq!((problems.rows, listed(&problems)), (3, expected.to_vec()));
@@ -851,6 +852,13 @@ async fn an_update_does_not_clear_what_a_row_does_not_name() {
             assert_eq!((done.inserted, done.kept), (1, 1));
             assert_eq!(texts(&client, "select * from t where id = 5").await, ["(5,,new)"]);
         }
+        // The key is known by the name of the column, and the message has the one in the file.
+        let mut renamed = request("jsonl", "t", &[("nr", "id"), ("id", "a")]);
+        renamed["existing"] = json!({ "rows": "match", "key": ["id"], "update": true });
+        let problems = invalid(import(&db, renamed, "{\"id\":\"x\"}\n{\"nr\":1}").await);
+        let nr = "The row has no \"nr\", which is needed to find the row to update.";
+        assert_eq!(listed(&problems), [(1, 1, "nr", nr), (2, 2, "id", &*lacks("id"))]);
+
         let mut csv = request("csv", "t", &[("column_1", "id"), ("column_2", "a")]);
         csv["existing"] = json!({ "rows": "match", "key": ["id"], "update": true });
         csv["format"] = json!({ "type": "csv", "header": false });
@@ -1025,6 +1033,19 @@ async fn keys_that_a_trigger_makes_equal() {
         let done = import(&db, by_mail(false), file).await.unwrap();
         assert_eq!(done, Outcome { read: 3, inserted: 1, kept: 2, ..Outcome::default() });
         assert_eq!(texts(&client, "select * from t order by n").await, ["(old,0)", "(new,1)"]);
+
+        // Without such a trigger, only Postgres knows what was wrong.
+        let policy =
+            "drop table if exists two; create table two(n int); insert into two values (1), (2);
+             alter table t disable trigger f; alter table t enable row level security;
+             create policy p on t using (true) with check (n = (select n from two))";
+        client.batch_execute(policy).await.unwrap();
+        let limited = role(&db, &client, "grant select, insert, update on t, two to ROLE").await;
+        let fail = postgres(import(&limited, by_mail(true), "mail,n\nx,1\n").await);
+        assert_eq!(fail.sqlstate.as_deref(), Some("21000"));
+        assert!(!fail.message.contains("trigger"), "{}", fail.message);
+        drop_role(&client, &limited).await;
+        client.batch_execute("alter table t enable trigger f").await.unwrap();
 
         // The code of this error has other reasons too.
         let other = "create or replace function f() returns trigger language plpgsql

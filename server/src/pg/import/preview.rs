@@ -51,7 +51,7 @@ pub struct Warning {
 /// Finds the values in the first `rows` rows of `text` that an import would refuse or change.
 /// `last` says whether the file ends there. The rows go the way of an import, which then is undone.
 ///
-/// Also returns why not all warnings are there, when some are left out.
+/// Also returns why the import would not begin, and why not all warnings are there.
 pub async fn warnings(
     config: &super::ConnConfig,
     into: Into,
@@ -62,7 +62,12 @@ pub async fn warnings(
     let Into { schema, table, columns, existing } = into;
     let request =
         Request { schema, table, format, columns, seen: Vec::new(), existing, skip_invalid: true };
-    let work = async { Import::begin(config, request).await?.warnings(text, last, rows).await };
+    let work = async {
+        let (import, lacks) = Import::open(config, request, true).await?;
+        let (warnings, many) = import.warnings(text, last, rows).await?;
+        let reasons: Vec<String> = lacks.into_iter().chain(many).collect();
+        Ok((warnings, (!reasons.is_empty()).then(|| reasons.join(" "))))
+    };
     match tokio::time::timeout(PATIENCE, work).await {
         Ok(found) => found,
         Err(_) => Err(ImportFail::Refused(format!(
