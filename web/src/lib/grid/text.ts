@@ -21,6 +21,10 @@ export function displayText(cell: Cell, typeName: string, how: Pick<Preferences,
   return text;
 }
 
+/** A text field turns every line ending into LF. Only CRLF throughout can be put back. */
+export const mixedLineEndings = (value: string | null) =>
+  !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
+
 /** Tab-separated text, as spreadsheets read it. */
 export function toTsv(rows: Cell[][]): string {
   const quote = (text: string) => (/[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
