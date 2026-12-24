@@ -102,9 +102,20 @@ export class ImportState implements Importing {
   /** The import that `transfer` sends. */
   private id?: string;
   private left = false;
-  private readonly stopWatching: () => void;
+  private stopWatching = () => {};
 
-  constructor(
+  /**
+   * The state outlives the component that asks for it. What is derived would otherwise end with that
+   * component, and keep its last value when the tab is shown again.
+   */
+  static open(tab: Tab, view: ImportView): ImportState {
+    let state!: ImportState;
+    const stop = $effect.root(() => void (state = new ImportState(tab, view)));
+    state.stopWatching = stop;
+    return state;
+  }
+
+  private constructor(
     private readonly tab: Tab,
     private readonly view: ImportView,
   ) {
@@ -113,14 +124,12 @@ export class ImportState implements Importing {
     void this.loadTables();
     void this.loadTarget();
     if (view.file) this.setFile(view.file);
-    this.stopWatching = $effect.root(() => {
-      let before: string | undefined;
-      $effect(() => {
-        const found = app.connections.find((connection) => connection.id === tab.connectionId);
-        const settings = JSON.stringify({ ...found, name: "", color: "" });
-        if (before !== undefined && before !== settings) untrack(() => this.connectionChanged());
-        before = settings;
-      });
+    let before: string | undefined;
+    $effect(() => {
+      const found = app.connections.find((connection) => connection.id === tab.connectionId);
+      const settings = JSON.stringify({ ...found, name: "", color: "" });
+      if (before !== undefined && before !== settings) untrack(() => this.connectionChanged());
+      before = settings;
     });
   }
 

@@ -19,7 +19,7 @@
 
   // It belongs to the tab, so that an import goes on while another tab is shown.
   // svelte-ignore state_referenced_locally
-  const screen = (tab.importing ??= new ImportState(tab, view as Extract<View, { kind: "import" }>)) as ImportState;
+  const screen = (tab.importing ??= ImportState.open(tab, view as Extract<View, { kind: "import" }>)) as ImportState;
 
   const DELIMITERS = [[",", "Comma"], [";", "Semicolon"], ["\t", "Tab"], ["|", "Vertical bar"]] as const;
   const FORMATS: [FileType, string][] = [["csv", "CSV"], ["json", "JSON"], ["jsonl", "JSONL, one object per line"]];

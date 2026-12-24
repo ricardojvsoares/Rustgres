@@ -163,6 +163,21 @@ test("columns are chosen with the keyboard, and what is missing is said", async 
   await expect(reviewButton(page)).toBeDisabled();
 });
 
+test("the choices still work after another tab was shown", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", "id,name\n1,x\n");
+  await expect(target(page, "name")).toHaveValue("name");
+  await page.getByRole("tab", { name: "query1" }).click();
+  await expect(screen(page)).toHaveCount(0);
+  await page.getByRole("tab", { name: "Import into people" }).click();
+  await expect(target(page, "name")).toHaveValue("name");
+  await target(page, "name").selectOption("");
+  await expect(screen(page)).toContainText("name needs a value and gets none");
+  await give(page, "people.csv", "note,color\ny,red\n");
+  await expect(target(page, "note")).toHaveValue("note");
+  await expect(screen(page)).toContainText("Not imported from the file: color");
+});
+
 test("a whole import works with the keyboard alone", async ({ workspace: page, backend }) => {
   await targets(page, backend);
   await backend.sql(PEOPLE);

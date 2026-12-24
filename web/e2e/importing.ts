@@ -29,9 +29,17 @@ export async function hasRowsStep(backend: Backend) {
 export async function targets(page: Page, backend: Backend) {
   if (await hasRowsStep(backend)) return;
   await page.route("**/imports/target?*", async (route) => {
-    const query = new URL(route.request().url()).searchParams;
-    const [[text]] = (await backend.sql(TARGET(query.get("schema")!, query.get("table")!))) as [[string]];
-    await route.fulfill({ json: JSON.parse(text) });
+    const { pathname, searchParams: query } = new URL(route.request().url());
+    const script = TARGET(query.get("schema")!, query.get("table")!);
+    try {
+      // In a session of its own, because the test may be using the one of `backend.sql` now.
+      const reply = await backend.api.post("/api/tabs/targets/run", { data: { connectionId: pathname.split("/")[3], script } });
+      const row = (await reply.text()).split("\n").find((line) => line.startsWith("["))!;
+      await route.fulfill({ json: JSON.parse(JSON.parse(row)[0]) });
+    } catch {
+      // The test has ended, and its database is gone. Otherwise the screen says that this failed.
+      await route.abort().catch(() => {});
+    }
   });
 }
 
