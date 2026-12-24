@@ -1,0 +1,382 @@
+import { createWriteStream } from "node:fs";
+import { once } from "node:events";
+import type { Page } from "@playwright/test";
+import { expect, test, type Backend } from "./fixtures";
+import { button, cell, treeItem } from "./helpers";
+import { begin, ended, gate, give, importButton, openImport, openImports, reviewButton, screen, targets } from "./importing";
+
+const PEOPLE = "create table people(id int primary key, name text)";
+const TWO = "id,name\n1,Ann\n2,Zoë\n";
+const PARTS = "**/imports/*/chunks/*";
+const FINISH = "**/imports/*/finish";
+const SAVED = "public.people has the rows of the file";
+const UNKNOWN = "The rows may have been saved or not";
+/** Makes Postgres take its time with each row. */
+const SLOW = `
+  create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(30); return new; end $$;
+  create trigger slow before insert on people for each row execute function slow();`;
+
+async function start(page: Page, backend: Backend, sql = PEOPLE) {
+  await targets(page, backend);
+  await backend.sql(sql);
+  await openImport(page, "people");
+}
+
+const count = async (backend: Backend) => Number((await backend.sql("select count(*) from people"))[0]![0]);
+const progress = (page: Page) => screen(page).getByRole("progressbar", { name: "Import" });
+const cancel = (page: Page) => screen(page).getByRole("button", { name: /^Cancel/ });
+const writing = (page: Page) => screen(page).getByRole("heading", { name: "Postgres is checking and writing the rows…" });
+const question = (page: Page) => page.getByRole("dialog", { name: "Stop the import into people?" });
+/** Waits until the slow trigger runs. */
+const sleeping = (backend: Backend) =>
+  expect.poll(() => backend.sql("select count(*) from pg_stat_activity where wait_event = 'PgSleep' and datname = current_database()")).toEqual([["1"]]);
+
+/** Keeps the first part on its way until the gate opens. */
+async function hold(page: Page) {
+  const { open, opened } = gate();
+  await page.route(PARTS, async (route) => {
+    await opened;
+    await route.continue().catch(() => {});
+  });
+  return open;
+}
+
+test("a file of 50 MB arrives completely, and is never held as a whole", async ({ workspace: page, backend }, info) => {
+  test.setTimeout(240_000);
+  const path = info.outputPath("people.csv");
+  const file = createWriteStream(path);
+  const rows = 1_000_000;
+  file.write("id,name\n");
+  for (let i = 1; i <= rows; i += 1000) {
+    const lines = Array.from({ length: 1000 }, (_, n) => `${i + n},"Zoë, number ${i + n} of a long list of names"\n`);
+    if (!file.write(lines.join(""))) await once(file, "drain");
+  }
+  await new Promise((done) => file.end(done));
+  expect(file.bytesWritten).toBeGreaterThan(50_000_000);
+
+  await start(page, backend);
+  await screen(page).locator("input[type=file]").setInputFiles(path);
+  await reviewButton(page).click();
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const heap = async () => (await cdp.send("Performance.getMetrics")).metrics.find(({ name }) => name === "JSHeapUsedSize")!.value;
+  const before = await heap();
+  await importButton(page).click();
+  let most = 0;
+  let seen = 0;
+  while (!(await ended(page, SAVED).isVisible())) {
+    most = Math.max(most, await heap());
+    if (await progress(page).isVisible()) seen = Math.max(seen, Number(await progress(page).getAttribute("value").catch(() => 0)));
+    await expect(ended(page, "Nothing was imported")).toHaveCount(0);
+    await page.waitForTimeout(100);
+  }
+  await expect(screen(page)).toContainText("1,000,000 rows added");
+  expect(seen).toBeGreaterThan(0);
+  expect(most - before).toBeLessThan(40_000_000);
+  expect(await backend.sql("select count(*), sum(id), min(name), count(distinct name) from people"))
+    .toEqual([["1000000", "500000500000", "Zoë, number 1 of a long list of names", "1000000"]]);
+});
+
+test("a lost part and a lost answer neither lose rows nor write them twice", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  const sent: string[] = [];
+  await page.route(PARTS, async (route) => {
+    const number = route.request().url().split("/").at(-1)!;
+    sent.push(number);
+    const first = sent.filter((n) => n === number).length === 1;
+    // The answer to the first part is lost, and the second part itself.
+    if (first && number === "0") await route.fetch();
+    if (first && number < "2") return route.abort();
+    await route.continue();
+  });
+  const rows = 200_000;
+  await begin(page, "people.csv", `id,name\n${Array.from({ length: rows }, (_, i) => `${i + 1},${"x".repeat(40)}\n`).join("")}`);
+  await expect(screen(page).getByRole("alert")).toContainText("Rustgres is not answering. Trying again…");
+  await expect(ended(page, SAVED)).toBeVisible({ timeout: 40_000 });
+  expect(sent).toEqual(["0", "0", "1", "1", "2"]);
+  await expect(screen(page)).toContainText("200,000 rows added");
+  expect(await count(backend)).toBe(rows);
+});
+
+test("without any answer it waits, and goes on when the user wants", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  let lost = true;
+  await page.route(PARTS, (route) => (lost ? route.abort() : route.continue()));
+  await begin(page, "people.csv", TWO);
+  await expect(button(page, "Try again")).toBeVisible({ timeout: 25_000 });
+  await expect(screen(page)).toContainText("It keeps what it has for 10 minutes.");
+  lost = false;
+  await button(page, "Try again").click();
+  await expect(ended(page, SAVED)).toBeVisible();
+  expect(await count(backend)).toBe(2);
+});
+
+test("a lost answer to the end is asked for again", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  let asked = 0;
+  await page.route(FINISH, async (route) => {
+    if (asked++) return route.continue();
+    await route.fetch();
+    await route.abort();
+  });
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, SAVED)).toBeVisible();
+  await expect(screen(page)).toContainText("2 rows added");
+  expect(asked).toBe(2);
+  expect(await count(backend)).toBe(2);
+});
+
+test("an end that nobody knows is neither a success nor a failure", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  let asked = 0;
+  await page.route(FINISH, async (route) => {
+    if (!asked++) {
+      await route.fetch();
+      return route.abort();
+    }
+    // Rustgres was started again meanwhile, and has forgotten the import.
+    await route.fulfill({ status: 410, json: { error: { code: "import_ended", message: "This import has ended and cannot go on." } } });
+  });
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, UNKNOWN)).toBeFocused();
+  await expect(screen(page)).toContainText("Look into the table before you import the file again.");
+  await expect(screen(page)).not.toContainText("added");
+  await button(page, "Open table").click();
+  await expect(cell(page, "Zoë")).toBeVisible();
+});
+
+test("while the end is not known, nothing is claimed", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await start(page, backend);
+  let lost = true;
+  await page.route(FINISH, async (route) => {
+    if (!lost) return route.continue();
+    await route.fetch().catch(() => {});
+    await route.abort();
+  });
+  await begin(page, "people.csv", TWO);
+  await expect(button(page, "Try again")).toBeVisible({ timeout: 25_000 });
+  await expect(writing(page)).toBeVisible();
+  for (const name of [SAVED, "Nothing was imported", "The import was cancelled", UNKNOWN]) await expect(ended(page, name)).toHaveCount(0);
+  lost = false;
+  await button(page, "Try again").click();
+  await expect(screen(page)).toContainText("2 rows added");
+  expect(await count(backend)).toBe(2);
+});
+
+test("a connection lost while Postgres saves is uncertain, and before that it is not", async ({ workspace: page, backend }) => {
+  const kill = "select pg_terminate_backend(pid) from pg_stat_activity where wait_event = 'PgSleep' and datname = current_database()";
+  await start(page, backend, `${PEOPLE};${SLOW}`);
+  await begin(page, "people.csv", TWO);
+  await sleeping(backend);
+  await backend.sql(kill);
+  await expect(ended(page, "Nothing was imported")).toBeVisible();
+  // This one sleeps during COMMIT.
+  await backend.sql(`drop trigger slow on people;
+    create constraint trigger slow after insert on people deferrable initially deferred for each row execute function slow()`);
+  await button(page, "Back to the choices").click();
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await sleeping(backend);
+  await backend.sql(kill);
+  await expect(ended(page, UNKNOWN)).toBeVisible();
+  await expect(screen(page).getByRole("alert")).toContainText("may be in the table or not");
+});
+
+test("what Postgres refuses is shown in its words", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE}; insert into people values (2, 'old')`);
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, "Nothing was imported")).toBeFocused();
+  await expect(screen(page).getByRole("alert")).toContainText('duplicate key value violates unique constraint "people_pkey"');
+  await expect(screen(page).getByRole("alert")).toContainText("Key (id)=(2) already exists.");
+  expect(await backend.sql("select * from people")).toEqual([["2", "old"]]);
+  await expect.poll(() => openImports(backend)).toBe(0);
+});
+
+test("cancelling while the file is sent writes nothing", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const release = await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeFocused();
+  await expect(screen(page).getByRole("heading", { name: "Sending the file…" })).toBeVisible();
+  expect(await openImports(backend)).toBe(1);
+  await cancel(page).click();
+  await expect(ended(page, "The import was cancelled")).toBeFocused();
+  await expect(screen(page)).toContainText("Nothing was written to public.people.");
+  await expect.poll(() => openImports(backend)).toBe(0);
+  release();
+  // The file and the choices are still there.
+  await button(page, "Back to the choices").click();
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(ended(page, SAVED)).toBeVisible();
+  expect(await count(backend)).toBe(2);
+});
+
+test("cancelling while Postgres writes stops it", async ({ workspace: page, backend }) => {
+  await start(page, backend, `${PEOPLE};${SLOW}`);
+  await begin(page, "people.csv", TWO);
+  await expect(writing(page)).toBeVisible();
+  await sleeping(backend);
+  await page.keyboard.press("Escape");
+  await expect(ended(page, "The import was cancelled")).toBeVisible();
+  await expect.poll(() => openImports(backend)).toBe(0);
+  expect(await count(backend)).toBe(0);
+});
+
+test("cancelling too late says that the rows were saved", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const { open, opened } = gate();
+  let asked = 0;
+  await page.route(FINISH, async (route) => {
+    if (asked++) return route.continue();
+    const response = await route.fetch();
+    await opened;
+    await route.fulfill({ response }).catch(() => {});
+  });
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await expect(writing(page)).toBeVisible();
+  await cancel(page).click();
+  await expect(screen(page)).toContainText("It was too late to cancel: the rows had been saved already.");
+  await expect(screen(page)).toContainText("2 rows added");
+  await expect(ended(page, "The import was cancelled")).toHaveCount(0);
+  open();
+});
+
+test("closing the tab asks first, and undoes the import", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const release = await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeVisible();
+  const close = page.getByRole("button", { name: "Close Import into people" });
+  await close.click();
+  await expect(question(page)).toContainText("Closing the tab stops it, and nothing is written to the table.");
+  await question(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(cancel(page)).toBeVisible();
+  expect(await openImports(backend)).toBe(1);
+  await close.click();
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(screen(page)).toHaveCount(0);
+  await expect.poll(() => openImports(backend)).toBe(0);
+  release();
+  expect(await count(backend)).toBe(0);
+});
+
+test("a tab closed too late says that the rows were saved", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  let asked = 0;
+  const { open, opened } = gate();
+  await page.route(FINISH, async (route) => {
+    if (asked++) return route.continue();
+    const response = await route.fetch();
+    await opened;
+    await route.fulfill({ response }).catch(() => {});
+  });
+  await begin(page, "people.csv", TWO);
+  await expect.poll(() => count(backend)).toBe(2);
+  await page.getByRole("button", { name: "Close Import into people" }).click();
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(page.getByText("It was too late to stop the import into people. Its rows were saved.")).toBeVisible();
+  open();
+});
+
+test("logging out asks first, and undoes the import", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeVisible();
+  const logOut = async () => {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("log out");
+    await page.keyboard.press("Enter");
+  };
+  await logOut();
+  await question(page).getByRole("button", { name: "Cancel" }).click();
+  await expect(cancel(page)).toBeVisible();
+  await logOut();
+  await expect(question(page)).toContainText("Logging out stops it");
+  await question(page).getByRole("button", { name: "Stop the import" }).click();
+  await expect(page.getByLabel("Password")).toBeVisible();
+  await expect.poll(() => openImports(backend)).toBe(0);
+  expect(await count(backend)).toBe(0);
+});
+
+test("closing the page asks first, and undoes the import", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeVisible();
+  const asked = page.waitForEvent("dialog");
+  await page.close({ runBeforeUnload: true });
+  const dialog = await asked;
+  expect(dialog.type()).toBe("beforeunload");
+  expect(await openImports(backend)).toBe(1);
+  const closed = page.waitForEvent("close");
+  await dialog.accept();
+  await closed;
+  await expect.poll(() => openImports(backend)).toBe(0);
+  expect(await count(backend)).toBe(0);
+});
+
+test("a page closed after the review leaves nothing open", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "people.csv", TWO);
+  await reviewButton(page).click();
+  await expect(importButton(page)).toBeEnabled();
+  expect(await openImports(backend)).toBe(1);
+  await page.close({ runBeforeUnload: true });
+  await expect.poll(() => openImports(backend)).toBe(0);
+});
+
+test("it goes on while another tab is shown", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  const release = await hold(page);
+  await begin(page, "people.csv", TWO);
+  await expect(cancel(page)).toBeVisible();
+  await page.getByRole("tab", { name: "query1" }).click();
+  await expect(screen(page)).toHaveCount(0);
+  release();
+  await expect.poll(() => count(backend)).toBe(2);
+  await page.getByRole("tab", { name: "Import into people" }).click();
+  await expect(ended(page, SAVED)).toBeVisible();
+});
+
+test("a table tab offers to load the new rows, and keeps staged changes until then", async ({ workspace: page, backend }) => {
+  await targets(page, backend);
+  await backend.sql(`${PEOPLE}; insert into people values (7, 'old')`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "people").dblclick();
+  await cell(page, "old").dblclick();
+  await page.getByLabel("Edit value").fill("mine");
+  await page.keyboard.press("Enter");
+  await openImport(page, "people");
+  await begin(page, "people.csv", TWO);
+  await expect(ended(page, SAVED)).toBeVisible();
+  const offer = page.getByText("Rows were imported after these were read.");
+  await button(page, "Open table").click();
+  await expect(offer).toBeVisible();
+  await expect(cell(page, "mine")).toBeVisible();
+  await expect(cell(page, "Zoë")).toHaveCount(0);
+  await button(page, "Reload rows").click();
+  const discard = page.getByRole("dialog", { name: "Discard 1 change?" });
+  await discard.getByRole("button", { name: "Cancel" }).click();
+  await expect(cell(page, "mine")).toBeVisible();
+  await expect(offer).toBeVisible();
+  await button(page, "Reload rows").click();
+  await discard.getByRole("button", { name: "Discard changes" }).click();
+  await expect(cell(page, "Zoë")).toBeVisible();
+  await expect(offer).toHaveCount(0);
+  await expect(cell(page, "mine")).toHaveCount(0);
+
+  // Without changes of the user there is nothing to ask about.
+  await page.getByRole("tab", { name: "Import into people" }).click();
+  await button(page, "Import another file").click();
+  await begin(page, "people.csv", "id,name\n3,Bob\n");
+  await expect(ended(page, SAVED)).toBeVisible();
+  await button(page, "Open table").click();
+  await expect(cell(page, "Bob")).toBeVisible();
+  await expect(offer).toHaveCount(0);
+});

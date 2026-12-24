@@ -62,3 +62,19 @@ export const openImports = (backend: Backend) =>
   backend.sql(`select count(*) from pg_stat_activity
     where datname = current_database() and pid <> pg_backend_pid() and xact_start is not null and backend_type = 'client backend'`)
     .then(([row]) => Number(row![0]));
+
+/** Gives a file and presses "Import". What happens then is up to the test. */
+export async function begin(page: Page, name: string, content: string | Buffer) {
+  await give(page, name, content);
+  await reviewButton(page).click();
+  await importButton(page).click();
+}
+
+export const ended = (page: Page, name: string) => screen(page).getByRole("heading", { name });
+
+/** Something that others wait for until it is opened. */
+export function gate() {
+  let open = () => {};
+  const opened = new Promise<void>((done) => (open = done));
+  return { open, opened };
+}
