@@ -54,7 +54,7 @@ pub struct Preview {
     delimiter: Option<char>,
     /// The values that an import would refuse or change.
     warnings: Vec<Warning>,
-    /// Why there are no warnings.
+    /// Why there are no warnings, or not all of them.
     reason: Option<String>,
 }
 
@@ -85,7 +85,10 @@ pub async fn preview(
         let text = (&start.text.as_bytes()[..read], start.last);
         let rows = PREVIEW_ROWS as u64;
         match import::warnings(&config, into, start.format, text, rows).await {
-            Ok(warnings) => preview.warnings = warnings,
+            Ok((warnings, reason)) => {
+                preview.warnings = warnings;
+                preview.reason = reason;
+            }
             Err(fail) => preview.reason = Some(explain(fail).0.message),
         }
     }

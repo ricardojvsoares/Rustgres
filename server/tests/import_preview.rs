@@ -235,6 +235,42 @@ async fn a_preview_knows_the_choice_for_existing_rows() {
     .await;
 }
 
+/// A hundred rows can have far more wrong values than anybody reads.
+#[tokio::test]
+async fn a_preview_says_when_it_leaves_warnings_out() {
+    both(|db| async move {
+        let client = db.client().await;
+        let names: Vec<String> = (1..=101).map(|n| format!("c{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        // One column is only rounded, so both kinds count.
+        let create =
+            format!("create table t({} int, c101 numeric(3,1))", names[..100].join(" int, "));
+        client.batch_execute(&create).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let line = |value: &str, last: &str| vec![value; 100].join(",") + "," + last + "\n";
+        let ask = async |rows: String| {
+            let file = names.join(",") + "\n" + &rows;
+            preview(&app, &id, &same("csv", "t", &names), &file).await
+        };
+        let answer = ask(line("x", "1").repeat(100)).await;
+        assert_eq!(answer["warnings"].as_array().unwrap().len(), 10_000);
+        assert_eq!(answer["reason"], Value::Null);
+
+        let answer = ask(line("1", "1.55") + &line("x", "1").repeat(99) + &line("x", "1")).await;
+        assert_eq!(answer["reason"], Value::Null, "only a hundred rows count");
+        let answer = ask(line("1", "1.55") + &line("x", "x").repeat(99)).await;
+        assert_eq!(answer["reason"], Value::Null, "10,000 in all");
+        let many = "More than 10,000 values do not fit. The first ones are shown.";
+        let answer = ask(line("x", "x").repeat(100)).await;
+        assert_eq!(answer["reason"], many);
+        let found = warnings(&answer, "invalid");
+        assert_eq!(found.len(), 10_000);
+        // 99 rows with 101 values, and then the first one.
+        assert_eq!((found[9_998].0, found[9_999].0, found[9_999].1), (99, 100, "c1"));
+    })
+    .await;
+}
+
 /// Nothing is said about rows that are not shown.
 #[tokio::test]
 async fn a_preview_warns_about_a_hundred_rows() {

@@ -263,6 +263,7 @@ impl Import {
             unexpected: Vec::new(),
             read: 0,
             problems: Problems::default(),
+            limit: MAX_PROBLEMS,
         };
         let plan = Plan::new(request.existing, &meta, &state, &rows.targets);
         let sql = plan.sql();
@@ -996,6 +997,8 @@ struct Rows {
     unexpected: Vec<(usize, Unexpected)>,
     read: u64,
     problems: Problems,
+    /// How many mistakes the check of the values lists.
+    limit: usize,
 }
 
 impl Rows {

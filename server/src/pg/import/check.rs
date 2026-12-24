@@ -6,7 +6,7 @@
 //! length or precision. For a few types Postgres shortens a text without an error, so there the
 //! result is also compared with the text.
 
-use super::{Import, ImportFail, MAX_PROBLEMS, Problem, Rows, STAGE, Target, record};
+use super::{Import, ImportFail, Problem, Rows, STAGE, Target, record};
 use crate::{
     import::{MAX_MESSAGE, shorten},
     pg::{
@@ -243,6 +243,7 @@ impl Import {
         quick: bool,
         skip: bool,
     ) -> Result<(), ImportFail> {
+        let limit = rows.limit;
         self.ask_about_null(client, &mut rows.targets, types).await?;
         let columns = (1..).zip(&rows.targets).map(|(n, target)| (format!("c{n}"), target));
         let mut columns: Vec<(String, &Target)> =
@@ -258,7 +259,7 @@ impl Import {
         if quick || read.is_empty() {
             // Some types raise an error instead of giving an answer.
             let check = Check::quick(&columns);
-            let work = self.find(client, &columns, &check);
+            let work = self.find(client, &columns, &check, limit);
             found = self.attempt(client, work).await?.map(|found| (check, found));
         }
         let (check, (count, first)) = match found {
@@ -273,7 +274,7 @@ impl Import {
                     return Ok(());
                 }
                 let check = Check::slow(&columns);
-                let found = self.find(client, &columns, &check).await?;
+                let found = self.find(client, &columns, &check, limit).await?;
                 (check, found)
             }
         };
@@ -287,7 +288,7 @@ impl Import {
         problems.rows += count;
         problems.first.extend(first);
         problems.first.sort_by_key(|problem| problem.row);
-        problems.first.truncate(MAX_PROBLEMS);
+        problems.first.truncate(limit);
         Ok(())
     }
 
@@ -361,12 +362,13 @@ impl Import {
         self.step(client.execute(&sql, &[])).await
     }
 
-    /// Counts the invalid rows, and describes the first mistakes.
+    /// Counts the invalid rows, and describes the first `limit` mistakes.
     pub(super) async fn find(
         &self,
         client: &Client,
         columns: &Columns<'_>,
         check: &Check,
+        limit: usize,
     ) -> Result<(u64, Vec<Problem>), ImportFail> {
         let Check { values, invalid, messages } = check;
         let from = format!("{STAGE} AS i CROSS JOIN LATERAL {values}");
@@ -385,7 +387,7 @@ impl Import {
             "SELECT i.\"row\", i.line, found.n, pg_catalog.left(found.message, {length})
              FROM {from} CROSS JOIN LATERAL (VALUES {messages}) AS found(n, message)
              WHERE ({invalid}) AND found.message IS NOT NULL
-             LIMIT {MAX_PROBLEMS}"
+             LIMIT {limit}"
         );
         let mut problems = Vec::new();
         for found in self.step(client.query_typed(&sql, &[])).await? {

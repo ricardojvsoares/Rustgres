@@ -16,6 +16,8 @@ use tokio_postgres::Client;
 
 /// Nobody waits longer for a preview.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// The most warnings of one preview. A hundred rows can have sixteen times as many wrong values.
+const MAX_WARNINGS: usize = 10_000;
 
 /// Where the rows of a preview would go.
 #[derive(Debug, Clone, Deserialize)]
@@ -48,13 +50,15 @@ pub struct Warning {
 
 /// Finds the values in the first `rows` rows of `text` that an import would refuse or change.
 /// `last` says whether the file ends there. The rows go the way of an import, which then is undone.
+///
+/// Also returns why not all warnings are there, when some are left out.
 pub async fn warnings(
     config: &super::ConnConfig,
     into: Into,
     format: Format,
     (text, last): (&[u8], bool),
     rows: u64,
-) -> Result<Vec<Warning>, ImportFail> {
+) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
     let Into { schema, table, columns, existing } = into;
     let request =
         Request { schema, table, format, columns, seen: Vec::new(), existing, skip_invalid: true };
@@ -74,7 +78,7 @@ impl Import {
         text: &[u8],
         last: bool,
         rows: u64,
-    ) -> Result<Vec<Warning>, ImportFail> {
+    ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
         // Whatever happens, this is never committed.
         let mut open = self.stage.lock().await.take()?;
         // Postgres does not notice at once that nobody waits any more.
@@ -92,11 +96,13 @@ impl Import {
             format!("DELETE FROM {STAGE} AS i WHERE i.\"row\" OPERATOR(pg_catalog.>) {rows}");
         self.step(client.batch_execute(&rest)).await?;
 
+        // One more tells that there are more.
+        read.limit = MAX_WARNINGS + 1;
         self.check(&client, &mut read, &layout.types, quick, true).await?;
         // The values of the other rows can be read. In an invalid row nothing would be rounded.
         let columns = columns(&read.targets);
         let changed = match rounded(&columns) {
-            Some(check) => self.find(&client, &columns, &check).await?.1,
+            Some(check) => self.find(&client, &columns, &check, MAX_WARNINGS + 1).await?.1,
             None => Vec::new(),
         };
 
@@ -115,7 +121,10 @@ impl Import {
         let changed = changed.into_iter().filter_map(warning(Kind::Changed));
         let mut warnings: Vec<_> = invalid.chain(changed).collect();
         warnings.sort_by_key(|(place, warning)| (warning.row, *place));
-        Ok(warnings.into_iter().map(|(_, warning)| warning).collect())
+        let reason = (warnings.len() > MAX_WARNINGS)
+            .then(|| "More than 10,000 values do not fit. The first ones are shown.".to_owned());
+        warnings.truncate(MAX_WARNINGS);
+        Ok((warnings.into_iter().map(|(_, warning)| warning).collect(), reason))
     }
 }
 

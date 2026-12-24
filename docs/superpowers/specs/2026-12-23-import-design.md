@@ -163,8 +163,10 @@ request that names none of them appends.
   new. The number of updated rows then includes them.
 
 The preview sends its rows the same way and undoes that. It marks the values that
-the import would refuse, and the numbers that would be rounded in the other rows. It locks the table only for a moment, as a reader
-does, and gives up after 10 seconds. The rows are shown even then.
+the import would refuse, and the numbers that would be rounded in the other rows.
+It marks at most 10,000 values, and says so when there are more. It locks the
+table only for a moment, as a reader does, and gives up after 10 seconds. The
+rows are shown even then.
 
 - Postgres rounds a number with more decimals than its column keeps, and does not
   call that an error. The preview warns about it in the first 100 rows. As with any `INSERT`, it also
