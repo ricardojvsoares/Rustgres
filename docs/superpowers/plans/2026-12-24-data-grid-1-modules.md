@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make room for the seven steps that follow, and take the grid out of the first page load. Nobody notices a change, apart from one more file soon after the workspace is open.
+**Goal:** Make room for the seven steps that follow, and take the grid out of the first page load. Nobody notices a change, apart from one more file two seconds after the workspace is open.
 
 **Architecture:** What a grid knows and does moves from `Grid.svelte` into small modules in `lib/grid/`, put together by one `GridState`. The component only draws and passes events on. `tabs.svelte.ts` is split into the list of tabs, one tab, one result, and exporting. `LazyGrid.svelte` downloads the grid on its own.
 
@@ -21,7 +21,7 @@
 
 - An action that waits for rows while its tab is left or its result replaced. The grid reads `tab` and `result` each time it needs them, as the component did, and never keeps a copy (2).
 - A button that needs the grid is disabled until it was downloaded. Keeping what is pressed and doing it later was tried, and acted on rows the user no longer looked at (3).
-- The grid is downloaded soon after the workspace is open, so that this is hardly ever seen, but not on the login and connection screens (3).
+- The grid is downloaded two seconds after the workspace is open, so that this is hardly ever seen, but not on the login and connection screens (3).
 - A grid that arrives late leaves the focus where the user put it (3).
 - One root element in every state of `LazyGrid`, or the bar with the pages jumps (3).
 - A grid that is already downloaded has to be drawn at once, not a moment later, or the focus and the buttons miss it (3).
