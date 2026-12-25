@@ -1017,6 +1017,67 @@ async fn hanging_up_stops_postgres() {
     .await;
 }
 
+/// A lost network must not cost the user what they have not committed yet.
+#[tokio::test]
+async fn hanging_up_leaves_the_transaction_of_the_user_alone() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let client = db.client().await;
+        client.batch_execute("create table kept(a int)").await.unwrap();
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok()
+        };
+        // Begins a transaction, writes a row, and hangs up while Postgres works on a `FETCH`.
+        let hang_up = async |old: bool, sql: &str, row: u32| {
+            run(&format!("begin; insert into kept values ({row})")).await;
+            let result = open(&app, &id, sql).await;
+            let (path, end) = match old {
+                false => prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await,
+                true => (
+                    format!("/api/tabs/t/results/{result}/export?format=csv&key=k{row}&name=x"),
+                    format!("/api/tabs/t/exports/k{row}"),
+                ),
+            };
+            let waiting = tokio::spawn({
+                let app = app.clone();
+                async move { app.get(&path).await.status }
+            });
+            until(&client, &running("FETCH 2000")).await;
+            waiting.abort();
+            // The tab is busy until Postgres has finished.
+            let early = tokio::time::timeout(Duration::from_millis(300), app.get(&end)).await;
+            assert!(early.is_err(), "Postgres was stopped");
+            (result, end)
+        };
+        let short = SLOW.replace("0.01", "0.001");
+        for (old, row) in [(false, 1), (true, 2)] {
+            let (result, end) = hang_up(old, &short, row).await;
+            assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500")).await;
+            assert_eq!(page.ok().lines().ok().rows().len(), 500);
+            run("commit").await;
+            let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
+            assert_eq!(count.get::<_, i64>(0), i64::from(row));
+        }
+        // Stop is another matter: it works at once, and fails the transaction as always.
+        for (old, row) in [(false, 3), (true, 4)] {
+            let (_, end) = hang_up(old, SLOW, row).await;
+            let stopped = async {
+                app.post("/api/tabs/t/cancel", json!({})).await.ok();
+                app.get(&end).await.ok().json()
+            };
+            let limit = Duration::from_secs(5);
+            let end = tokio::time::timeout(limit, stopped).await.expect("Stop does nothing");
+            assert_eq!(end["error"], "The statement was cancelled.");
+            assert_eq!(run("rollback").await.one("tx")["state"], "auto");
+        }
+        let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
+        assert_eq!(count.get::<_, i64>(0), 2);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn one_stop_ends_every_export_of_a_tab() {
     both(|db| async move {

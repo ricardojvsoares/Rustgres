@@ -978,10 +978,15 @@ impl Session {
         let Download { order, ending, stops } = download;
         let state = &mut *self.start().await;
         let mut rows = 0;
+        // A cancel would fail the user's transaction, and a lost network is no wish to lose it.
+        let spare = state.cursor.as_ref().is_some_and(|cursor| cursor.holder == Holder::User);
         // The user may have stopped it while it waited for its turn.
         let ended = if self.exports.stops() == stops {
             let work = self.write_rows(state, &order, &mut rows, &out);
             let hung_up = async {
+                if spare {
+                    pending::<()>().await;
+                }
                 out.closed().await;
                 Stopped::HungUp
             };
