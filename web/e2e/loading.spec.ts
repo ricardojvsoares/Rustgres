@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, test, type Backend } from "./fixtures";
+import { expect, login, test, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, setting, treeItem } from "./helpers";
 
 /** Everything the page needs for its first screen is there by now, so this only stops what is loaded later. */
@@ -309,6 +309,47 @@ late("another try for the rows of a query leads back to the editor", async ({ wo
   await page.keyboard.press("Control+End");
   await page.keyboard.type(" -- more");
   await expect(editor(page)).toHaveText("select 'here' as a -- more");
+});
+
+test("the grid is downloaded once the workspace is open, and not before", async ({ page, backend }) => {
+  const asked: string[] = [];
+  page.on("request", (request) => request.url().includes("/assets/Grid-") && asked.push(request.url()));
+  await page.clock.install();
+  await page.goto("/");
+  await expect(page.getByLabel("Password")).toBeVisible();
+  await page.clock.runFor(60_000);
+  await login(page);
+  await expect(page.getByLabel("Database")).toBeVisible();
+  await page.clock.runFor(60_000);
+  await backend.connect();
+  await page.reload();
+  await expect(editor(page)).toBeVisible();
+  // Leaving the workspace puts it off.
+  await command(page, "Manage connections");
+  await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
+  await page.clock.runFor(60_000);
+  expect(asked).toEqual([]);
+  const arrived = page.waitForResponse((r) => /Grid-.*\.js/.test(r.url()));
+  await button(page, "Open shop").click();
+  await expect(editor(page)).toBeVisible();
+  await page.clock.runFor(60_000);
+  await (await arrived).finished();
+  asked.length = 0;
+  await run(page, "select 'here' as a");
+  await expect(cell(page, "here")).toBeVisible();
+  expect(asked).toEqual([]);
+});
+
+late("nothing is said when the grid cannot be downloaded early", async ({ workspace: page, download }) => {
+  const failed = page.waitForEvent("requestfailed", (request) => /Grid-.*\.js/.test(request.url()));
+  download.fail();
+  await failed;
+  await expect(editor(page)).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  download.arrive();
+  await run(page, "select 'here' as a");
+  await expect(cell(page, "here")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 /** Answers late, so that the page is drawn while it waits. */
