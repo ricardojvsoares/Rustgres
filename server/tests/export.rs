@@ -724,9 +724,6 @@ async fn a_file_can_be_fetched_once() {
         for _ in 0..2 {
             assert_eq!(app.get(&end).await.ok().json(), json!({ "rows": 1200, "error": null }));
         }
-        // The next export forgets it.
-        prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
-        assert_eq!(app.get(&path).await.status, 404);
         assert_eq!(app.get("/api/tabs/nobody/exports/e1").await.status, 404);
         assert_eq!(app.get("/api/tabs/nobody/exports/e1/file").await.status, 404);
     })
@@ -865,6 +862,37 @@ async fn hanging_up_stops_postgres() {
             let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=99999")).await;
             assert_eq!(page.ok().lines().ok().rows().len(), 1);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_ends_of_exports_are_kept_for_a_while() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, MANY).await;
+        let csv = json!({ "format": "csv", "name": "x" });
+        let mut ends = Vec::new();
+        for _ in 0..18 {
+            let (path, end) = prepared(&app, &result, csv.clone()).await;
+            app.get(&path).await.ok();
+            ends.push(end);
+        }
+        let _another = prepared(&app, &result, csv).await;
+        let asked = async {
+            // Each new one makes room by forgetting the oldest that has ended.
+            for end in &ends[..2] {
+                assert_eq!(app.get(end).await.status, 404);
+            }
+            for end in &ends[2..] {
+                let whole = json!({ "rows": 1200, "error": null });
+                assert_eq!(app.get(end).await.ok().json(), whole);
+            }
+            let never = format!("/api/tabs/t/exports/e{}", "0".repeat(32));
+            assert_eq!(app.get(&never).await.status, 404);
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, asked).await.expect("an unknown key is waited for");
     })
     .await;
 }

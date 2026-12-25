@@ -3,7 +3,7 @@
 use super::export::Choices;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -14,6 +14,8 @@ use tokio::{
 
 /// How long a download has to begin.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(30);
+/// How many ended exports of a tab can still be asked how they ended.
+const ENDS: usize = 16;
 
 /// What to write.
 #[derive(Debug, Clone)]
@@ -51,6 +53,7 @@ pub enum NotBegun {
 }
 
 struct Export {
+    key: String,
     /// Taken when the download begins. The page of 0.2 asks for the end before there is an order.
     waiting: Option<(Option<Order>, Ending)>,
     /// When it is too late to begin.
@@ -73,14 +76,26 @@ impl Export {
     }
 }
 
+#[derive(Default)]
+struct Kept {
+    /// The newest last.
+    exports: VecDeque<Export>,
+}
+
+impl Kept {
+    fn get(&mut self, key: &str) -> Option<&mut Export> {
+        self.exports.iter_mut().find(|export| export.key == key)
+    }
+}
+
 pub struct Exports {
-    exports: Mutex<HashMap<String, Export>>,
+    kept: Mutex<Kept>,
     begin_within: Duration,
 }
 
 impl Exports {
     pub fn new(begin_within: Duration) -> Exports {
-        Exports { exports: Mutex::default(), begin_within }
+        Exports { kept: Mutex::default(), begin_within }
     }
 
     /// Keeps an order until its download begins, and returns its new key.
@@ -92,17 +107,24 @@ impl Exports {
         Ok(key)
     }
 
-    fn insert(&self, exports: &mut HashMap<String, Export>, key: &str, order: Option<Order>) {
-        exports.retain(|_, export| export.is_open());
+    fn insert(&self, kept: &mut Kept, key: &str, order: Option<Order>) {
+        let ended = kept.exports.iter().filter(|export| !export.is_open()).count();
+        let mut too_many = ended.saturating_sub(ENDS);
+        kept.exports.retain(|export| {
+            let forget = too_many > 0 && !export.is_open();
+            too_many -= usize::from(forget);
+            !forget
+        });
         let (ending, end) = watch::channel(None);
         let until = Instant::now() + self.begin_within;
-        exports.insert(key.to_owned(), Export { waiting: Some((order, ending)), until, end });
+        let waiting = Some((order, ending));
+        kept.exports.push_back(Export { key: key.to_owned(), waiting, until, end });
     }
 
     /// Takes the order, which only one download can have.
     pub fn begin(&self, key: &str) -> Result<Download, NotBegun> {
-        let mut exports = self.lock();
-        let export = exports.get_mut(key).ok_or(NotBegun::Unknown)?;
+        let mut kept = self.lock();
+        let export = kept.get(key).ok_or(NotBegun::Unknown)?;
         if Instant::now() >= export.until {
             export.give_up(&self.late());
         }
@@ -121,44 +143,44 @@ impl Exports {
 
     /// The page of 0.2 chooses the key, and sends it with the download.
     pub fn begin_unprepared(&self, key: &str, order: Order) -> Result<Download, NotBegun> {
-        let mut exports = self.lock();
-        match exports.get_mut(key) {
+        let mut kept = self.lock();
+        match kept.get(key) {
             Some(export) => {
                 if let Some((waiting, _)) = &mut export.waiting {
                     *waiting = Some(order);
                 }
             }
-            None => self.insert(&mut exports, key, Some(order)),
+            None => self.insert(&mut kept, key, Some(order)),
         }
-        drop(exports);
+        drop(kept);
         self.begin(key)
     }
 
     /// Waits until an export has ended. When its download does not begin in time, that ends it.
-    pub async fn end(&self, key: &str) -> Exported {
+    pub async fn end(&self, key: &str) -> Result<Exported, NotBegun> {
         let (end, until) = {
-            let mut exports = self.lock();
-            // The page of 0.2 may ask before its download has begun.
-            if !exports.contains_key(key) {
-                self.insert(&mut exports, key, None);
+            let mut kept = self.lock();
+            // The page of 0.2 may ask before its download has begun. Its keys look different.
+            if kept.get(key).is_none() && !(key.len() == 33 && key.starts_with('e')) {
+                self.insert(&mut kept, key, None);
             }
-            let Some(export) = exports.get(key) else { return stopped() };
+            let export = kept.get(key).ok_or(NotBegun::Unknown)?;
             (export.end.clone(), export.until)
         };
         tokio::select! {
             biased;
-            exported = ended(end.clone()) => return exported,
+            exported = ended(end.clone()) => return Ok(exported),
             () = sleep_until(until) => {}
         }
-        if let Some(export) = self.lock().get_mut(key) {
+        if let Some(export) = self.lock().get(key) {
             export.give_up(&self.late());
         }
-        ended(end).await
+        Ok(ended(end).await)
     }
 
     /// Ends the exports whose downloads have not begun.
     pub fn give_up(&self, reason: &str) {
-        self.lock().values_mut().for_each(|export| export.give_up(reason));
+        self.lock().exports.iter_mut().for_each(|export| export.give_up(reason));
     }
 
     fn late(&self) -> String {
@@ -169,8 +191,8 @@ impl Exports {
         )
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Export>> {
-        self.exports.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

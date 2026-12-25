@@ -484,7 +484,7 @@ pub async fn export_end(
     Path((id, key)): Path<(String, String)>,
 ) -> Result<Json<Exported>> {
     let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
-    Ok(Json(session.export_end(&key).await))
+    Ok(Json(session.export_end(&key).await.map_err(not_begun)?))
 }
 
 /// Direct results are held only by the browser, which sends them back to be written.

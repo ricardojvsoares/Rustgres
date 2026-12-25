@@ -1040,7 +1040,7 @@ impl Session {
     }
 
     /// Waits for an export to end.
-    pub async fn export_end(&self, key: &str) -> Exported {
+    pub async fn export_end(&self, key: &str) -> Result<Exported, NotBegun> {
         self.exports.end(key).await
     }
 
