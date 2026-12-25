@@ -409,6 +409,32 @@ test("a byte order mark counts more than a choice for another file", async ({ wo
   await give(page, "c.csv", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("id,name\n1,Zo\xeb\n", "latin1")]));
   await button(page, "Read it as Windows-1252, Western European").click();
   await expect(line(page, 1)).toContainText("Zoë");
+  await expect(target(page, "id")).toHaveValue("id");
+});
+
+test("columns without names are matched anew in the next file", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "a.csv", "1,Ann\n");
+  await field(page, "The first row holds the names").uncheck();
+  await button(page, "Match the columns in order").click();
+  await expect(target(page, "column_2")).toHaveValue("name");
+  await target(page, "column_1").selectOption("note");
+  // The same file may have been corrected.
+  await give(page, "a.csv", "2,Bob\n");
+  await expect(line(page, 1)).toContainText("Bob");
+  await expect(target(page, "column_1")).toHaveValue("note");
+  await give(page, "b.csv", "Eve,3\n");
+  await expect(line(page, 1)).toContainText("Eve");
+  await expect(target(page, "column_1")).toHaveValue("");
+  await expect(target(page, "column_2")).toHaveValue("");
+  await expect(reviewButton(page)).toBeDisabled();
+  // Names mean the same in every file.
+  await field(page, "The first row holds the names").check();
+  await give(page, "c.csv", "id,who\n4,Kim\n");
+  await target(page, "who").selectOption("name");
+  await give(page, "d.csv", "id,who\n5,Lea\n");
+  await expect(line(page, 1)).toContainText("Lea");
+  await expect(target(page, "who")).toHaveValue("name");
 });
 
 test("a first row that is too long for the preview is not called no rows", async ({ workspace: page, backend }) => {

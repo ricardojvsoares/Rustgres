@@ -1,6 +1,6 @@
 //! Values that nobody may see by accident.
 
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 use std::fmt;
 
 /// A password, a key, or a text that contains one. It prints as stars, so that no log, error or
@@ -37,6 +37,11 @@ impl From<&str> for Secret {
     fn from(text: &str) -> Self {
         Secret(text.to_owned())
     }
+}
+
+/// For a field that the user must get back, as in `#[serde(serialize_with = "reveal")]`.
+pub fn reveal<S: Serializer>(secret: &Secret, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(secret.expose())
 }
 
 impl<'de> Deserialize<'de> for Secret {

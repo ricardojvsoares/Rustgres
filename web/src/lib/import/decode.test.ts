@@ -115,6 +115,18 @@ test("a byte order mark decides, and is not text", async () => {
   }
 });
 
+test("the mark of UTF-8 is not text either when the file turns out to be something else", async () => {
+  const bytes = file([0xef, 0xbb, 0xbf], western("né"));
+  for (let size = 1; size <= 20; size++) {
+    const found = await read(bytes, "windows-1252", size);
+    expect(found.map((part) => part.text).join("")).toBe("né");
+    expect(found.at(-1)!.read).toBe(bytes.size);
+  }
+  expect((await failure(file([0xef, 0xbb, 0xbf], utf8("a\n"), [0xff]), "shift_jis")).message).toContain("Line 2, byte 6:");
+  // Inside a file the same bytes are what they are.
+  expect((await read(file(western("n"), [0xef, 0xbb, 0xbf]), "windows-1252"))[0]!.text).toBe("nï»¿");
+});
+
 test("UTF-16 without a mark is recognised by its zero bytes", () => {
   expect(guessEncoding(utf16("id,name\n1,Zoë\n", true))).toBe("utf-16le");
   expect(guessEncoding(utf16("id,name\n1,Zoë\n", false))).toBe("utf-16be");

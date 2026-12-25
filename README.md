@@ -130,6 +130,9 @@ table…** to create the table from the file, with names and types that you can
 change. Values that do not fit are marked before you import. You see the SQL
 first, and if anything fails, nothing changes.
 
+A `json` column keeps lists and objects as the file has them. A single text
+keeps its value, but not its escapes: `"\u00e9"` becomes `"é"`.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/import-dark.png">
   <img alt="A CSV file matched with the columns of a table, and a note that one value would be changed" src="docs/images/import-light.png">

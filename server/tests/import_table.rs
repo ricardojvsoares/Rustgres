@@ -259,6 +259,13 @@ async fn a_json_text_stays_a_text_in_a_json_column() {
             "select jsonb_typeof(a), a #>> '{}', json_typeof(b), b #>> '{}', c #>> '{}' from t";
         let expected = [r#"(string,1,string,"say ""hi""",x)"#];
         assert_eq!(texts(&client, kinds).await, expected);
+        // Lists and objects stay as they are written. Of a text only the value does.
+        client.batch_execute("truncate t").await.unwrap();
+        let file = r#"{"b": "\u00e9 \/"}"#.to_owned() + "\n" + r#"{"b": {"x" : "\u00e9 \/"}}"#;
+        import(&db, same("jsonl", "t", &["b"]), &file).await.unwrap();
+        let written = client.query("select b::text from t", &[]).await.unwrap();
+        let written: Vec<String> = written.iter().map(|row| row.get(0)).collect();
+        assert_eq!(written, [r#""é /""#, r#"{"x" : "\u00e9 \/"}"#]);
         // In a CSV file the same text is the JSON itself.
         import(&db, same("csv", "t", &["a"]), "a\n1\n").await.unwrap();
         let kinds = "select jsonb_typeof(a) from t where b is null";
@@ -1444,7 +1451,9 @@ async fn cancel_asks_until_it_is_heard() {
             .batch_execute(
                 "create table t(a int);
                  create function deaf() returns trigger language plpgsql as $$ begin
-                     begin perform pg_sleep(60); exception when query_canceled then end;
+                     for n in 1..2 loop
+                         begin perform pg_sleep(60); exception when query_canceled then end;
+                     end loop;
                      perform pg_sleep(60);
                      return new;
                  end $$;
@@ -1459,7 +1468,9 @@ async fn cancel_asks_until_it_is_heard() {
             tokio::time::timeout(Duration::from_secs(20), import.cancel()).await
         });
         assert_eq!(cancelled, Ok(true));
-        assert!(finished.is_err());
+        // Postgres has stopped, and was not given up.
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        assert_eq!(fail.message, "The import was cancelled, and nothing was written.");
     })
     .await;
 }

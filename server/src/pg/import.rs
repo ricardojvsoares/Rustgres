@@ -39,8 +39,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
-use tokio_postgres::{Client, Statement, error::SqlState, types::Type};
+use tokio::sync::{Mutex, watch};
+use tokio_postgres::{
+    Client, Statement,
+    error::{DbError, SqlState},
+    types::Type,
+};
 
 /// About how much text goes to Postgres at a time.
 const PIECE: usize = 64 * 1024;
@@ -49,8 +53,15 @@ const PIECE: usize = 64 * 1024;
 const LONG: usize = 1024;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
+/// How long a request to stop can be without an answer before another one does not wait for it.
+const CANCEL_LOST: Duration = Duration::from_secs(5);
+/// How long Postgres gets to stop, before nobody waits for it any more.
+const CANCEL_LIMIT: Duration = Duration::from_secs(10);
 /// The most invalid values that are described.
 const MAX_PROBLEMS: usize = 1000;
+/// Where Postgres finds out that a row does not fit into a page. That depends on its values, so it
+/// cannot be known before.
+const TOO_WIDE: &str = "RelationGetBufferForTuple";
 /// What to say when the rows were judged by a table that is not the same any more.
 const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
                        Import the file again.";
@@ -59,6 +70,7 @@ const READ_ONLY: &str = "This connection is read-only.";
 const MAX_DIMENSIONS: usize = 6;
 /// The temporary table.
 const STAGE: &str = "pg_temp.rustgres_import";
+const NOT_STOPPED: &str = "Postgres did not stop its work within 10 seconds";
 /// What nobody can know after a connection was lost during `COMMIT`.
 const UNKNOWN: &str = "The connection was lost while Postgres was saving the rows, so they may be \
                        in the table or not. Look before you import them again.";
@@ -195,6 +207,8 @@ pub struct Import {
     canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     cancelled: AtomicBool,
+    /// Whether Postgres did not stop in time. Work then ends without its answer.
+    given_up: watch::Sender<bool>,
     last_used: SyncMutex<Instant>,
     stage: Mutex<Stage>,
 }
@@ -308,6 +322,7 @@ impl Import {
             canceller,
             lost,
             cancelled: AtomicBool::new(false),
+            given_up: watch::Sender::new(false),
             last_used: SyncMutex::new(Instant::now()),
             stage: Mutex::new(Stage::Open(Box::new(open))),
         };
@@ -385,14 +400,17 @@ impl Import {
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
         *stage = Stage::Unknown(PgFail::new(FailKind::Connection, UNKNOWN));
-        match client.batch_execute("COMMIT").await {
-            Ok(()) => {
+        match self.answer(client.batch_execute("COMMIT")).await {
+            Some(Ok(())) => {
                 *stage = Stage::Committed(outcome.clone());
                 self.touch();
                 Ok(outcome)
             }
-            Err(e) => {
-                let mut fail = self.fail(e);
+            failed => {
+                let mut fail = match failed {
+                    Some(Err(e)) => self.fail(e),
+                    _ => PgFail::new(FailKind::Connection, format!("{NOT_STOPPED}.")),
+                };
                 if fail.kind == FailKind::Connection {
                     fail.message = format!("{UNKNOWN} ({})", fail.message);
                     *stage = Stage::Unknown(fail.clone());
@@ -405,27 +423,38 @@ impl Import {
     }
 
     /// Undoes everything. False when the import was already committed, or may have been because
-    /// the connection was lost at that moment.
+    /// the connection was lost at that moment. A server that does not stop cannot make this last
+    /// longer than `CANCEL_LIMIT`.
     pub async fn cancel(&self) -> bool {
         // Work that runs sees this before its next statement, and the lock is free only after
         // that work has ended. So the import is either committed by then, or never will be.
         self.cancelled.store(true, Ordering::SeqCst);
         let mut lock = pin!(self.stage.lock());
-        let mut stage = loop {
-            // A request that arrives between two statements has no effect, so repeat it.
-            let ask = async {
-                let _ = self.canceller.cancel().await;
-                tokio::time::sleep(CANCEL_AGAIN).await;
-            };
-            tokio::select! {
-                biased;
-                stage = &mut lock => break stage,
-                () = ask => {}
+        // The answer to the first request can stay away, and the statement goes on.
+        let later = async {
+            tokio::time::sleep(CANCEL_LOST).await;
+            self.ask_to_stop().await;
+        };
+        let ask = async { tokio::join!(self.ask_to_stop(), later) };
+        let mut stage = tokio::select! {
+            biased;
+            stage = &mut lock => stage,
+            _ = tokio::time::timeout(CANCEL_LIMIT, ask) => {
+                self.given_up.send_replace(true);
+                lock.await
             }
         };
         // Without its connection the transaction is rolled back.
         drop(stage.take());
         matches!(*stage, Stage::Undone)
+    }
+
+    /// Never ends. A request that arrives between two statements has no effect, so repeat it.
+    async fn ask_to_stop(&self) {
+        loop {
+            let _ = self.canceller.cancel().await;
+            tokio::time::sleep(CANCEL_AGAIN).await;
+        }
     }
 
     /// Counts the idle time from now. Work does this at its end, before others can see that it has
@@ -501,7 +530,27 @@ impl Import {
         work: impl Future<Output = Result<T, tokio_postgres::Error>>,
     ) -> Result<T, ImportFail> {
         self.go_on()?;
-        work.await.map_err(|e| self.fail(e).into())
+        match self.answer(work).await {
+            Some(result) => result.map_err(|e| self.fail(e).into()),
+            // `COMMIT` is no step, so Postgres cannot save the rows any more.
+            None => {
+                let message = format!(
+                    "{} {NOT_STOPPED}, so the table may stay locked until it does.",
+                    cancelled().message
+                );
+                Err(PgFail::new(FailKind::Cancelled, message).into())
+            }
+        }
+    }
+
+    /// Waits for Postgres. Returns nothing when it was asked to stop, and did not in time.
+    async fn answer<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut given_up = self.given_up.subscribe();
+        tokio::select! {
+            biased;
+            result = work => Some(result),
+            _ = given_up.wait_for(|given_up| *given_up) => None,
+        }
     }
 
     fn go_on(&self) -> Result<(), ImportFail> {
@@ -517,7 +566,16 @@ impl Import {
         if let Some(reason) = lost.as_ref().filter(|_| e.is_closed()) {
             return PgFail { kind: FailKind::Connection, ..reason.clone() };
         }
+        // The code is the same for other limits, and the message has many languages.
+        let too_wide = e.as_db_error().and_then(DbError::routine) == Some(TOO_WIDE);
         let mut fail = PgFail::from(e);
+        if too_wide {
+            fail.message = format!(
+                "A row takes more space than Postgres has for one, so nothing was written. That \
+                 happens with very many columns, so leave some of them out. ({})",
+                fail.message
+            );
+        }
         if fail.is(&SqlState::UNTRANSLATABLE_CHARACTER)
             && let Some(c) = named_character(&fail.message)
         {

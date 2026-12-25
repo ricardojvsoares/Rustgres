@@ -75,7 +75,7 @@ pub async fn save(
         id,
         connection_id: form.connection_id,
         title: form.title,
-        sql: form.sql,
+        sql: form.sql.into(),
         position: form.position,
         revision: form.revision,
     };
@@ -656,7 +656,7 @@ impl Recorder {
                 };
                 self.record(status, |entry| {
                     entry.ms = Some(*ms as i64);
-                    entry.error = Some(error.message.clone());
+                    entry.error = Some(error.message.clone().into());
                 });
             }
             _ => {}
@@ -667,7 +667,7 @@ impl Recorder {
         let Some(sql) = self.running.take() else { return };
         let mut entry = NewHistory {
             connection_id: self.connection_id.clone(),
-            sql,
+            sql: sql.into(),
             ms: None,
             rows: None,
             rows_partial: false,

@@ -1,7 +1,7 @@
 //! The statements that ran, and figures worked out from them.
 
 use super::{Result, Store};
-use crate::sql::mask_secrets;
+use crate::{secret::Secret, sql::mask_secrets};
 use rusqlite::{
     Row, params,
     types::{FromSql, FromSqlResult, ValueRef},
@@ -44,13 +44,14 @@ impl FromSql for HistoryStatus {
 #[derive(Debug, Clone)]
 pub struct NewHistory {
     pub connection_id: String,
-    pub sql: String,
+    /// As it ran, so it can hold a password. `add_history` hides that here and in the error.
+    pub sql: Secret,
     pub ms: Option<i64>,
     pub rows: Option<i64>,
     /// Whether there were more rows than `rows`.
     pub rows_partial: bool,
     pub status: HistoryStatus,
-    pub error: Option<String>,
+    pub error: Option<Secret>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,8 +144,8 @@ pub(super) fn hide(error: String, secrets: &[String]) -> String {
 impl Store {
     /// Adds a statement, without the passwords in it.
     pub fn add_history(&self, entry: &NewHistory) -> Result<()> {
-        let (sql, secrets) = mask_secrets(&entry.sql);
-        let error = entry.error.clone().map(|error| hide(error, &secrets));
+        let (sql, secrets) = mask_secrets(entry.sql.expose());
+        let error = entry.error.as_ref().map(|error| hide(error.expose().clone(), &secrets));
         let mut db = self.db();
         let tx = db.transaction()?;
         tx.execute(

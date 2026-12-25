@@ -3,7 +3,10 @@
 mod common;
 
 use common::both;
-use rustgres::pg::connect::ConnConfig;
+use rustgres::{
+    pg::connect::ConnConfig,
+    store::{EditorTab, HistoryStatus, NewHistory, NewSavedQuery, Store},
+};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -178,6 +181,34 @@ const WRONG_URLS: [&str; 11] = [
     "postgres://ana:pa@SECRET?x@db/shop",
     "postgres://ana:4711?SECRET@db/shop",
 ];
+
+/// A statement can hold a password. It is hidden only when it is stored, and its error too.
+#[test]
+fn what_was_run_or_saved_is_not_printed() {
+    let run = NewHistory {
+        connection_id: "a".into(),
+        sql: "alter role me password 'sql-secret'".into(),
+        ms: None,
+        rows: None,
+        rows_partial: false,
+        status: HistoryStatus::Failed,
+        error: Some("syntax error at or near \"sql-secret\"".into()),
+    };
+    let query = json!({ "name": "a", "sql": "alter role me password 'sql-secret'" });
+    let query: NewSavedQuery = serde_json::from_value(query).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Some([7; 32])).unwrap();
+    let saved = store.create_saved_query(&query).unwrap();
+    let tab = EditorTab {
+        id: "t".into(),
+        connection_id: "a".into(),
+        title: "query1".into(),
+        sql: "alter role me password 'sql-secret'".into(),
+        position: 0,
+        revision: 0,
+    };
+    assert_absent(&format!("{run:?} {query:?} {saved:?} {tab:?}"), &["sql-secret"]);
+}
 
 /// Whoever starts the program with an address meant `DATABASE_URL`.
 #[cfg(unix)]

@@ -112,13 +112,15 @@ export class ImportState implements Importing {
   skipInvalid = $state(false);
   /** Where the columns go, for each table that was looked at. */
   private chosen = $state.raw<ReadonlyMap<number, Chosen>>(new Map());
+  /** The same while the first row holds no names. Those that the columns get instead mean something only in one file. */
+  private chosenUnnamed = $state.raw<ReadonlyMap<number, Chosen>>(new Map());
 
   /** Whether the import makes a new table. There is no `object` then. */
   creating = $state(false);
   /** The name of the new table, once the user typed one. */
   private typed = $state<string>();
   private drafts = $state.raw<ReadonlyMap<string, Draft>>(new Map());
-  /** The same while the first row holds no names. Those that the columns get instead mean something only in one file. */
+  /** The same while the first row holds no names. */
   private unnamed = $state.raw<ReadonlyMap<string, Draft>>(new Map());
   /** The types that stopped the last import, for columns of the file. */
   private wrong = $state.raw<ReadonlyMap<string, Kind>>(new Map());
@@ -198,7 +200,10 @@ export class ImportState implements Importing {
     if (file) {
       if (this.ending !== ending(file)) this.decided.clear();
       this.ending = ending(file);
-      if (this.lastName !== file.name) this.unnamed = new Map();
+      if (this.lastName !== file.name) {
+        this.unnamed = new Map();
+        this.chosenUnnamed = new Map();
+      }
       this.lastName = file.name;
     }
     this.chosenBefore = true;
@@ -489,11 +494,14 @@ export class ImportState implements Importing {
   rest = $derived(leftOver(this.names, this.target?.columns ?? [], this.mapping));
 
   private get choices(): Chosen {
-    return this.chosen.get(this.object?.oid ?? 0) ?? new Map();
+    const chosen = this.hasNames ? this.chosen : this.chosenUnnamed;
+    return chosen.get(this.object?.oid ?? 0) ?? new Map();
   }
 
   private setChoices(choices: Chosen) {
-    this.chosen = new Map(this.chosen).set(this.object?.oid ?? 0, choices);
+    const chosen = new Map(this.hasNames ? this.chosen : this.chosenUnnamed).set(this.object?.oid ?? 0, choices);
+    if (this.hasNames) this.chosen = chosen;
+    else this.chosenUnnamed = chosen;
     this.refresh();
   }
 

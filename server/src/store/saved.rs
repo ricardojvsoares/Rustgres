@@ -1,6 +1,7 @@
 //! Queries the user keeps by name.
 
 use super::{Result, Store};
+use crate::secret::{Secret, reveal};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +12,7 @@ pub struct NewSavedQuery {
     /// Empty when the query is in no folder.
     #[serde(default)]
     pub folder: String,
-    pub sql: String,
+    pub sql: Secret,
     #[serde(default)]
     pub favorite: bool,
     /// The connection it is meant for. `None` fits any.
@@ -25,7 +26,8 @@ pub struct SavedQuery {
     pub id: i64,
     pub name: String,
     pub folder: String,
-    pub sql: String,
+    #[serde(serialize_with = "reveal")]
+    pub sql: Secret,
     pub favorite: bool,
     pub connection_id: Option<String>,
     /// Seconds since 1970.
@@ -40,7 +42,7 @@ fn saved(row: &Row) -> rusqlite::Result<SavedQuery> {
         id: row.get(0)?,
         name: row.get(1)?,
         folder: row.get(2)?,
-        sql: row.get(3)?,
+        sql: Secret::new(row.get(3)?),
         favorite: row.get(4)?,
         connection_id: row.get(5)?,
         created_at: row.get(6)?,
@@ -64,7 +66,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5) RETURNING {COLUMNS}"
         );
         let NewSavedQuery { name, folder, sql: text, favorite, connection_id } = query;
-        let values = params![name, folder, text, favorite, connection_id];
+        let values = params![name, folder, text.expose(), favorite, connection_id];
         Ok(self.db().query_row(&sql, values, saved)?)
     }
 
@@ -76,7 +78,7 @@ impl Store {
              WHERE id = ?1 RETURNING {COLUMNS}"
         );
         let NewSavedQuery { name, folder, sql: text, favorite, connection_id } = query;
-        let values = params![id, name, folder, text, favorite, connection_id];
+        let values = params![id, name, folder, text.expose(), favorite, connection_id];
         Ok(self.db().query_row(&sql, values, saved).optional()?)
     }
 

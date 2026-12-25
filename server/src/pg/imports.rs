@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
+use tokio::task::JoinSet;
 
 pub struct Entry {
     /// The id of the saved connection.
@@ -58,13 +59,20 @@ impl Imports {
         undone
     }
 
-    /// Undoes what is open on a connection that was deleted.
+    /// Undoes what is open on a connection that was deleted. All together, because each may wait
+    /// for a server that does not answer.
     pub async fn close(&self, connection: &str) {
         let of_it = |(id, entry): (&String, &Arc<Entry>)| (id.clone(), entry.clone());
         let mut open: Vec<_> = lock(&self.entries).iter().map(of_it).collect();
         open.retain(|(_, entry)| entry.connection == connection);
+        let mut undoing = JoinSet::new();
         for (id, entry) in open {
-            self.cancel(&id, &entry).await;
+            undoing.spawn(async move { entry.import.cancel().await.then_some(id) });
+        }
+        let undone = undoing.join_all().await;
+        let mut entries = lock(&self.entries);
+        for id in undone.iter().flatten() {
+            entries.remove(id);
         }
     }
 }
