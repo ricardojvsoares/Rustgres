@@ -120,6 +120,8 @@ pub struct Session {
     stopped: watch::Sender<Option<Stopped>>,
     /// Held while a cancel is on its way to Postgres.
     cancelling: Mutex<()>,
+    /// Whether an export waits for the browser, and not for Postgres.
+    delivering: AtomicBool,
     exports: Exports,
     state: Mutex<State>,
 }
@@ -175,6 +177,7 @@ impl Session {
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
             cancelling: Mutex::default(),
+            delivering: AtomicBool::new(false),
             exports: Exports::new(BEGIN_WITHIN),
             state: Mutex::new(State {
                 cursor: None,
@@ -1021,11 +1024,14 @@ impl Session {
     /// Hands over a part of the file. Returns false when the user cancelled before the browser
     /// took it, because a download can stand still for as long as the browser likes.
     async fn deliver(&self, part: Vec<u8>, out: &Parts) -> Result<bool, Stop> {
-        tokio::select! {
+        self.delivering.store(true, Ordering::SeqCst);
+        let delivered = tokio::select! {
             biased;
             sent = out.send(part) => sent.map(|()| true).map_err(|_| Stop::Closed),
             () = self.cancelled() => Ok(false),
-        }
+        };
+        self.delivering.store(false, Ordering::SeqCst);
+        delivered
     }
 
     /// Waits for an export to end.
@@ -1159,6 +1165,11 @@ impl Session {
             return Ok(());
         }
         self.set_stopped(Some(Stopped::ByUser));
+        // Postgres is done with the rows that wait for the browser. Without a request, none can
+        // arrive too late.
+        if self.delivering.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.canceller.cancel().await
     }
 
