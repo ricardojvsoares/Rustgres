@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make room for the seven steps that follow, and take the grid out of the first page load. Nobody notices a change, apart from one more file with the first result.
+**Goal:** Make room for the seven steps that follow, and take the grid out of the first page load. Nobody notices a change, apart from one more file soon after the workspace is open.
 
-**Architecture:** What a grid knows and does moves from `Grid.svelte` into small modules in `lib/grid/`, put together by one `GridState`. The component only draws and passes events on. `tabs.svelte.ts` is split into the list of tabs, one tab, one result, and exporting. `LazyGrid.svelte` downloads the grid with the first result.
+**Architecture:** What a grid knows and does moves from `Grid.svelte` into small modules in `lib/grid/`, put together by one `GridState`. The component only draws and passes events on. `tabs.svelte.ts` is split into the list of tabs, one tab, one result, and exporting. `LazyGrid.svelte` downloads the grid on its own.
 
 **Tech stack:** Svelte 5.
 
@@ -20,7 +20,9 @@
 ## Review focus
 
 - An action that waits for rows while its tab is left or its result replaced. The grid reads `tab` and `result` each time it needs them, as the component did, and never keeps a copy (2).
-- A button pressed before the grid is there still works, or Next page is lost on a slow computer (3).
+- A button that needs the grid is disabled until it was downloaded. Keeping what is pressed and doing it later was tried, and acted on rows the user no longer looked at (3).
+- The grid is downloaded soon after the workspace is open, so that this is hardly ever seen, but not on the login and connection screens (3).
+- A grid that arrives late leaves the focus where the user put it (3).
 - One root element in every state of `LazyGrid`, or the bar with the pages jumps (3).
 - A grid that is already downloaded has to be drawn at once, not a moment later, or the focus and the buttons miss it (3).
 
@@ -44,8 +46,7 @@
 | `components/Grid.svelte` | Draws the visible rows | |
 | `components/GridHead.svelte` | Draws the headings, and resizes | Menu, dragging and fitting (6) |
 | `components/CellEditor.svelte` | Unchanged | An editor for each type (7) |
-| `components/LazyGrid.svelte` | Downloads the grid, and says so when that fails | |
-| `lib/grid/waiting.ts` | Keeps what is pressed until the grid is there | |
+| `components/LazyGrid.svelte` | Downloads the grid, says so when that fails, and tells the buttons whether it is there | |
 
 `lib/table.svelte.ts` keeps the staged changes and is not changed. `Editing` is the only one that calls it to change them, so step 3 can stage an action as one operation, and step 5 can record it, without looking anywhere else.
 
@@ -72,10 +73,10 @@ Until step 6, the number of a column on screen is its position in the data. Ever
 
 | Measured on 2026-12-24 | Before | After |
 |---|---|---|
-| First page load: page, script, styles, two fonts | 273.0 KB | 267.5 KB |
-| The grid, with the first result | | 8.7 KB |
+| First page load: page, script, styles, two fonts | 273.3 KB | 267.9 KB |
+| The grid, two seconds after the workspace is open | | 8.7 KB |
 | 300 times `ArrowDown`, work of the page | 1.53 s | 1.50 s |
 | 300 frames through 100,000 rows | 2.77 s | 2.75 s |
 | 1,600 columns: 200 times `ArrowRight` | 1.38 s | 1.37 s |
 
-The saving is small, because the grid is small. Later steps add to the part that is loaded with the first result.
+The saving is small, because the grid is small. Later steps add to the part that is loaded later.

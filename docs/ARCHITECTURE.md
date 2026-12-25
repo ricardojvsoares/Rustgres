@@ -96,8 +96,9 @@ staged, `Columns` knows where each column stands, `Viewport` what is in view,
 `Selection` the cursor, and `Editing` makes every change. Keys, the menu, sorting
 and copying are functions beside it. Buttons and commands outside the grid reach
 it through `GridTools`, which the result holds while its grid is on screen.
-`LazyGrid.svelte` downloads the grid with the first result, and keeps what is
-pressed meanwhile.
+`LazyGrid.svelte` draws it once it was downloaded, which happens soon after the
+workspace is open, or with the first result when that comes earlier. Until then,
+buttons that need the grid are disabled (`gridIsHere`).
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
