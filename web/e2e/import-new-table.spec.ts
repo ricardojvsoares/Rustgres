@@ -560,32 +560,6 @@ test("a look for the table does not take a view for it", async ({ workspace: pag
   await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
 });
 
-test("a table whose connection was deleted elsewhere is not opened, nor one that is asked for from another tab", async ({ workspace: page, backend }) => {
-  const errors: Error[] = [];
-  page.on("pageerror", (error) => errors.push(error));
-  await start(page);
-  await run(page);
-  const { open: go, opened } = gate();
-  await page.route("**/api/connections", async (route) => {
-    await opened;
-    await route.continue();
-  });
-  await button(page, "Open table").click();
-  await page.getByRole("tab", { name: "query1" }).click();
-  const answered = page.waitForResponse("**/api/connections");
-  go();
-  await answered;
-  await page.waitForTimeout(300);
-  await expect(page.getByRole("tab", { name: "query1" })).toHaveAttribute("aria-selected", "true");
-  await page.getByRole("tab", { name: "Import into people" }).click();
-  const [mine] = await (await backend.api.get("/api/connections")).json();
-  await backend.api.delete(`/api/connections/${mine.id}`);
-  await button(page, "Open table").click();
-  await expect(page.getByText("The connection was deleted.")).toBeVisible();
-  await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
-  expect(errors).toEqual([]);
-});
-
 test("a list of tables that cannot be read is not in the way of a new table, and can be tried again", async ({ workspace: page, backend }) => {
   await backend.sql("create schema sales; create table sales.orders(id int)");
   await start(page);
@@ -648,4 +622,42 @@ test("without a row of names, another file starts with fresh suggestions", async
   await give(page, "e.csv", "name,id\nx,1\n");
   await settled(page);
   await expect(nameOf(page, "id")).toHaveValue("nr");
+});
+
+test("what stopped one file is not said of another", async ({ workspace: page }) => {
+  await start(page, "a.csv", late("id,amount", "1,5", "2,n/a"));
+  await run(page);
+  await button(page, "Back to the choices").click();
+  const note = screen(page).getByText("The last import stopped at values that do not fit");
+  await expect(note).toBeVisible();
+  await give(page, "b.csv", "id,amount\n1,5\n");
+  await settled(page);
+  await expect(typeOf(page, "amount")).toHaveValue("bigint");
+  await expect(note).toHaveCount(0);
+});
+
+test("a table whose connection was deleted elsewhere is not opened, nor one that is asked for from another tab", async ({ workspace: page, backend }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  await start(page);
+  await run(page);
+  const { open: go, opened } = gate();
+  await page.route("**/api/connections", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await button(page, "Open table").click();
+  await page.getByRole("tab", { name: "query1" }).click();
+  const answered = page.waitForResponse("**/api/connections");
+  go();
+  await answered;
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("tab", { name: "query1" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Import into people" }).click();
+  const [mine] = await (await backend.api.get("/api/connections")).json();
+  await backend.api.delete(`/api/connections/${mine.id}`);
+  await button(page, "Open table").click();
+  await expect(page.getByText("The connection was deleted.")).toBeVisible();
+  await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
 });
