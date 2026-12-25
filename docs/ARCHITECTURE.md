@@ -77,14 +77,23 @@ what Postgres said, as received.
 
 ## Browser
 
-- `lib/*.svelte.ts` hold the state: `tabs` (tabs, results, runs), `table` (staged
-  edits), `catalog`, `history`, `saved`, `layout`, `preferences` and `app`.
+- `lib/*.svelte.ts` hold the state: `tabs` (the list), `tab` (text and runs),
+  `result` (rows and their pages), `table` (staged edits), `catalog`, `history`,
+  `saved`, `layout`, `preferences` and `app`.
 - `lib/api.ts` is the only place that calls the server.
 - `lib/commands.ts` lists every command once. The palette, shortcuts and buttons
   use that list. The commands in `WORKSPACE` are off while a connection screen
   covers the workspace.
-- `lib/grid/` holds the grid's arithmetic and its cache of pages, without any
-  markup. `Grid.svelte` draws only the visible cells.
+- `lib/grid/` holds what the grid knows and does, without any markup.
+  `Grid.svelte` draws only the visible cells.
+- `lib/export.ts` saves a result as a file.
+
+**The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
+staged, `Columns` knows where each column stands, `Viewport` what is in view,
+`Selection` the cursor, and `Editing` makes every change. Keys, the menu, sorting
+and copying are functions beside it. Buttons and commands outside the grid reach
+it through `GridTools`, which the result holds while its grid is on screen.
+`LazyGrid.svelte` downloads the grid with the first result.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table, and sends the parts one after the other.
@@ -94,9 +103,10 @@ so an import goes on while another tab is shown. The rest of the page knows only
 the interface `Importing`, and downloads the screen when it is opened.
 `lib/files.ts` decides what happens to a file that is dropped on the page.
 
-**A new kind of tab** needs an entry in the `View` type and `openView` in
-`lib/tabs.svelte.ts`, a lazy import in `VIEWS` in `Workspace.svelte`, an icon in
-`TabBar.svelte`, and a command. It is then downloaded only when it is opened.
+**A new kind of tab** needs an entry in the `View` type in `lib/tab.svelte.ts` and
+in `openView` in `lib/tabs.svelte.ts`, a lazy import in `VIEWS` in
+`Workspace.svelte`, an icon in `TabBar.svelte`, and a command. It is then
+downloaded only when it is opened.
 
 **A new setting** has to be added to the list of names in `http/tabs.rs`.
 
@@ -115,6 +125,8 @@ the interface `Importing`, and downloads the screen when it is opened.
 - State that outlives a component must not be created in its scope, because every
   `$derived` in it stops with the component and keeps its last value. Give it a
   scope with `$effect.root`, as `ImportState.open` does.
+- In the grid, read the tab and the result again after every wait. When another one
+  is shown meanwhile, that is how an action notices.
 - Work that must finish cannot live only in a request handler, because the
   handler is dropped when the browser disconnects.
 - Screens that most people do not open every day are loaded on demand, through

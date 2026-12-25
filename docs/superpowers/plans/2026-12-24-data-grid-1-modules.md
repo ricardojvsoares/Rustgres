@@ -55,15 +55,25 @@ Until step 6, the number of a column on screen is its position in the data. Ever
 
 ## Task 2: the modules
 
-- [ ] `export.ts`, `result.svelte.ts` and `tab.svelte.ts`. `split` and `statementAt` go to `run.svelte.ts`, which alone uses them.
-- [ ] `cells`, `columns` and `viewport`, then `selection`, `editing`, `copy`, `sort`, `keys` and `menu`, then `GridHead.svelte`.
+- [x] `export.ts`, `result.svelte.ts` and `tab.svelte.ts`. `split` and `statementAt` go to `run.svelte.ts`, which alone uses them.
+- [x] `cells`, `columns` and `viewport`, then `selection`, `editing`, `copy`, `sort`, `keys` and `menu`, then `GridHead.svelte`.
 
 ## Task 3: loading on demand
 
-- [ ] `LazyGrid.svelte` in `Results.svelte` and `TableView.svelte`.
-- [ ] Tests in `loading.spec.ts`: a failed download says so and can be tried again; the pages stay in place; "Edit data" gets the focus once the grid is there; the next result needs no download.
+- [x] `LazyGrid.svelte` in `Results.svelte` and `TableView.svelte`.
+- [x] Tests in `loading.spec.ts`: a failed download says so and can be tried again; the pages stay in place; "Edit data" gets the focus once the grid is there; the next result needs no download.
 
 ## Task 4: proof
 
-- [ ] All checks, the new tests ten times, breakages in moved code, the first page load and the speed before and after.
-- [ ] `ARCHITECTURE.md` and `ROADMAP.md`.
+- [x] All checks, the new tests ten times, breakages in moved code, the first page load and the speed before and after.
+- [x] `ARCHITECTURE.md` and `ROADMAP.md`.
+
+| Measured on 2026-12-24 | Before | After |
+|---|---|---|
+| First page load: page, script, styles, two fonts | 273.0 KB | 267.4 KB |
+| The grid, with the first result | | 8.7 KB |
+| 300 times `ArrowDown`, work of the page | 1.53 s | 1.50 s |
+| 300 frames through 100,000 rows | 2.77 s | 2.75 s |
+| 1,600 columns: 200 times `ArrowRight` | 1.38 s | 1.37 s |
+
+The saving is small, because the grid is small. Later steps add to the part that is loaded with the first result.
