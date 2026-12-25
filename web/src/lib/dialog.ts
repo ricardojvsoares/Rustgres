@@ -21,7 +21,7 @@ function ignoreHeldKey() {
  * of the editor, and what is typed there is lost. The editor corrects that a little later, but not at
  * all when the dialog was open for a moment only.
  */
-export function restoreCursor() {
+function restoreCursor() {
   const { activeElement } = document;
   if (activeElement instanceof HTMLElement && activeElement.isContentEditable) EditorView.findFromDOM(activeElement)?.focus();
 }

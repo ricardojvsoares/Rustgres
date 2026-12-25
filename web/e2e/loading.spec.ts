@@ -344,7 +344,7 @@ late("another try for the rows of a query leads back to the editor", async ({ wo
   await button(page, "Try again").press("Enter");
   await expect(cell(page, "here")).toBeVisible();
   await expect(editor(page)).toBeFocused();
-  await page.keyboard.press("Control+End");
+  // The cursor is where it was, too.
   await page.keyboard.type(" -- more");
   await expect(editor(page)).toHaveText("select 'here' as a -- more");
 });
@@ -383,6 +383,21 @@ test("the grid is downloaded once the workspace is open, and not before", async 
   asked.length = 0;
   await run(page, "select 'here' as a");
   await expect(cell(page, "here")).toBeVisible();
+  expect(asked).toEqual([]);
+});
+
+test("a grid that came with the first result is not downloaded again", async ({ page, backend }) => {
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1_000);
+  await backend.connect();
+  await login(page);
+  await run(page, "select 'here' as a");
+  await expect(cell(page, "here")).toBeVisible();
+  const asked: string[] = [];
+  page.on("request", (request) => request.url().includes("/assets/Grid-") && asked.push(request.url()));
+  await page.clock.runFor(60_000);
+  // Long enough for a request that this has started.
+  await page.evaluate(() => fetch("/healthz"));
   expect(asked).toEqual([]);
 });
 

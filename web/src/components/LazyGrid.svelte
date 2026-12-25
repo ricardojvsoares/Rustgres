@@ -10,6 +10,7 @@
   const file = document.querySelector<HTMLMetaElement>("meta[name=grid]")?.content;
 
   export async function downloadGrid() {
+    if (Grid) return;
     const part = await load(async () => {
       // Some browsers remember an import that failed until the page is reloaded, but never a fetch.
       if (file) {
@@ -26,7 +27,6 @@
 <script lang="ts">
   import { untrack, type ComponentProps } from "svelte";
   import { errorText } from "../lib/api";
-  import { restoreCursor } from "../lib/dialog";
   import { load } from "../lib/load";
   import Failure from "./Failure.svelte";
 
@@ -46,7 +46,6 @@
   $effect(() => {
     if (!Grid || !attempt || document.activeElement !== document.body) return;
     before?.focus();
-    restoreCursor();
   });
 </script>
 
