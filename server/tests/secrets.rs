@@ -179,6 +179,20 @@ const WRONG_URLS: [&str; 11] = [
     "postgres://ana:4711?SECRET@db/shop",
 ];
 
+/// Whoever starts the program with an address meant `DATABASE_URL`.
+#[cfg(unix)]
+#[test]
+fn an_unknown_argument_is_not_printed() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let data = tempfile::tempdir().unwrap();
+    let not_text = OsStr::from_bytes(b"postgres://ana:argument-secret\xff@db/shop");
+    for argument in [OsStr::new("postgres://ana:argument-secret@db/shop"), not_text] {
+        let output = program(data.path(), 1, "").arg(argument).output().unwrap();
+        assert_eq!(text(&output), "Unknown command. Use serve or healthcheck.\n");
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
+
 #[test]
 fn a_wrong_database_url_is_not_printed() {
     let data = tempfile::tempdir().unwrap();

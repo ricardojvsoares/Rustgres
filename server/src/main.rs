@@ -7,10 +7,13 @@ use std::{
 };
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        None | Some("serve") => serve(),
-        Some("healthcheck") => healthcheck(),
-        Some(other) => fail(&format!("Unknown command {other}. Use serve or healthcheck.")),
+    // `args` would print one that is not UTF-8.
+    let command = std::env::args_os().nth(1);
+    match command.as_ref().map(|command| command.to_str()) {
+        None | Some(Some("serve")) => serve(),
+        Some(Some("healthcheck")) => healthcheck(),
+        // Not repeated, because it can be an address with a password.
+        Some(_) => fail("Unknown command. Use serve or healthcheck."),
     }
 }
 
