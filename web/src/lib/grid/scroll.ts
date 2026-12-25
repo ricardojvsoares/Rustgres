@@ -27,3 +27,6 @@ export function scrollFor(first: number, viewport: number, total: number, height
   const { row, top } = limits(viewport, total, height);
   return row ? (Math.min(Math.max(first, 0), row) / row) * top : 0;
 }
+
+/** The whole numbers from the first to just before the last. */
+export const range = (from: number, to: number) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i);

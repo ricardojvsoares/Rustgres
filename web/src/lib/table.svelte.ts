@@ -1,7 +1,8 @@
 import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
 import { ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
-import type { Result, Tab } from "./tabs.svelte";
+import type { Result } from "./result.svelte";
+import type { Tab } from "./tab.svelte";
 
 export type Values = Record<string, string | null>;
 

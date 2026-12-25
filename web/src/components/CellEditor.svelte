@@ -1,9 +1,3 @@
-<script lang="ts" module>
-  /** A text field turns every line ending into LF. Only CRLF throughout can be put back. */
-  export const mixedLineEndings = (value: string | null) =>
-    !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
-</script>
-
 <script lang="ts">
   interface Props {
     /** The current text, or `null` for NULL. */

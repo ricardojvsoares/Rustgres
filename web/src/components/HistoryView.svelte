@@ -3,7 +3,7 @@
   import { app, report, selectConnection } from "../lib/app.svelte";
   import { history, type HistoryItem, type Outcome } from "../lib/history.svelte";
   import { openPast, runPast } from "../lib/run.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Empty from "./Empty.svelte";
   import HistoryEntry from "./HistoryEntry.svelte";
   import Icon from "./Icon.svelte";

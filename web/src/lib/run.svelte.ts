@@ -1,9 +1,10 @@
 import type { EditorView } from "@codemirror/view";
 import { app, ask, report } from "./app.svelte";
-import { errorText } from "./api";
+import { api, errorText } from "./api";
 import { formatSql } from "./format";
 import { preferences } from "./preferences.svelte";
-import { split, statementAt, tabs, type Risk, type Tab } from "./tabs.svelte";
+import type { Tab } from "./tab.svelte";
+import { tabs } from "./tabs.svelte";
 
 let view: EditorView | undefined;
 
@@ -16,6 +17,18 @@ export function useEditor(editor: EditorView | undefined) {
 }
 
 export const focusEditor = () => view?.focus();
+
+type Risk = "drop" | "truncate" | "delete" | "update";
+
+/** Where each statement of a script is, and what it could destroy. */
+const split = (script: string) =>
+  api<{ start: number; end: number; risk?: Risk }[]>("POST", "/split", { script });
+
+/** The statement at `cursor`, or the nearest one before it. */
+async function statementAt(script: string, cursor: number) {
+  const ranges = await split(script);
+  return ranges.findLast((range) => range.start <= cursor) ?? ranges[0];
+}
 
 /** The selected SQL, or the statement at the cursor. */
 export async function currentStatement(tab: Tab): Promise<{ sql: string; base: number } | null> {

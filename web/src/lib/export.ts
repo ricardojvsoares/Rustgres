@@ -1,9 +1,35 @@
-import type { Result } from "./tabs.svelte";
+import { api, request } from "./api";
+import { app, ask } from "./app.svelte";
+import type { Result } from "./result.svelte";
+import type { Tab } from "./tab.svelte";
 
 export type Format = "csv" | "json";
 
+/** Saves the result on screen as a file. */
+export async function exportResult(tab: Tab, format: Format) {
+  const result = tab.shown;
+  if (!result || tab.running || tab.exporting) return;
+  const name = tab.object?.name ?? tab.title;
+  if (!result.canOpenCells) {
+    const missing = incomplete(result);
+    if (missing && !(await ask({ title: "Export an incomplete result?", text: missing, confirm: "Export anyway" }))) return;
+    const rows = result.held().map((row) => row.slice(0, result.columns.length));
+    const file = await request("POST", "/export", { format, name, columns: result.columns, rows });
+    return saveBlob(await file.blob(), `${name}.${format}`);
+  }
+  const key = crypto.randomUUID();
+  tab.exporting = true;
+  try {
+    saveLink(`/api/tabs/${tab.id}/results/${result.resultId}/export?${new URLSearchParams({ format, name, key })}`);
+    const end = await api<{ rows: number; error: string | null } | null>("GET", `/tabs/${tab.id}/exports/${key}`);
+    if (end?.error) app.notice = `The export is incomplete: ${end.error}`;
+  } finally {
+    tab.exporting = false;
+  }
+}
+
 /** What an export of rows held by the browser would lack, or `null`. */
-export function incomplete(result: Result): string | null {
+function incomplete(result: Result): string | null {
   const rows = result.held();
   const count = rows.length.toLocaleString("en");
   if (result.end === "firstPage") {
@@ -19,14 +45,14 @@ export function incomplete(result: Result): string | null {
 }
 
 /** Lets the browser download a file straight from the server. */
-export function saveLink(href: string, name = "") {
+function saveLink(href: string, name = "") {
   const link = document.createElement("a");
   link.href = href;
   link.download = name;
   link.click();
 }
 
-export function saveBlob(blob: Blob, name: string) {
+function saveBlob(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   saveLink(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60_000);

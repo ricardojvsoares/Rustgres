@@ -1,13 +1,14 @@
 <script lang="ts">
   import { shortcutText } from "../lib/commands";
   import { layout, toggleResults } from "../lib/layout.svelte";
-  import { tabs, type Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
+  import { tabs } from "../lib/tabs.svelte";
   import { duration } from "../lib/time";
   import Empty from "./Empty.svelte";
   import Failure from "./Failure.svelte";
   import Filters from "./Filters.svelte";
-  import Grid from "./Grid.svelte";
   import Icon from "./Icon.svelte";
+  import LazyGrid from "./LazyGrid.svelte";
   import Pager from "./Pager.svelte";
   import ResultActions from "./ResultActions.svelte";
 
@@ -66,7 +67,7 @@
             </div>
           {/if}
         </div>
-        {#key result}<Grid {tab} {result} />{/key}
+        {#key result}<LazyGrid {tab} {result} />{/key}
         <Pager {result} />
       </div>
     {:else if tab.pane === "plan" && tab.plan}

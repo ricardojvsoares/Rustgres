@@ -7,7 +7,7 @@
   import { ImportState, problemsOf } from "../lib/import/state.svelte";
   import type { End, Now } from "../lib/import/transfer";
   import { fileSize, notWritten, summary, type Existing } from "../lib/import/words";
-  import type { Tab, View } from "../lib/tabs.svelte";
+  import type { Tab, View } from "../lib/tab.svelte";
   import { rowCount } from "../lib/time";
   import Empty from "./Empty.svelte";
   import Failure from "./Failure.svelte";

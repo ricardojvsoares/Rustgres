@@ -28,6 +28,8 @@ async function start(page: Page, backend: Backend, path: string, content = "id,n
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "people").dblclick();
   await expect(page.getByRole("tab", { name: "people", exact: true })).toBeVisible();
+  // A drop is lost when what is under it is replaced at that moment.
+  await expect(page.getByRole("grid", { name: "Rows" })).toBeVisible();
 }
 
 const table = (page: Page) => page.locator(".table[data-takes-files]");

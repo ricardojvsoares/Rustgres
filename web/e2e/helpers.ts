@@ -19,9 +19,21 @@ export async function run(page: Page, sql: string) {
   await expect(status(page)).toContainText(" ms");
 }
 
+/** Waits until reviewed changes are saved and the rows are back. The button that opened the review is gone long before. */
+export async function applied(page: Page) {
+  await expect(page.getByRole("region", { name: "Review" })).toHaveCount(0);
+  await expect(cells(page).first()).toBeVisible();
+}
+
 /** Settings are saved after a short pause. */
 export const saved = (page: Page, name: string) =>
   page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith(`/settings/${name}`) && r.ok());
+
+/** Waits until a tab is saved with such a text. A new tab is saved while it is still empty, too. */
+export const textSaved = (page: Page, matches: (sql: string) => boolean) =>
+  page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().includes("/api/tabs/") && matches(r.request().postDataJSON().sql) && r.ok(),
+  );
 
 /** Changes something in Settings and waits until it is kept. */
 export async function setting(page: Page, category: string, change: (dialog: ReturnType<Page["getByRole"]>) => Promise<unknown>) {

@@ -1,0 +1,78 @@
+import { report } from "../app.svelte";
+import type { GridTools } from "../result.svelte";
+import { Cells, type Shown } from "./cells.svelte";
+import { Columns } from "./columns.svelte";
+import { copy } from "./copy";
+import { Editing } from "./editing.svelte";
+import { Selection } from "./selection.svelte";
+import { sortBy } from "./sort";
+import { Viewport } from "./viewport.svelte";
+
+/** One grid on screen: the parts it is made of, and what buttons and commands outside it can do. */
+export class GridState {
+  readonly cells: Cells;
+  readonly columns: Columns;
+  readonly view: Viewport;
+  readonly selection: Selection;
+  readonly editing: Editing;
+  /** The value that is shown in full. */
+  viewed = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
+
+  /** Belongs to the component that creates it, and ends with it. `id` is unique on the page. */
+  constructor(
+    readonly of: Shown,
+    private readonly id: string,
+  ) {
+    this.cells = new Cells(of);
+    this.columns = new Columns(of, this.cells);
+    this.view = new Viewport(of, this.cells, this.columns);
+    this.selection = new Selection(of, this.cells, this.view);
+    this.editing = new Editing(of, this.cells, this.selection, this.view);
+  }
+
+  /** The id of a cell's element, which exists only while the cell is drawn. */
+  idOf(row: number, column: number): string {
+    return `${this.id}-${row}-${column}`;
+  }
+
+  /** Puts a row at the top, loading it first when it is further than any so far. */
+  async goTo(row: number) {
+    const { result } = this.of;
+    if (result.canPage && result.total === undefined && row >= result.known) {
+      await result.pages.fetch(row, row);
+      if (row >= this.of.result.known) await this.of.result.count(this.of.tab);
+    }
+    const target = Math.min(row, Math.max(0, this.cells.total - 1));
+    await this.view.scrollTo(target);
+    this.selection.move(target, this.selection.cursor.column, false);
+  }
+
+  async goToEnd(column = this.selection.cursor.column) {
+    await this.of.result.settled;
+    if (this.of.result.total === undefined) await this.of.result.count(this.of.tab);
+    this.selection.move(this.cells.total - 1, column, false);
+    this.view.box.focus();
+  }
+
+  /** Shows the value at the cursor in full. */
+  async viewValue() {
+    const { row, column } = this.selection.cursor;
+    const info = this.of.result.columns[column];
+    if (!info || !this.cells.has(row)) return;
+    this.viewed = { column: info.name, typeName: info.typeName, ...(await this.cells.full(row, column)) };
+  }
+
+  readonly tools: GridTools = {
+    goToEnd: () => this.goToEnd(),
+    goTo: (row) => report(this.goTo(row)),
+    focus: () => this.view.box.focus(),
+    copy: () => report(copy(this)),
+    copyRow: () => report(copy(this, { rows: true })),
+    view: () => report(this.viewValue()),
+    sort: (descending) => sortBy(this.of, this.selection.cursor.column, descending),
+    addRow: () => this.editing.addRow(),
+    deleteRows: () => report(this.editing.deleteRows()),
+    setNull: () => report(this.editing.setNull()),
+    undo: () => this.editing.undo(),
+  };
+}

@@ -194,9 +194,12 @@ no longer names an active cell that is not on the page.
 
 1. **`refactor/grid-modules`.** Split `Grid.svelte` and `tabs.svelte.ts`, and load
    the grid on demand. No change in behaviour. The first page load is 277 of 300
-   KB, and the saving is measured here. The first result then needs one more file.
+   KB, and the saving is measured here. The grid is
+   then one more file, downloaded two seconds after the workspace is open.
 2. **Copy** as CSV, JSON and `INSERT`, long values in full, `""` for empty text.
 3. **Paste,** staging as one operation, the limits, "Stop", the review in parts.
+   Also: "Add row", "Delete row" and "Set NULL" look usable but do nothing while
+   a table is read again and after a filter that failed. They are then disabled.
 4. **Fill, duplicate, set all.**
 5. **Undo and redo,** "Revert rows", and the three defects of undo.
 6. **Columns,** the place in the table, and the active cell.

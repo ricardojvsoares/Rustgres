@@ -388,7 +388,10 @@ test("a look whose answer comes late does not take the user away from another ta
     await opened;
     await route.continue();
   });
+  // Before it asks, it reads the connection, and it does not ask when the user has left by then.
+  const asked = page.waitForRequest("**/catalog/objects?schema=public");
   await button(page, "Look for the table").click();
+  await asked;
   await page.getByRole("tab", { name: "query1" }).click();
   const answered = page.waitForResponse("**/catalog/objects?schema=public");
   go();
