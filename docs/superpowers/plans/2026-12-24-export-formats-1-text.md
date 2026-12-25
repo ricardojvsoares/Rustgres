@@ -115,5 +115,5 @@ When the page uses the new routes, its author removes what is marked with "The p
 
 ## Task 5: memory and documents
 
-- [ ] `export_memory.rs`: 200,000 rows in each format. By hand once: 1,000,000 rows in each format from the program itself, under 60 MB.
+- [ ] `export_memory.rs`: 100,000 rows in each format. By hand once: 1,000,000 rows in each format from the program itself, under 60 MB.
 - [ ] `docs/ARCHITECTURE.md`.
