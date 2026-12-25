@@ -376,9 +376,9 @@ async fn exports_every_row_and_paging_goes_on() {
             open(&app, &id, "select g as id, 'row ' || g as t from generate_series(1, 1000000) g")
                 .await;
         app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500000")).await.ok();
-        let path =
-            format!("/api/tabs/t/results/{result}/export?format=csv&key=k1&name=my%20rows%22");
-        let (file, end) = tokio::join!(app.get(&path), app.get("/api/tabs/t/exports/k1"));
+        let body = json!({ "format": "csv", "name": "my rows\"" });
+        let (path, end) = prepared(&app, &result, body).await;
+        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
         let file = file.ok();
         let named = file.header("content-disposition").unwrap();
         assert_eq!(named, "attachment; filename=\"my rows_.csv\"; filename*=UTF-8''my%20rows_.csv");
@@ -401,7 +401,7 @@ async fn exporting_does_not_run_the_query_again() {
         db.client().await.batch_execute("create sequence s").await.unwrap();
         let result =
             open(&app, &id, "select nextval('s') as n from generate_series(1, 1200)").await;
-        let path = format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x");
+        let (path, _) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
         let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
         assert_eq!(text.lines().nth(1), Some("1"));
         assert_eq!(text.lines().last(), Some("1200"));
@@ -418,14 +418,21 @@ async fn a_failure_midway_breaks_the_download() {
         let (app, id) = connected(&db).await;
         let result =
             open(&app, &id, "select 10 / (90000 - g) as n from generate_series(1, 100000) g").await;
-        let path = format!("/api/tabs/t/results/{result}/export?format=json&key=k&name=x");
+        let body = json!({ "format": "json", "name": "x" });
+        let (path, end) = prepared(&app, &result, body.clone()).await;
         let response = app.start("GET", &path, None, &[]).await;
         assert_eq!(response.status(), 200);
         assert!(response.into_body().collect().await.is_err());
-        let end = app.get("/api/tabs/t/exports/k").await.ok().json();
+        let end = app.get(&end).await.ok().json();
         assert!(end["error"].as_str().unwrap().contains("division by zero"), "{end}");
-        let expired = app.get(&path).await;
-        assert_eq!(expired.status, 422);
+        // A browser that tries again hears the reason.
+        let again = app.get(&path).await;
+        assert_eq!(
+            (again.status.as_u16(), &again.json()["error"]["message"]),
+            (422, &end["error"])
+        );
+        let closed = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await;
+        assert_eq!(closed.json()["error"]["code"], "expired");
     })
     .await;
 }
@@ -442,7 +449,7 @@ async fn table_exports_leave_out_the_row_version() {
         let body = json!({ "connectionId": id, "schema": "public", "table": "t", "filter": null, "sort": null });
         let out = app.post("/api/tabs/t/table", body).await.ok().lines().ok();
         let result = &out.one("columns")["resultId"];
-        let path = format!("/api/tabs/t/results/{result}/export?format=json&key=k&name=t");
+        let (path, _) = prepared(&app, result, json!({ "format": "json", "name": "t" })).await;
         let rows: Value = app.get(&path).await.ok().json();
         assert_eq!((rows.as_array().unwrap().len(), &rows[599]), (600, &json!({ "id": 600 })));
     })
@@ -546,6 +553,35 @@ async fn a_prepared_export_is_downloaded() {
         let (path, _) = prepared(&app, &result, body).await;
         let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
         assert!(text.starts_with("\"id\"\t\"t\"\r\n1\t\"row 1\"\r\n"), "{text}");
+    })
+    .await;
+}
+
+/// Goes with the routes of that page.
+#[tokio::test]
+async fn the_page_of_0_2_goes_on() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, MANY).await;
+        // It asks for the end first, now and then.
+        for (key, first) in [("k1", Duration::ZERO), ("k2", Duration::from_millis(200))] {
+            let path = format!("/api/tabs/t/results/{result}/export?format=csv&key={key}&name=x");
+            let file = async {
+                tokio::time::sleep(first).await;
+                app.get(&path).await
+            };
+            let end = format!("/api/tabs/t/exports/{key}");
+            let (file, end) = tokio::join!(file, app.get(&end));
+            let file = file.ok();
+            assert!(file.header("content-disposition").unwrap().contains("filename=\"x.csv\""));
+            assert_eq!(file.body.split(|byte| *byte == b'\n').count(), 1202);
+            assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
+        }
+        open(&app, &id, MANY).await;
+        let path = format!("/api/tabs/t/results/{result}/export?format=json&key=k3&name=x");
+        let (file, end) = tokio::join!(app.get(&path), app.get("/api/tabs/t/exports/k3"));
+        assert_eq!(file.status, 422);
+        assert!(end.ok().json()["error"].as_str().unwrap().contains("closed"));
     })
     .await;
 }
