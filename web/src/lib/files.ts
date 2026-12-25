@@ -1,5 +1,6 @@
 import { app } from "./app.svelte";
-import { tabs, type Tab } from "./tabs.svelte";
+import type { Tab } from "./tab.svelte";
+import { tabs } from "./tabs.svelte";
 
 /** Where a file would be dropped now. */
 let over: HTMLElement | null = null;

@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
+import { applied } from "./helpers";
 
 const cell = (page: Page, name: string) => page.getByRole("gridcell", { name, exact: true });
 const button = (page: Page, name: string | RegExp) => page.getByRole("button", { name });
@@ -102,7 +103,7 @@ test("NULL and an empty text can both be entered", async ({ workspace: page, bac
   await cell(page, "mail 2").click();
   await button(page, "Set NULL").click();
   await apply(page);
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await applied(page);
   expect(await read(backend, "select email from people where id < 3 order by id")).toEqual([[""], [null]]);
 });
 
@@ -180,7 +181,7 @@ test("a shortened value is edited in full", async ({ workspace: page, backend })
   await page.keyboard.type("!");
   await page.keyboard.press("Enter");
   await apply(page);
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await applied(page);
   expect(await read(backend, "select length(body) from docs where body like '%!'")).toEqual([["10001"]]);
 });
 
@@ -193,7 +194,7 @@ test("a value of several lines can be typed", async ({ workspace: page, backend 
   await page.keyboard.type("two");
   await page.keyboard.press("Enter");
   await apply(page);
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await applied(page);
   expect(await read(backend, "select name from people where id = 1")).toEqual([["one\ntwo"]]);
 });
 

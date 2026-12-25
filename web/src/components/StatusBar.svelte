@@ -2,7 +2,7 @@
   import { currentConnection, report } from "../lib/app.svelte";
   import { preferences } from "../lib/preferences.svelte";
   import { cursor } from "../lib/run.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
 
   let { tab }: { tab: Tab } = $props();
 

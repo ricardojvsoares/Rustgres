@@ -1,12 +1,15 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { app, report } from "../lib/app.svelte";
   import { errorText } from "../lib/api";
   import { layout, setLayout } from "../lib/layout.svelte";
   import { load } from "../lib/load";
-  import { tabs, type View } from "../lib/tabs.svelte";
+  import type { View } from "../lib/tab.svelte";
+  import { tabs } from "../lib/tabs.svelte";
   import Details from "./Details.svelte";
   import Editor from "./Editor.svelte";
   import Failure from "./Failure.svelte";
+  import { downloadGrid } from "./LazyGrid.svelte";
   import Results from "./Results.svelte";
   import Sidebar from "./Sidebar.svelte";
   import Split from "./Split.svelte";
@@ -19,6 +22,15 @@
 
   $effect(() => {
     if (app.connectionId) tabs.ensure();
+  });
+
+  /** By then the workspace has loaded what it shows, and few have asked for rows. */
+  const GRID_AFTER = 2_000;
+
+  onMount(() => {
+    // When this fails, the first result tries again and says so.
+    const timer = setTimeout(() => void downloadGrid().catch(() => {}), GRID_AFTER);
+    return () => clearTimeout(timer);
   });
 
   function keys(event: KeyboardEvent) {

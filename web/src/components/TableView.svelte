@@ -2,11 +2,11 @@
   import { onMount } from "svelte";
   import { app, report } from "../lib/app.svelte";
   import type { Table } from "../lib/table.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Details from "./Details.svelte";
   import Failure from "./Failure.svelte";
-  import Grid from "./Grid.svelte";
   import Icon from "./Icon.svelte";
+  import LazyGrid, { gridIsHere } from "./LazyGrid.svelte";
   import Pager from "./Pager.svelte";
   import ResultActions from "./ResultActions.svelte";
   import Review from "./Review.svelte";
@@ -22,12 +22,23 @@
 
   const tool = $derived(tab.shown?.grid);
 
+  /** Where the focus was when "Edit data" began to wait. */
+  let before: Element | null = null;
+
   // "Edit data" waits for the rows, which say whether they can be edited.
   $effect(() => {
-    if (!table.wantsEditing || !tool || tab.running) return;
+    if (!table.wantsEditing) return;
+    const now = document.activeElement;
+    if (!tool || tab.running) {
+      before ??= now;
+      return;
+    }
     table.wantsEditing = false;
+    const moved = before && now !== before && now !== document.body;
+    before = null;
     if (!table.editable) app.notice = table.reason ?? "These rows cannot be edited.";
-    tool.focus();
+    // Who went on elsewhere meanwhile stays there.
+    if (!moved) tool.focus();
   });
 </script>
 
@@ -53,9 +64,9 @@
         />
       </form>
       {#if table.editable}
-        <button class="quiet" onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
-        <button class="quiet" onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
-        <button class="quiet" onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
         {#if table.count}
           <button onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
@@ -81,7 +92,7 @@
       <div class="message"><Failure {tab} text={tab.failure.text} error={tab.failure.error} /></div>
     {:else if tab.shown}
       <div class="rows">
-        {#key tab.shown}<Grid {tab} result={tab.shown} {table} />{/key}
+        {#key tab.shown}<LazyGrid {tab} result={tab.shown} {table} />{/key}
         <Pager result={tab.shown} />
       </div>
     {:else}

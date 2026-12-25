@@ -1,0 +1,160 @@
+import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End } from "./api";
+import { app } from "./app.svelte";
+import { PAGE, PageCache } from "./grid/pages";
+import type { Tab } from "./tab.svelte";
+
+/** What the grid on screen can do, for buttons and commands outside it. */
+export interface GridTools {
+  goToEnd: () => Promise<void>;
+  addRow: () => void;
+  deleteRows: () => void;
+  setNull: () => void;
+  undo: () => void;
+  copy: () => void;
+  view: () => void;
+  sort: (descending: boolean) => void;
+  copyRow: () => void;
+  focus: () => void;
+  /** Moves so that this row is the first in view. */
+  goTo: (row: number) => void;
+}
+
+export type FilterOp =
+  | "contains" | "startsWith" | "equals" | "notEquals" | "less" | "atMost" | "greater" | "atLeast" | "isNull" | "isNotNull";
+
+/** How a query's result is sorted and filtered. Columns are given by position, because names can repeat. */
+export interface Refinement {
+  sort: { column: number; descending: boolean }[];
+  filters: { column: number; op: FilterOp; value: string | null }[];
+}
+
+/** Where the grid was when its tab was left. */
+export interface Place {
+  first: number;
+  cursor: { row: number; column: number };
+}
+
+/** One statement's rows. */
+export class Result {
+  readonly key = crypto.randomUUID();
+  columns = $state.raw<Column[]>([]);
+  /** The rows the run sent. Later pages come from `pages`. */
+  rows = $state.raw<Cell[][]>([]);
+  resultId = $state<number>();
+  end = $state<End>();
+  /** All rows, once Postgres has reported the end. */
+  total = $state<number>();
+  ms = $state(0);
+  /** Set once Postgres has closed the result. Rows already loaded stay. */
+  expired = $state(false);
+  /** Whether Postgres still holds the result. */
+  private open = $state(false);
+  /** How many rows are known to exist. */
+  known = $state(0);
+  /** Changes when rows arrive. */
+  version = $state(0);
+  /** Set by the grid that shows this result. */
+  grid = $state.raw<GridTools>();
+  place?: Place;
+  /** The width of each column, once the grid has measured them. */
+  widths = $state<number[]>([]);
+  /** The most rows the run allowed, if it set a limit. */
+  limit = $state<number>();
+  refinement = $state.raw<Refinement>({ sort: [], filters: [] });
+  /** Why the last attempt to sort or filter failed. */
+  problem = $state<string | null>(null);
+  /** The row at the top of the grid, for the page number. */
+  top = $state(0);
+  /** How many rows fit in the grid. */
+  shown = $state(0);
+  readonly pages: PageCache;
+  /** Called when the run has sent all it will send of this result. */
+  settle = () => {};
+  readonly settled = new Promise<void>((resolve) => (this.settle = resolve));
+
+  constructor(
+    readonly sql: string,
+    tab: Tab,
+  ) {
+    this.pages = new PageCache((offset) => tab.waitFor(this.load(tab, offset)));
+    this.pages.onChange = () => this.version++;
+    this.pages.onError = (e) => {
+      if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
+    };
+  }
+
+  /** Whether the limit cut the result short, as far as is known. */
+  get limited() {
+    return this.limit !== undefined && this.total === this.limit;
+  }
+
+  /** Whether later pages exist beyond the rows the run sent. */
+  get canPage() {
+    return this.resultId !== undefined && this.end === "more";
+  }
+
+  /** Whether shortened values can be read in full. While the run goes on, the server makes this wait. */
+  get canOpenCells() {
+    return this.resultId !== undefined && !this.expired && (this.open || this.end === undefined);
+  }
+
+  row(index: number): Cell[] | undefined {
+    return this.canPage ? this.pages.row(index) : this.rows[index];
+  }
+
+  /** Every row the browser holds, in order. */
+  held(): Cell[][] {
+    if (!this.canPage) return this.rows;
+    const rows: Cell[][] = [];
+    for (let i = 0; this.pages.row(i); i++) rows.push(this.pages.row(i)!);
+    return rows;
+  }
+
+  /** Shows rows while the statement is still running. */
+  draw(rows: Cell[][]) {
+    this.rows = rows;
+    this.known = rows.length;
+    this.version++;
+  }
+
+  finish(rows: Cell[][], end: End, total: number, ms: number, open: boolean) {
+    this.open = open;
+    this.draw(rows);
+    this.ms = ms;
+    if (end === "all") this.total = total;
+    if (end === "more") this.pages.put(0, rows);
+    this.end = end;
+    this.settle();
+  }
+
+  private async load(tab: Tab, offset: number): Promise<Cell[][]> {
+    if (this.expired) throw new ApiFail(422, "expired", "This result is closed.");
+    const rows: Cell[][] = [];
+    const reply = await request("GET", `/tabs/${tab.id}/results/${this.resultId}/rows?offset=${offset}`);
+    for await (const event of readEvents(reply)) {
+      if (Array.isArray(event)) rows.push(event);
+      else if (event.type === "tx") tab.tx = event.state;
+      else if (event.type === "failed") {
+        this.expired = true;
+        const { kind, message } = event.error;
+        throw new ApiFail(422, kind === "expired" ? "expired" : "postgres", message, event.error);
+      }
+    }
+    if (rows.length) this.known = Math.max(this.known, offset + rows.length);
+    if (rows.length < PAGE && (rows.length || offset === this.known)) this.total = offset + rows.length;
+    return rows;
+  }
+
+  /** Finds the number of rows, which makes Postgres run the query to its end. */
+  async count(tab: Tab) {
+    if (!this.canPage) return;
+    try {
+      const path = `/tabs/${tab.id}/results/${this.resultId}/count`;
+      const { count } = await tab.waitFor(api<{ count: number }>("GET", path));
+      this.total = this.known = count;
+    } catch (e) {
+      if (e instanceof ApiFail && e.pg) this.expired = true;
+      throw e;
+    }
+  }
+}
