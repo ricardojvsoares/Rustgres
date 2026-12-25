@@ -132,6 +132,30 @@ for (const [how, leave] of [
   });
 }
 
+test("a page that is on its way ends quietly when the rows are left", async ({ workspace: page, backend }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openTable(page, backend, LONG, "long");
+  await button(page, "Go to end").click();
+  await expect(cell(page, "3000")).toBeVisible();
+  await command(page, "Reload rows");
+  await expect(cell(page, "1")).toBeVisible();
+  const pages = page.getByRole("navigation", { name: "Pages" });
+  while (!(await pages.textContent())!.includes("401–500")) await button(page, "Next page").click();
+  const rows = await hold(page, /\/rows\?/);
+  await button(page, "Next page").click();
+  await rows.asked;
+  await page.getByRole("tab", { name: "Details" }).click();
+  await expect(grid(page)).toHaveCount(0);
+  const answer = page.waitForResponse(/\/rows\?/);
+  rows.release();
+  await (await answer).finished();
+  await page.getByRole("tab", { name: "Data" }).click();
+  await expect(grid(page)).toBeVisible();
+  await expect(alert(page)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("a change that waits for its rows ends quietly when the rows are left", async ({ workspace: page, backend }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
@@ -234,6 +258,24 @@ test("the grid has the focus after a review", async ({ workspace: page, backend 
   await button(page, "Back to rows").press("Enter");
   await expect(cell(page, "new")).toBeVisible();
   await expect(grid(page)).toBeFocused();
+  // A key that is still held was meant for the button.
+  await review(page).press("Enter");
+  await button(page, "Back to rows").focus();
+  await page.keyboard.down("Enter");
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(input(page)).toHaveCount(0);
+  await page.keyboard.up("Enter");
+  await page.keyboard.press("Enter");
+  await expect(input(page)).toBeFocused();
+  await page.keyboard.press("Escape");
+
+  // Also when the review was opened from elsewhere.
+  await page.getByRole("tree").focus();
+  await command(page, "Review changes");
+  await button(page, "Back to rows").click();
+  await expect(grid(page)).toBeFocused();
+
   await review(page).press("Enter");
   await expect(button(page, "Apply")).toBeFocused();
   await page.keyboard.press("Enter");
@@ -256,21 +298,37 @@ test("the grid has the focus again after a query's rows were sorted or read agai
   await expect(button(page, "Refresh results")).toBeEnabled();
   await expect(grid(page)).toBeFocused();
 
-  // The button for a message that is gone, and one that cannot be used while it works.
+  // The button for a message is gone with it.
   await page.route("**/refine", (route) => route.abort());
   await page.keyboard.press("Alt+ArrowUp");
   await button(page, "Dismiss").press("Enter");
   await expect(alert(page)).toHaveCount(0);
   await expect(grid(page)).toBeFocused();
-  const file = page.waitForEvent("download");
-  await button(page, "Export CSV").press("Enter");
-  await file;
-  await expect(grid(page)).toBeFocused();
 
-  // Running from the editor leaves the focus there.
+});
+
+test("the grid of a query takes the focus only from what is beside it", async ({ workspace: page }) => {
   await run(page, "select 1 as a");
   await expect(cell(page, "1")).toBeVisible();
   await expect(editor(page)).toBeFocused();
+  await button(page, "Refresh results").click();
+  await expect(button(page, "Refresh results")).toBeEnabled();
+  await expect(grid(page)).toBeFocused();
+
+  await run(page, MANY);
+  const file = await hold(page, "**/exports/*");
+  await button(page, "Export CSV").click();
+  await file.asked;
+  await expect(page.locator("body")).toBeFocused();
+  file.release();
+  await expect(grid(page)).toBeFocused();
+
+  // "Run all" is not beside it, and cannot be used while the query runs.
+  await editor(page).fill("select pg_sleep(0.3), 3 as a");
+  await button(page, "Run all").click();
+  await expect(cell(page, "3")).toBeVisible();
+  await expect(button(page, "Run all")).toBeEnabled();
+  await expect(page.locator("body")).toBeFocused();
 });
 
 test("dismissing a message gives the focus back", async ({ workspace: page, backend }) => {
@@ -281,6 +339,16 @@ test("dismissing a message gives the focus back", async ({ workspace: page, back
   await button(page, "Dismiss").click();
   await expect(alert(page)).toHaveCount(0);
   await expect(grid(page)).toBeFocused();
+
+  // A key that is still held was meant for the button.
+  await page.keyboard.type("7");
+  await cell(page, "name 1").click();
+  await button(page, "Dismiss").focus();
+  await page.keyboard.down("Enter");
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(input(page)).toHaveCount(0);
+  await page.keyboard.up("Enter");
 });
 
 test("a menu that closes by itself gives the focus back", async ({ workspace: page, backend }) => {

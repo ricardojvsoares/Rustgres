@@ -35,14 +35,6 @@ export class GridState {
     return `${this.id}-${row}-${column}`;
   }
 
-  /**
-   * Whether the cursor may still move after a wait. Not when the grid is gone, and not when a cell is edited,
-   * because its value goes to where the cursor is.
-   */
-  private get canMove() {
-    return !!this.view.box && !this.editing.open;
-  }
-
   /** Puts a row at the top, loading it first when it is further than any so far. */
   async goTo(row: number) {
     const { result } = this.of;
@@ -50,7 +42,8 @@ export class GridState {
       await result.pages.fetch(row, row);
       if (row >= this.of.result.known) await this.of.result.count(this.of.tab);
     }
-    if (!this.canMove) return;
+    // The value of a cell that is edited goes to where the cursor is, so that must not move.
+    if (this.editing.open) return;
     const target = Math.min(row, Math.max(0, this.cells.total - 1));
     await this.view.scrollTo(target);
     this.selection.move(target, this.selection.cursor.column, false);
@@ -60,7 +53,8 @@ export class GridState {
     const focus = this.view.focusLater();
     await this.of.result.settled;
     if (this.of.result.total === undefined) await this.of.result.count(this.of.tab);
-    if (!this.canMove) return;
+    // As above.
+    if (this.editing.open) return;
     this.selection.move(this.cells.total - 1, column, false);
     focus();
   }
