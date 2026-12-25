@@ -282,3 +282,14 @@ test("dismissing a message gives the focus back", async ({ workspace: page, back
   await expect(alert(page)).toHaveCount(0);
   await expect(grid(page)).toBeFocused();
 });
+
+test("a menu that closes by itself gives the focus back", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  for (const event of ["resize", "blur"]) {
+    await cell(page, "name 2").click({ button: "right" });
+    await expect(page.getByRole("menuitem").first()).toBeFocused();
+    await page.evaluate((event) => window.dispatchEvent(new Event(event)), event);
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect(grid(page)).toBeFocused();
+  }
+});

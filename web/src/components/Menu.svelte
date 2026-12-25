@@ -56,8 +56,8 @@
 
 <svelte:window
   onpointerdowncapture={(event) => !box.contains(event.target as Node) && (menu.open = null)}
-  onresize={() => (menu.open = null)}
-  onblur={() => (menu.open = null)}
+  onresize={close}
+  onblur={close}
 />
 
 <div
