@@ -1,6 +1,6 @@
 import { untrack } from "svelte";
 import { api, ApiFail, errorText, request, wordless, type Cell, type Connection } from "../api";
-import { app, ask, report } from "../app.svelte";
+import { app, ask } from "../app.svelte";
 import { catalog, type CatalogObject } from "../catalog.svelte";
 import { tabs, type Importing, type Tab, type View } from "../tabs.svelte";
 import { drafted, nameFrom, type Draft, type Kind } from "./create";
@@ -91,6 +91,8 @@ export class ImportState implements Importing {
   private chosenBefore = false;
   /** The ending of the last file. */
   private ending?: string;
+  /** Its whole name. */
+  private lastName?: string;
 
   schema = $state("");
   object = $state.raw<CatalogObject>();
@@ -102,6 +104,8 @@ export class ImportState implements Importing {
   /** The database that `object` is in. */
   private database: string;
   targetProblem = $state<string>();
+  /** Why the list of tables is missing. A table that is chosen already, or a new one, does not need it. */
+  tablesProblem = $state<string>();
   existing = $state<Existing>("keep");
   key = $state<string>();
   skipInvalid = $state(false);
@@ -113,6 +117,8 @@ export class ImportState implements Importing {
   /** The name of the new table, once the user typed one. */
   private typed = $state<string>();
   private drafts = $state.raw<ReadonlyMap<string, Draft>>(new Map());
+  /** The same while the first row holds no names. Those that the columns get instead mean something only in one file. */
+  private unnamed = $state.raw<ReadonlyMap<string, Draft>>(new Map());
   /** The types that stopped the last import, for columns of the file. */
   private wrong = $state.raw<ReadonlyMap<string, Kind>>(new Map());
   /** Whether the new table was looked for after an end that nobody knows, and was not there. */
@@ -191,6 +197,8 @@ export class ImportState implements Importing {
     if (file) {
       if (this.ending !== ending(file)) this.decided.clear();
       this.ending = ending(file);
+      if (this.lastName !== file.name) this.unnamed = new Map();
+      this.lastName = file.name;
     }
     this.chosenBefore = true;
     this.file = file;
@@ -356,8 +364,18 @@ export class ImportState implements Importing {
 
   /** Changes what becomes of a column of the file in a new table. */
   setDraft(from: string, change: Draft) {
-    this.drafts = new Map(this.drafts).set(from, { ...this.drafts.get(from), ...change });
+    const drafts = new Map(this.decisions).set(from, { ...this.decisions.get(from), ...change });
+    if (this.hasNames) this.drafts = drafts;
+    else this.unnamed = drafts;
     this.drafting(change.name !== undefined);
+  }
+
+  private get hasNames() {
+    return this.type !== "csv" || this.csv.header;
+  }
+
+  private get decisions() {
+    return this.hasNames ? this.drafts : this.unnamed;
   }
 
   private drafting(typing = true) {
@@ -405,15 +423,16 @@ export class ImportState implements Importing {
   }
 
   /** Only the newest list counts, and none is shown before it is there. */
-  private async loadTables() {
+  async loadTables() {
     const { schema } = this;
     const turn = ++this.lists;
     this.tables = undefined;
+    this.tablesProblem = undefined;
     try {
       const all = await api<CatalogObject[]>("GET", `${this.path}/catalog/objects?${new URLSearchParams({ schema })}`);
       if (turn === this.lists) this.tables = all.filter((object) => object.kind === "table");
     } catch (e) {
-      if (turn === this.lists) [this.tables, this.targetProblem] = [[], errorText(e)];
+      if (turn === this.lists) [this.tables, this.tablesProblem] = [[], errorText(e)];
     }
   }
 
@@ -460,7 +479,7 @@ export class ImportState implements Importing {
 
   names = $derived(this.preview?.columns.map((column) => column.name) ?? []);
   /** The columns of the file as those of a new table. */
-  drafted = $derived(new Map(drafted(this.preview?.columns ?? [], this.drafts).map((column) => [column.from, column])));
+  drafted = $derived(new Map(drafted(this.preview?.columns ?? [], this.decisions).map((column) => [column.from, column])));
   private columns = $derived.by((): Sent[] => {
     if (this.creating) return [...this.drafted.values()].filter(({ out }) => !out).map(({ from, to, kind }) => ({ from, to, kind }));
     return [...match(this.names, this.target?.columns ?? [], this.choices)].map(([from, to]) => ({ from, to }));
@@ -595,7 +614,7 @@ export class ImportState implements Importing {
   /**
    * Another window may have changed the connection since it was read here, and the question names its
    * database. The server undoes an import whose connection changes after it has begun, so what is
-   * read now is what the import goes by.
+   * read now is what the import goes by. After the import it tells whether its table is still in reach.
    */
   private async readConnection() {
     const { connectionId } = this.tab;
@@ -694,7 +713,7 @@ export class ImportState implements Importing {
       // From now on it is a table like any other, and the next new one is not this one.
       this.aim(end.outcome.created);
       this.typed = undefined;
-      this.drafts = new Map();
+      this.drafts = this.unnamed = new Map();
     } else if (end.kind === "failed") {
       const failed = new Set(problemsOf(end.error)?.first.map(({ column }) => column));
       // The server shortens a long name.
@@ -713,10 +732,21 @@ export class ImportState implements Importing {
     if (app.connectionId === this.tab.connectionId) void catalog.refreshSchema(this.schema);
   }
 
+  /**
+   * Refuses to look for the table of the import in another database, where the same name or number
+   * means another table. Returns whether the user still waits here.
+   */
+  private async canReach() {
+    await this.readConnection();
+    if (!this.connection) throw new Error("The connection was deleted.");
+    if (this.database !== this.where) throw new Error("The connection goes to another database now, and the import went to the one before.");
+    return tabs.active === this.tab;
+  }
+
   /** Opens the new table, if it is there. After an end that nobody knows, only the user can tell when to look. */
   async look() {
     this.absent = false;
-    if (this.database !== this.where) throw new Error("The connection goes to another database now, so the table cannot be looked for.");
+    if (!(await this.canReach())) return;
     const query = new URLSearchParams({ schema: this.schema });
     const all = await api<CatalogObject[]>("GET", `${this.path}/catalog/objects?${query}`);
     // The user may be somewhere else by now.
@@ -800,9 +830,10 @@ export class ImportState implements Importing {
     await Promise.race([stopped, new Promise((done) => setTimeout(done, LEAVE_WITHIN))]);
   }
 
-  openTable() {
+  async openTable() {
+    if (!(await this.canReach())) return;
     const { table } = tabs.openObject(this.object!);
-    if (table?.outdated && !table.count) report(table.reload());
+    if (table?.outdated && !table.count) await table.reload();
   }
 }
 

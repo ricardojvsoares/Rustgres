@@ -30,9 +30,12 @@ on a table tab. Everything is visible at once:
 - the first 100 rows, with a warning on each cell that does not fit.
 
 A new table is called like the file until the user types a name. Names and types
-that the user chose stay when the file is read again, and after an import that
-failed. Then the screen leads to the columns whose values did not fit. After an
-end that nobody knows, it can look for the table by its name.
+that the user chose stay when the file is read again, and for another file whose
+columns have the same names. Without a row of names in the file they belong to
+that file only, because its columns get numbers instead. After an import that
+failed they stay too, and the screen leads to the columns whose values did not fit.
+After an end that nobody knows, it can look for the table by its name, but never
+in another database.
 
 "Import" first shows the SQL. Replacing the contents of a table also asks for a
 confirmation that names the table.

@@ -38,6 +38,7 @@
   let box: HTMLElement;
   let encoding = $state<HTMLSelectElement>();
   let otherDelimiter = $state(false);
+  let tableList = $state<HTMLSelectElement>();
   let tableName = $state<HTMLInputElement>();
   let preview = $state<ImportPreview>();
 
@@ -296,7 +297,7 @@
             </select>
           </label>
           <label>Table
-            <select value={creating ? NEW : String(screen.object?.oid ?? "")} onchange={(event) => void chooseTable(event.currentTarget.value)}>
+            <select bind:this={tableList} value={creating ? NEW : String(screen.object?.oid ?? "")} onchange={(event) => void chooseTable(event.currentTarget.value)}>
               <option value="" disabled>{tables.length || screen.tables ? "Choose a table" : "Reading…"}</option>
               <option value={NEW}>New table…</option>
               {#each tables as table (table.oid)}<option value={String(table.oid)}>{table.name}</option>{/each}
@@ -315,6 +316,14 @@
             </label>
           {/if}
         </div>
+        {#if screen.tablesProblem}
+          <p class="warning unlisted" role="alert"><Icon name="alert" />
+            <span>
+              The list of tables cannot be read. {screen.tablesProblem}
+              <button class="small" onclick={() => { void screen.loadTables(); tableList!.focus(); }}>Read it again</button>
+            </span>
+          </p>
+        {/if}
         {#if screen.targetProblem || screen.reason}
           <p class="error" role="alert"><Icon name="ban" />{screen.targetProblem ?? screen.reason}</p>
         {:else}
@@ -411,7 +420,7 @@
       <button class={{ primary: end.kind !== "unknown" }} onclick={() => screen.back()}>Back to the choices</button>
     {/if}
     {#if end.kind === "saved" || end.kind === "unknown"}
-      <button class="primary" onclick={() => (creating ? report(screen.look()) : screen.openTable())}><Icon name="table" />{creating ? "Look for the table" : "Open table"}</button>
+      <button class="primary" onclick={() => report(creating ? screen.look() : screen.openTable())}><Icon name="table" />{creating ? "Look for the table" : "Open table"}</button>
     {/if}
   </header>
   <div class="scroll page">
@@ -438,7 +447,7 @@
         {:else}Correct the file, or go back and choose to skip invalid rows.{/if}
       </p>{/if}
       {#if end.kind === "unknown" && creating}
-        <p>Look whether the table exists. It is created together with its rows, so when it is there, they are too.</p>
+        <p>Look whether the table exists and has the rows of the file. The import creates it together with its rows.</p>
         <p role="status">{#if screen.absent}There is no table {place} at the moment. If it stays like that, import the file again.{/if}</p>
       {:else if end.kind === "unknown"}<p>Look into the table before you import the file again. Otherwise its rows could be there twice.</p>{/if}
     {/if}
@@ -479,7 +488,7 @@
   .pair label { flex: 1; }
   .one { flex: none; width: 44px !important; text-align: center; font-family: var(--mono); }
   .existing { display: grid; gap: 2px; margin: 14px 0 10px; }
-  .reason { margin: 8px 0 10px; }
+  .reason, .unlisted { margin: 8px 0 10px; }
   .title { margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
   .key { max-width: 320px; margin: 2px 0 8px 23px; }
   p:has(> :global(svg)) { display: flex; gap: 8px; }

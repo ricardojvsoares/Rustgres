@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, menuItem, treeItem } from "./helpers";
-import { edit, ended, field, forget, gate, give, importButton, openImports, reviewButton, rows, screen, target } from "./importing";
+import { edit, ended, field, forget, gate, give, importButton, moveElsewhere, openImports, reviewButton, rows, screen, target } from "./importing";
 
 const UNKNOWN = "The rows may have been saved or not";
 const PEOPLE = "id,name,born\n1,Ann,1990-01-31\n2,Zoë,\n";
@@ -349,7 +349,9 @@ test("an end that nobody knows leads to a look for the table", async ({ workspac
   await forget(page, true);
   await run(page);
   await expect(ended(page, UNKNOWN)).toBeFocused();
-  await expect(screen(page)).toContainText("Look whether the table exists.");
+  // Somebody else may have made a table with this name.
+  await expect(screen(page)).toContainText(
+    "Look whether the table exists and has the rows of the file. The import creates it together with its rows.");
   await expect(screen(page)).not.toContainText("Look into the table");
   await expect(button(page, "Open table")).toHaveCount(0);
   // The explorer looked by itself.
@@ -506,4 +508,144 @@ test("in a narrow window the way back shows the whole type", async ({ workspace:
   await button(page, "Back to the choices").click();
   await expect(typeOf(page, "amount")).toBeFocused();
   await expect(typeOf(page, "amount")).toBeInViewport({ ratio: 1 });
+});
+
+for (const [what, table] of [["a new table", "New table…"], ["a table", "people"]] as const) {
+  test(`after an import into ${what}, "Open table" opens nothing of another database`, async ({ workspace: page, backend }) => {
+    if (table === "people") await backend.sql("create table people(id bigint, name text, born date)");
+    await open(page);
+    await field(page, "Table").selectOption(table);
+    await give(page, "people.csv", PEOPLE);
+    await run(page);
+    await expect(button(page, "Open table")).toBeVisible();
+    const opened = page.getByRole("tab", { name: "people", exact: true });
+    const elsewhere = page.getByText("The connection goes to another database now, and the import went to the one before.");
+    await moveElsewhere(backend, "postgres");
+    await button(page, "Open table").click();
+    await expect(elsewhere).toBeVisible();
+    await expect(opened).toHaveCount(0);
+    // This window changes it itself.
+    await edit(page, () => page.getByLabel("Database").fill("template1"));
+    await button(page, "Open table").click();
+    await expect(elsewhere).toBeVisible();
+    await expect(opened).toHaveCount(0);
+    await moveElsewhere(backend, backend.database);
+    await button(page, "Open table").click();
+    await expect(cell(page, "Zoë")).toBeVisible();
+  });
+}
+
+test("a look for the table notices that another window changed the connection", async ({ workspace: page, backend }) => {
+  await start(page);
+  await forget(page, true);
+  await run(page);
+  await expect(ended(page, UNKNOWN)).toBeVisible();
+  await moveElsewhere(backend, "postgres");
+  await button(page, "Look for the table").click();
+  await expect(page.getByText("The connection goes to another database now, and the import went to the one before.")).toBeVisible();
+  await expect(screen(page)).not.toContainText("There is no table");
+  await moveElsewhere(backend, backend.database);
+  await button(page, "Look for the table").click();
+  await expect(cell(page, "Zoë")).toBeVisible();
+});
+
+test("a look for the table does not take a view for it", async ({ workspace: page, backend }) => {
+  await start(page);
+  await forget(page, false);
+  await run(page);
+  await expect(ended(page, UNKNOWN)).toBeVisible();
+  await backend.sql("create view people as select 1 as a");
+  await button(page, "Look for the table").click();
+  await expect(screen(page)).toContainText("There is no table public.people at the moment.");
+  await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
+});
+
+test("a table whose connection was deleted elsewhere is not opened, nor one that is asked for from another tab", async ({ workspace: page, backend }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  await start(page);
+  await run(page);
+  const { open: go, opened } = gate();
+  await page.route("**/api/connections", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await button(page, "Open table").click();
+  await page.getByRole("tab", { name: "query1" }).click();
+  const answered = page.waitForResponse("**/api/connections");
+  go();
+  await answered;
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("tab", { name: "query1" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "Import into people" }).click();
+  const [mine] = await (await backend.api.get("/api/connections")).json();
+  await backend.api.delete(`/api/connections/${mine.id}`);
+  await button(page, "Open table").click();
+  await expect(page.getByText("The connection was deleted.")).toBeVisible();
+  await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("a list of tables that cannot be read is not in the way of a new table, and can be tried again", async ({ workspace: page, backend }) => {
+  await backend.sql("create schema sales; create table sales.orders(id int)");
+  await start(page);
+  let fails = true;
+  await page.route("**/catalog/objects?schema=sales", (route) => (fails ? route.fulfill({ status: 502, body: "bad" }) : route.continue()));
+  await field(page, "Schema").selectOption("sales");
+  const problem = screen(page).getByRole("alert");
+  await expect(problem).toContainText("The list of tables cannot be read.");
+  await expect(tableName(page)).toHaveValue("people");
+  await expect(reviewButton(page)).toBeEnabled();
+  await button(page, "Read it again").click();
+  await expect(problem).toContainText("The list of tables cannot be read.");
+  fails = false;
+  await button(page, "Read it again").press("Enter");
+  await expect(problem).toHaveCount(0);
+  await expect(field(page, "Table")).toBeFocused();
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "New table…", "orders"]);
+  await expect(tableName(page)).toHaveValue("people");
+  // Nor does it matter before anything is chosen.
+  fails = true;
+  await field(page, "Table").selectOption("orders");
+  await field(page, "Schema").selectOption("public");
+  await field(page, "Schema").selectOption("sales");
+  await expect(problem).toContainText("The list of tables cannot be read.");
+  await expect(screen(page)).toContainText("Choose a table first.");
+  await field(page, "Table").selectOption("New table…");
+  await run(page);
+  await expect(ended(page, "sales.people was created")).toBeVisible();
+});
+
+test("without a row of names, another file starts with fresh suggestions", async ({ workspace: page }) => {
+  await start(page, "a.csv", "1,x\n2,y\n");
+  const names = field(page, "The first row holds the names");
+  await names.uncheck();
+  await nameOf(page, "column_1").fill("customer");
+  await typeOf(page, "column_1").selectOption("text");
+  await typeOf(page, "column_2").selectOption("Leave out");
+  // The same file, corrected.
+  await give(page, "a.csv", "1,x\n3,z\n");
+  await settled(page);
+  await expect(nameOf(page, "column_1")).toHaveValue("customer");
+  await expect(typeOf(page, "column_1")).toHaveValue("text");
+  await expect(typeOf(page, "column_2")).toHaveValue("");
+  await give(page, "b.csv", "2020-01-01,5\n");
+  await settled(page);
+  await expect(nameOf(page, "column_1")).toHaveValue("column_1");
+  await expect(typeOf(page, "column_1")).toHaveValue("date");
+  await expect(typeOf(page, "column_2")).toHaveValue("bigint");
+  // Also when the files are changed while the names are read from the first row.
+  await nameOf(page, "column_1").fill("day");
+  await names.check();
+  await give(page, "c.csv", "1,x\n");
+  await names.uncheck();
+  await settled(page);
+  await expect(nameOf(page, "column_1")).toHaveValue("column_1");
+  // Real names mean the same in every file.
+  await names.check();
+  await give(page, "d.csv", "id,name\n1,x\n");
+  await nameOf(page, "id").fill("nr");
+  await give(page, "e.csv", "name,id\nx,1\n");
+  await settled(page);
+  await expect(nameOf(page, "id")).toHaveValue("nr");
 });

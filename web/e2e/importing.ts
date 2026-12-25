@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, type Backend } from "./fixtures";
+import { expect, server, type Backend } from "./fixtures";
 import { button, menuItem, treeItem } from "./helpers";
 
 export const screen = (page: Page) => page.getByRole("region", { name: "Import", exact: true });
@@ -66,4 +66,11 @@ export async function edit(page: Page, change: () => Promise<unknown>) {
   await change();
   await page.getByRole("button", { name: /^Save/ }).click();
   await expect(screen(page)).toBeVisible();
+}
+
+/** Another window points the connection of the page to a database. The page does not hear of it. */
+export async function moveElsewhere(backend: Backend, database: string) {
+  const [mine] = await (await backend.api.get("/api/connections")).json();
+  const data = { ...server, database, name: "shop", sslMode: "disable", caCert: null, readOnly: false, color: null };
+  expect((await backend.api.put(`/api/connections/${mine.id}`, { data })).ok()).toBe(true);
 }
