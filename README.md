@@ -216,7 +216,7 @@ On a Mac, use `Cmd` instead of `Ctrl`. The full list is under **Settings**,
 |---|---|---|
 | `RUSTGRES_PASSWORD` | none, required | The password to log in with |
 | `RUSTGRES_PASSWORD_FILE` | | A file that holds the password, instead of the variable above |
-| `DATABASE_URL` | | A connection that is always in the list |
+| `DATABASE_URL` | | A connection that is always in the list. In a password, write `@` as `%40`, `/` as `%2F` and `?` as `%3F` |
 | `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved database passwords. Create one with `openssl rand -hex 32` |
 | `RUSTGRES_SECURE_COOKIE` | `false` | Set to `true` behind HTTPS |
 | `RUSTGRES_PORT` | `8432` | The port inside the container |

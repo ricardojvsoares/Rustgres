@@ -84,7 +84,7 @@ async fn connected(db: &TestDb) -> (App, String) {
     let app = App::new().login().await;
     let form = json!({
         "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
+        "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
     });
     let id = app.post("/api/connections", form).await.ok().json()["id"].as_str().unwrap().into();
     (app, id)

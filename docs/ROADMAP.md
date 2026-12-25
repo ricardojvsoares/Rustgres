@@ -25,7 +25,7 @@ Blocked. Each pull request updates its own row.
 |---|---|---|---|---|---|---|
 | 1.1 [Import CSV, JSON and JSONL](superpowers/specs/2026-12-23-import-design.md) | Critical | `feature/import-csv-json-1-parser` to `-5-new-table` | [#11](https://github.com/ricardojvsoares/Rustgres/pull/11), [#17](https://github.com/ricardojvsoares/Rustgres/pull/17), [#19](https://github.com/ricardojvsoares/Rustgres/pull/19), [#21](https://github.com/ricardojvsoares/Rustgres/pull/21), [#24](https://github.com/ricardojvsoares/Rustgres/pull/24) | Merged | | Nothing |
 | 1.2 [Data grid: paste, fill, undo and redo, columns, value editors](superpowers/specs/2026-12-24-data-grid-design.md) | Critical | `refactor/grid-modules`, then `feature/data-grid-…` | | Planned | Grid copy fix | All |
-| 1.3 [SSH tunnels](superpowers/specs/2026-12-24-ssh-tunnels-design.md) | High | `feature/ssh-tunnels-…` | | Planned | Stored data fix | All |
+| 1.3 [SSH tunnels](superpowers/specs/2026-12-24-ssh-tunnels-design.md) | High | `feature/ssh-tunnels-1-canceller` to `-5-…` | | In progress | Stored data fix | Tunnel, stored secrets, form, jump hosts |
 | 1.4 [More export formats](superpowers/specs/2026-12-24-export-formats-design.md) | Medium | `feature/export-formats-…` | | Planned | | All |
 
 ## Phase 2: the server
