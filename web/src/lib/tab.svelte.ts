@@ -5,6 +5,7 @@ import {
 import { app, report } from "./app.svelte";
 import { catalog, type CatalogObject } from "./catalog.svelte";
 import { history } from "./history.svelte";
+import { newId } from "./ids";
 import { layout, setLayout } from "./layout.svelte";
 import { runOptions } from "./preferences.svelte";
 import { Result, type Refinement } from "./result.svelte";
@@ -205,7 +206,7 @@ export class Tab {
       this.replaced++;
       this.dirty = false;
       if (mine === current.sql) return;
-      tabs.add(new Tab({ id: crypto.randomUUID(), connectionId, title: `${title} (copy)`, sql: mine, revision: 0 }));
+      tabs.add(new Tab({ id: newId(), connectionId, title: `${title} (copy)`, sql: mine, revision: 0 }));
       app.notice = `${title} was changed in another window. Your version is in ${title} (copy).`;
     }
   }
