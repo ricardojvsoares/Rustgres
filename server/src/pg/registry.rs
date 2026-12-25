@@ -3,6 +3,7 @@
 use super::{
     connect::ConnConfig,
     event::{FailKind, PgFail, Tx},
+    exports::BEGIN_WITHIN,
     session::Session,
 };
 use std::{
@@ -17,6 +18,8 @@ pub struct Limits {
     pub cursor_idle: Duration,
     /// How long a session lives after its browser was last heard from.
     pub session_idle: Duration,
+    /// How long the download of an export has to begin.
+    pub export_begin: Duration,
 }
 
 impl Default for Limits {
@@ -24,6 +27,7 @@ impl Default for Limits {
         Limits {
             cursor_idle: Duration::from_secs(5 * 60),
             session_idle: Duration::from_secs(10 * 60),
+            export_begin: BEGIN_WITHIN,
         }
     }
 }
@@ -61,6 +65,7 @@ enum Next {
 
 pub struct Registry {
     entries: Arc<Entries>,
+    export_begin: Duration,
 }
 
 impl Registry {
@@ -68,7 +73,7 @@ impl Registry {
     pub fn new(limits: Limits) -> Registry {
         let entries = Arc::new(Entries::default());
         tokio::spawn(clean_up(Arc::downgrade(&entries), limits));
-        Registry { entries }
+        Registry { entries, export_begin: limits.export_begin }
     }
 
     /// Returns the tab's session, opening one when it has none, lost it, or changed connection.
@@ -99,7 +104,9 @@ impl Registry {
             let message = "This tab's connection was closed. Reconnect to go on.";
             return Err(PgFail::new(FailKind::Connection, message));
         }
-        let opened = Arc::new(Session::open(config).await?);
+        let mut opened = Session::open(config).await?;
+        opened.begin_exports_within(self.export_begin);
+        let opened = Arc::new(opened);
         opened.set_reopened(gone == Some(Gone::Quietly));
         // Another request may have opened one meanwhile. Keep the first.
         if let Next::Session(session) = self.next(tab, config)? {

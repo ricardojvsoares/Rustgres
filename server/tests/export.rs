@@ -1,12 +1,16 @@
 mod common;
 
-use common::{TestDb, app::App, both};
+use common::{
+    app::{App, connected, form, running, until},
+    both,
+};
 use http_body_util::BodyExt;
 use rustgres::pg::{
     event::{ColumnInfo, Fill, Styles},
     export::{Choices, Encoder, Format, Target},
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn columns(list: &[(&str, &str)]) -> Vec<ColumnInfo> {
     let column = |(name, type_name): &(&str, &str)| ColumnInfo {
@@ -357,17 +361,6 @@ fn choices_that_do_not_fit_are_refused() {
     }
 }
 
-async fn connected(db: &TestDb) -> (App, String) {
-    let c = &db.config;
-    let app = App::new().login().await;
-    let form = json!({
-        "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
-    });
-    let id = app.post("/api/connections", form).await.ok().json()["id"].as_str().unwrap().into();
-    (app, id)
-}
-
 /// Runs a query and returns the id of its open result.
 async fn open(app: &App, connection: &str, sql: &str) -> Value {
     let body = json!({ "connectionId": connection, "script": sql });
@@ -515,4 +508,306 @@ async fn rows_held_by_the_browser_are_encoded() {
     });
     let file = app.post("/api/export", body).await.ok();
     assert_eq!(String::from_utf8(file.body).unwrap(), "a,b\r\n1,\r\n2,abc\r\n");
+}
+
+/// Prepares an export, and returns the path of its file and that of its end.
+async fn prepared(app: &App, result: &Value, body: Value) -> (String, String) {
+    let reply = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await.ok().json();
+    let end = format!("/api/tabs/t/exports/{}", reply["key"].as_str().unwrap());
+    (format!("{end}/file"), end)
+}
+
+const MANY: &str = "select g as id, 'row ' || g as t from generate_series(1, 1200) g";
+/// More than fits between Postgres and a browser that takes nothing.
+const LONG: &str = "select repeat('x', 1000) from generate_series(1, 100000)";
+
+#[tokio::test]
+async fn a_prepared_export_is_downloaded() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, MANY).await;
+        let body = json!({
+            "format": "insert", "name": "möwe", "table": { "schema": "public", "name": "a" },
+        });
+        let (path, end) = prepared(&app, &result, body).await;
+        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
+        let file = file.ok();
+        assert_eq!(file.header("content-type").unwrap(), "application/sql");
+        let name = "attachment; filename=\"m_we.sql\"; filename*=UTF-8''m%C3%B6we.sql";
+        assert_eq!(file.header("content-disposition").unwrap(), name);
+        let text = String::from_utf8(file.body).unwrap();
+        assert_eq!(
+            text.matches("INSERT INTO \"public\".\"a\" (\"id\", \"t\") VALUES\n").count(),
+            3
+        );
+        assert!(text.ends_with("(1200, 'row 1200');\nCOMMIT;\n"));
+        assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
+        let body = json!({ "format": "tsv", "name": "x", "harmlessFormulas": true });
+        let (path, _) = prepared(&app, &result, body).await;
+        let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
+        assert!(text.starts_with("\"id\"\t\"t\"\r\n1\t\"row 1\"\r\n"), "{text}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closed_result_is_told_before_the_download() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let csv = json!({ "format": "csv", "name": "x" });
+        let refused = async |tab: &str, result: &Value, body: &Value| {
+            let path = format!("/api/tabs/{tab}/results/{result}/exports");
+            let reply = app.post(&path, body.clone()).await;
+            assert_eq!(reply.status, 422);
+            reply
+        };
+        let result = open(&app, &id, MANY).await;
+        // A tab without a session, an unknown result, and one that another statement closed.
+        let closed = [refused("other", &result, &csv).await, refused("t", &json!(0), &csv).await];
+        open(&app, &id, MANY).await;
+        for reply in closed.into_iter().chain([refused("t", &result, &csv).await]) {
+            let error = &reply.json()["error"];
+            assert_eq!(error["code"], "expired");
+            let message = "This result is closed. Run the query again to load more rows.";
+            assert_eq!(error["message"], message);
+        }
+
+        let result = open(&app, &id, MANY).await;
+        let copy = json!({ "format": "copy", "name": "x" });
+        let error = refused("t", &result, &copy).await.json()["error"].clone();
+        let message = "Give the schema and the name of the table that the script writes to.";
+        assert_eq!((&error["code"], &error["message"]), (&json!("rejected"), &json!(message)));
+        // Ignoring what it does not know could export too much.
+        refused("t", &result, &json!({ "format": "csv", "name": "x", "rows": [[0, 1]] })).await;
+
+        // Nobody has told the session that its connection is gone.
+        db.client()
+            .await
+            .batch_execute(
+                "select pg_terminate_backend(pid) from pg_stat_activity
+                 where datname = current_database() and application_name = 'Rustgres'",
+            )
+            .await
+            .unwrap();
+        let error = refused("t", &result, &csv).await.json()["error"].clone();
+        assert_eq!(
+            (&error["code"], &error["pg"]["kind"]),
+            (&json!("postgres"), &json!("connection"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_file_can_be_fetched_once() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, MANY).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let replies = tokio::join!(app.get(&path), app.get(&path), app.get(&path));
+        let mut replies = [replies.0, replies.1, replies.2];
+        replies.sort_by_key(|reply| reply.status);
+        let [whole, others @ ..] = replies;
+        assert_eq!(whole.ok().body.split(|byte| *byte == b'\n').count(), 1202);
+        for other in others.iter().chain([&app.get(&path).await]) {
+            assert_eq!(
+                (other.status.as_u16(), &other.json()["error"]["code"]),
+                (409, &json!("export_taken"))
+            );
+        }
+        // They did not disturb the first, and its end can be asked for again.
+        for _ in 0..2 {
+            assert_eq!(app.get(&end).await.ok().json(), json!({ "rows": 1200, "error": null }));
+        }
+        // The next export forgets it.
+        prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        assert_eq!(app.get(&path).await.status, 404);
+        assert_eq!(app.get("/api/tabs/nobody/exports/e1").await.status, 404);
+        assert_eq!(app.get("/api/tabs/nobody/exports/e1/file").await.status, 404);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_download_that_never_begins_ends() {
+    both(|db| async move {
+        let app = App::with_export_limit(Duration::from_millis(1000)).login().await;
+        let id = app.post("/api/connections", form(&db)).await.ok().json();
+        let result = open(&app, id["id"].as_str().unwrap(), MANY).await;
+        let csv = json!({ "format": "csv", "name": "x" });
+        let late = "The download did not begin within 1 seconds. Export the result again, and \
+                    allow the download if the browser asks.";
+        let (path, end) = prepared(&app, &result, csv.clone()).await;
+        let ended = app.get(&end).await.ok().json();
+        assert_eq!(ended, json!({ "rows": 0, "error": late }));
+        let refused = app.get(&path).await;
+        assert_eq!(
+            (refused.status.as_u16(), &refused.json()["error"]["message"]),
+            (422, &json!(late))
+        );
+
+        // The same when nobody waits for its end.
+        let (path, _) = prepared(&app, &result, csv.clone()).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(app.get(&path).await.json()["error"]["message"], late);
+        // The page of 0.2 may ask for an export that never comes.
+        assert_eq!(app.get("/api/tabs/t/exports/mine").await.ok().json()["error"], late);
+
+        // One that has begun may take as long as it likes.
+        let slow =
+            "select g, case when g = 1001 then pg_sleep(2) end from generate_series(1, 1200) g";
+        let result = open(&app, id["id"].as_str().unwrap(), slow).await;
+        let (path, end) = prepared(&app, &result, csv).await;
+        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
+        file.ok();
+        assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn what_closes_a_result_ends_its_prepared_export() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let client = db.client().await;
+        client
+            .batch_execute("create table n as select generate_series(1, 1200) as a")
+            .await
+            .unwrap();
+        let csv = json!({ "format": "csv", "name": "x" });
+        let closed = "This result is closed. Run the query again to load more rows.";
+        let run = async |tab: &str, script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post(&format!("/api/tabs/{tab}/run"), body).await.ok().lines().ok();
+        };
+        // The second must not wait for the first tab.
+        for (tab, script) in [("t", "select 1"), ("u", "alter table n add b int")] {
+            let result = open(&app, &id, "select * from n").await;
+            let (path, end) = prepared(&app, &result, csv.clone()).await;
+            run(tab, script).await;
+            let file = app.get(&path).await;
+            assert_eq!(
+                (file.status.as_u16(), &file.json()["error"]["message"]),
+                (422, &json!(closed))
+            );
+            assert_eq!(app.get(&end).await.ok().json(), json!({ "rows": 0, "error": closed }));
+        }
+
+        // Closing the tab and a cancel do not leave anybody waiting.
+        for (method, path) in [("POST", "/api/tabs/t/cancel"), ("DELETE", "/api/tabs/t")] {
+            let result = open(&app, &id, "select * from n").await;
+            let (file, end) = prepared(&app, &result, csv.clone()).await;
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                app.send(method, path, None, &[]).await.ok();
+            };
+            let waited = async { tokio::join!(app.get(&end), stop).0 };
+            let ended = tokio::time::timeout(Duration::from_secs(5), waited).await.unwrap();
+            assert_eq!(ended.ok().json()["error"], "The export was cancelled.");
+            assert!(!app.get(&file).await.status.is_success());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stalled_download_can_be_cancelled() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, LONG).await;
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok()
+        };
+        // Once in a transaction of Rustgres, and once in one of the user.
+        for own in [false, true] {
+            let result = match own {
+                false => result.clone(),
+                true => {
+                    run("begin; create table kept(a int)").await;
+                    open(&app, &id, LONG).await
+                }
+            };
+            let (path, end) =
+                prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+            // The browser takes the start of the file and then nothing more.
+            let response = app.start("GET", &path, None, &[]).await;
+            assert_eq!(response.status(), 200);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let stopped = async {
+                app.post("/api/tabs/t/cancel", json!({})).await.ok();
+                app.get(&end).await.ok().json()
+            };
+            let limit = Duration::from_secs(10);
+            let end = tokio::time::timeout(limit, stopped).await.expect("the tab hangs");
+            assert!(end["error"].as_str().unwrap().contains("cancelled"), "{end}");
+            assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+            if own {
+                // The cancel reached a statement, so the transaction failed, as it does in psql.
+                let out = run("rollback").await;
+                assert_eq!(out.one("tx")["state"], "auto");
+                assert_eq!(run("select to_regclass('kept')").await.rows()[0], &json!([null]));
+            } else {
+                assert_eq!(run("select 1").await.rows()[0], &json!(["1"]));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancel_between_two_statements_harms_nothing() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let body = json!({ "connectionId": id, "script": "begin; create table kept(a int)" });
+        app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+        // More than the browser takes, but little enough for Postgres to be done with it.
+        let sql = "select repeat('x', 300) from generate_series(1, 5000)";
+        let result = open(&app, &id, sql).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let response = app.start("GET", &path, None, &[]).await;
+        let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
+        until(&db.client().await, idle).await;
+        app.post("/api/tabs/t/cancel", json!({})).await.ok();
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The export was cancelled.");
+        assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=4999")).await;
+        let page = page.ok().lines().ok();
+        assert_eq!((page.rows().len(), &page.one("tx")["state"]), (1, &json!("open")));
+        let body = json!({ "connectionId": id, "script": "commit" });
+        assert_eq!(app.post("/api/tabs/t/run", body).await.lines().ok().one("tx")["state"], "auto");
+        db.client().await.batch_execute("table kept").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_browser_that_hangs_up_frees_the_tab() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, LONG).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let response = app.start("GET", &path, None, &[]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(response);
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        // The result is still open.
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=99999")).await;
+        assert_eq!(page.ok().lines().rows().len(), 1);
+
+        // Before the first part, too.
+        let slow = "select pg_sleep(case when g > 600 then 0.002 end)
+                    from generate_series(1, 2600) g";
+        let result = open(&app, &id, slow).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move { app.get(&path).await.status }
+        });
+        until(&db.client().await, &running("FETCH 2000")).await;
+        waiting.abort();
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+    })
+    .await;
 }

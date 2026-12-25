@@ -7,9 +7,10 @@ use crate::{
         connect::ConnConfig,
         edit::{self, ApplyFail, Change, Sort},
         event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Styles, Tx},
-        export::{Choices, Encoder, Format},
+        export::{Choices, Encoder, Format, Target},
+        exports::{Download, Exported, NotBegun, Order, ended},
         refine::Refinement,
-        session::{Exported, Options, Session},
+        session::{Options, Session, expired},
     },
     sql,
     store::{EditorTab, HistoryStatus, NewHistory, SaveTab, Store},
@@ -368,6 +369,45 @@ pub async fn cell(
     Ok(Json(json!({ "value": value })))
 }
 
+/// What the user chose for a file. Step 2 adds the selection here. A field that is not known is
+/// refused, because without it the file could hold more than the user wants.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewExport {
+    format: Format,
+    /// The file name, without its extension.
+    name: String,
+    #[serde(default)]
+    table: Option<Target>,
+    #[serde(default)]
+    harmless_formulas: bool,
+}
+
+/// Checks an export and keeps its result open. The file comes with the key.
+pub async fn prepare_export(
+    State(app): State<AppState>,
+    Path((id, result_id)): Path<(String, u64)>,
+    Json(body): Json<NewExport>,
+) -> Result<Json<Value>> {
+    // A tab without a session has no open result either.
+    let session = app.sessions.get(&id).ok_or_else(expired)?;
+    let NewExport { format, name, table, harmless_formulas } = body;
+    let choices = Choices { format, table, harmless_formulas };
+    let order = Order { result_id, name, choices };
+    let key = to_the_end(async move { session.prepare_export(order).await }).await??;
+    Ok(Json(json!({ "key": key })))
+}
+
+/// The file of a prepared export.
+pub async fn export_file(
+    State(app): State<AppState>,
+    Path((id, key)): Path<(String, String)>,
+) -> Result<Response> {
+    let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
+    let download = session.begin_export(&key).map_err(not_begun)?;
+    send_file(session, download).await
+}
+
 #[derive(Deserialize)]
 pub struct Export {
     format: Format,
@@ -377,38 +417,69 @@ pub struct Export {
     name: String,
 }
 
+/// The page of 0.2 exports with this one request.
 pub async fn export(
     State(app): State<AppState>,
-    Path((id, result)): Path<(String, u64)>,
+    Path((id, result_id)): Path<(String, u64)>,
     Query(query): Query<Export>,
 ) -> Result<Response> {
     let session = session(&app, &id)?;
-    let (sender, mut receiver) = mpsc::channel(4);
-    let format = query.format;
-    let choices = Choices { format, table: None, harmless_formulas: false };
-    tokio::spawn(async move { session.export(result, choices, query.key, sender).await });
-    // A failure before the first part can still be reported as one.
-    let first = match receiver.recv().await {
-        Some(Ok(part)) => Ok(part),
-        Some(Err(e)) => {
-            let status = StatusCode::UNPROCESSABLE_ENTITY;
-            return Err(ApiError::new(status, "export_failed", e.to_string()));
+    let choices = Choices { format: query.format, table: None, harmless_formulas: false };
+    let order = Order { result_id, name: query.name, choices };
+    let download = session.begin_unprepared(&query.key, order).map_err(not_begun)?;
+    send_file(session, download).await
+}
+
+fn not_begun(why: NotBegun) -> ApiError {
+    match why {
+        NotBegun::Unknown => ApiError::not_found("The export"),
+        NotBegun::Taken => {
+            let message = "This file was downloaded already, or its download still goes on. \
+                           Export the result again.";
+            ApiError::new(StatusCode::CONFLICT, "export_taken", message)
         }
-        None => return Err(ApiError::internal("The export stopped.")),
+        NotBegun::Ended(message) => export_failed(message),
+    }
+}
+
+fn export_failed(message: String) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "export_failed", message)
+}
+
+/// Sends the file while it is written. The reply breaks off when the export does not end well, so
+/// that the browser does not take the file for whole.
+async fn send_file(session: Arc<Session>, download: Download) -> Result<Response> {
+    let headers = attachment(download.order.choices.format, &download.order.name);
+    let end = download.ending.subscribe();
+    let (sender, mut receiver) = mpsc::channel(4);
+    tokio::spawn(async move { session.export(download, sender).await });
+    // A failure before the first part can still be reported as one.
+    let Some(first) = receiver.recv().await else {
+        let error = ended(end).await.error;
+        return Err(export_failed(error.unwrap_or_else(|| "The export stopped.".into())));
     };
-    let rest = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|part| (part, receiver))
+    let start = Some((Some(first), receiver, end));
+    let parts = futures_util::stream::unfold(start, |state| async move {
+        let (first, mut receiver, end) = state?;
+        let part = match first {
+            Some(part) => Some(part),
+            None => receiver.recv().await,
+        };
+        match part {
+            Some(part) => Some((Ok(part), Some((None, receiver, end)))),
+            None => Some((Err(std::io::Error::other(ended(end).await.error?)), None)),
+        }
     });
-    let parts = futures_util::StreamExt::chain(futures_util::stream::iter([first]), rest);
-    Ok((attachment(format, &query.name), Body::from_stream(parts)).into_response())
+    Ok((headers, Body::from_stream(parts)).into_response())
 }
 
 /// Waits for an export to end, and says how.
 pub async fn export_end(
     State(app): State<AppState>,
     Path((id, key)): Path<(String, String)>,
-) -> Result<Json<Option<Exported>>> {
-    Ok(Json(session(&app, &id)?.export_end(&key).await))
+) -> Result<Json<Exported>> {
+    let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
+    Ok(Json(session.export_end(&key).await))
 }
 
 /// Direct results are held only by the browser, which sends them back to be written.

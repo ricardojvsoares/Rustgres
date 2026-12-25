@@ -105,13 +105,13 @@ When the page uses the new routes, its author removes what is marked with "The p
 
 ## Task 4: exports that end
 
-- `prepare_export` waits for the tab, checks the result with Postgres too, and keeps the result open until the download begins or 30 seconds are over. Only the tab itself can close it before.
+- `prepare_export` waits for the tab, checks the result with Postgres too, and starts its idle time again, which is longer than the 30 seconds. Another statement in the tab still closes it, and so does a schema change in another tab, which would have to wait otherwise. Then the download says so.
 - The download takes the export. A second one is refused and leaves the first alone.
 - The body of the download looks at how the export ended before it ends itself. So a file is whole only when the export says so, also after a panic.
 - A cancel ends an export that waits for the browser, and one that has not begun.
 - Closing the tab ends all of them.
 
-- [ ] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `another_statement_ends_a_prepared_export`, `closing_the_tab_ends_a_prepared_export`, `a_schema_change_elsewhere_waits_for_a_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_browser_that_hangs_up_frees_the_tab`.
+- [ ] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `another_statement_ends_a_prepared_export`, `closing_the_tab_ends_a_prepared_export`, `a_schema_change_elsewhere_ends_a_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_browser_that_hangs_up_frees_the_tab`.
 
 ## Task 5: memory and documents
 
