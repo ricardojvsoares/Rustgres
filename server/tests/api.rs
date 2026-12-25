@@ -6,7 +6,7 @@ use common::{
 };
 use futures_util::StreamExt;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_postgres::Client;
 
 async fn run(app: &App, tab: &str, connection: &str, script: &str) -> common::Output {
@@ -96,10 +96,10 @@ async fn environment_connection_is_listed_and_fixed() {
 async fn rows_arrive_while_the_query_runs() {
     both(|db| async move {
         let (app, id) = connected(&db).await;
-        // Postgres sends its output in 8 KB blocks, so each row must be larger than one.
-        let script = "select repeat('x', 9000), pg_sleep(0.01) from generate_series(1,400)";
+        // Postgres sends its output in 8 KB blocks, so each row must be larger than one. All rows
+        // take 20 seconds.
+        let script = "select repeat('x', 9000), pg_sleep(0.05) from generate_series(1,400)";
         let body = json!({ "connectionId": id, "script": script });
-        let started = Instant::now();
         let response = app.start("POST", "/api/tabs/t/run", Some(body), &[]).await;
         assert_eq!(response.headers()["content-type"], "application/x-ndjson");
         let mut stream = response.into_body().into_data_stream();
@@ -107,8 +107,8 @@ async fn rows_arrive_while_the_query_runs() {
         while !text.contains("\n[") {
             text += std::str::from_utf8(&stream.next().await.unwrap().unwrap()).unwrap();
         }
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         assert!(!text.contains("\"done\""));
+        until(&db.client().await, &running("FETCH")).await;
     })
     .await;
 }
