@@ -29,6 +29,12 @@ export async function applied(page: Page) {
 export const saved = (page: Page, name: string) =>
   page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith(`/settings/${name}`) && r.ok());
 
+/** Waits until a tab is saved with such a text. A new tab is saved while it is still empty, too. */
+export const textSaved = (page: Page, matches: (sql: string) => boolean) =>
+  page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().includes("/api/tabs/") && matches(r.request().postDataJSON().sql) && r.ok(),
+  );
+
 /** Changes something in Settings and waits until it is kept. */
 export async function setting(page: Page, category: string, change: (dialog: ReturnType<Page["getByRole"]>) => Promise<unknown>) {
   await page.keyboard.press("Control+,");
