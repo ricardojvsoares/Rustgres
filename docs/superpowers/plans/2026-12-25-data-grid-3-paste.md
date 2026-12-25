@@ -130,6 +130,7 @@ export function written(before: RowChange | undefined, row: StoredRow, values: V
 
 - Every change goes through `Table.change(patch)`: a typed value, "Set NULL", a new row, a deletion, undo and a paste. It copies once and draws once.
 - `Staged` and what it holds are never changed in place.
+- **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. A paste follows the same rule.
 - **Undo can build on it.** The patch that takes an action back is what `staged` holds for the same keys before `replace`, and the old `inserts`. Applying that gives the patch for redo in the same way. It holds references, not copies. Step 3 does not build it, because nothing would use it yet.
 
 ## Decisions: applying
@@ -154,6 +155,8 @@ pub enum ApplyFail {
 - **While applying,** the status bar says "Applying…" with "Stop", and `Esc` stops. "Back to rows" is disabled, because what is changed there meanwhile would be dropped without a word when the rows are read again. Closing the tab, reading again and logging out ask first, and say that applying is stopped.
 - **"Reconnect" in a review** today reads the rows again and drops every change without asking. It is not offered there: "Apply" connects again by itself.
 
+- **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again.
+
 **The review in parts.** 200 statements at a time, with "Previous" and "Next", and "201 to 400 of 10,000". The heading counts deleted, changed and new rows. The part with the failed statement opens by itself. A statement of more than 20,000 characters shows its start and a button for the rest. Everything can still be read before it is applied.
 
 ## Decisions: buttons that do nothing
@@ -164,7 +167,7 @@ pub enum ApplyFail {
 
 ## Decisions: old faults
 
-All go into `fix/grid-focus`, and none is left for v0.3.0:
+These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and switching tabs, and tasks 3 and 6 have the last two. None is left for v0.3.0:
 
 | Fault | Reason and fix |
 |---|---|
@@ -184,7 +187,7 @@ All go into `fix/grid-focus`, and none is left for v0.3.0:
 
 ## Task 3: applying in the page
 
-- [ ] End-to-end: "Stop" by button and `Esc`, "Back to rows", closing the tab, reading again, a lost `COMMIT`, a proxy that answers 504, "Reconnect". The changes are still there each time. Only new rows, and new rows with a changed one. Commit.
+- [ ] End-to-end: "Stop" by button and `Esc`, "Back to rows", closing the tab, reading again, a lost `COMMIT`, a proxy that answers 504, "Reconnect". The changes are still there each time. After a refused statement, a conflict and a lost connection, "Apply" has the focus again, and `Enter` applies once. Only new rows, and new rows with a changed one. Commit.
 
 ## Task 4: size of the request, review in parts
 
@@ -199,6 +202,8 @@ All go into `fix/grid-focus`, and none is left for v0.3.0:
 
 - [ ] `staging.test.ts` first: a value equal to the stored one, over a deletion, new rows, a patch with nothing in it, the old `Staged` stays as it was, and a patch made from the state before brings that state back.
 - [ ] 100,000 cells take less than a second in the test, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
+
+- [ ] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
 
 ## Task 7: reading the text
 
