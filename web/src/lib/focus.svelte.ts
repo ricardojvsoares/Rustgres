@@ -10,7 +10,7 @@ import type { Tab } from "./tab.svelte";
 export function keepFocus(area: () => HTMLElement, tab: () => Tab) {
   let lost = false;
   /** With each of these, something there comes or goes. */
-  const follow = ({ shown, running, exporting, table }: Tab) => void [shown?.grid, shown?.problem, running, exporting, table?.review];
+  const follow = ({ shown, running, exporting }: Tab) => void [shown?.grid, shown?.problem, running, exporting];
 
   // This runs before the page changes, so what is about to go is still there.
   $effect.pre(() => {

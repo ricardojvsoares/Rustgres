@@ -106,20 +106,29 @@ test("what is typed in a cell is kept when the keyboard leaves the tab", async (
   expect(errors).toEqual([]);
 });
 
+/** Nothing has the focus then. */
+async function openByKeyboard(page: Page) {
+  await page.keyboard.press("Control+p");
+  await page.keyboard.type("other");
+  await expect(page.getByRole("option", { name: /other/ })).toBeVisible();
+  await page.keyboard.press("Enter");
+}
+
 for (const [how, leave] of [
   ["for another tab", (page: Page) => button(page, "New tab").click()],
   ["for its details", (page: Page) => page.getByRole("tab", { name: "Details" }).click()],
+  ["for another table by keyboard", openByKeyboard],
 ] as const) {
   test(`the way to the end stops without a word when the rows are left ${how}`, async ({ workspace: page, backend }) => {
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await openTable(page, backend, LONG, "long");
+    await openTable(page, backend, `${LONG}; create table other(id int primary key)`, "long");
     await cell(page, "1").click();
     const count = await hold(page, "**/count");
     await page.keyboard.press("Control+End");
     await count.asked;
     await leave(page);
-    await expect(grid(page)).toHaveCount(0);
+    await expect(cells(page)).toHaveCount(0);
     const answer = page.waitForResponse("**/count");
     count.release();
     await (await answer).finished();
@@ -203,6 +212,22 @@ test("the way to the end gives up when a cell is edited meanwhile", async ({ wor
   await expect(page.getByRole("navigation", { name: "Pages" })).toContainText("of 3,000 rows");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("row", { name: /^edited/ })).toContainText("2typed");
+});
+
+test("a page that arrives late does not move a cell that is edited", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, LONG, "long");
+  const pages = page.getByRole("navigation", { name: "Pages" });
+  while (!(await pages.textContent())!.includes("401–500")) await button(page, "Next page").click();
+  const rows = await hold(page, /\/rows\?/);
+  await button(page, "Next page").click();
+  await rows.asked;
+  await cell(page, "note 402").click();
+  await page.keyboard.type("typed");
+  const answer = page.waitForResponse(/\/rows\?/);
+  rows.release();
+  await (await answer).finished();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("row", { name: /^edited/ })).toContainText("402typed");
 });
 
 test("the grid has the focus again after its table was read again", async ({ workspace: page, backend }) => {
@@ -311,8 +336,11 @@ test("the grid of a query takes the focus only from what is beside it", async ({
   await run(page, "select 1 as a");
   await expect(cell(page, "1")).toBeVisible();
   await expect(editor(page)).toBeFocused();
+  const again = await hold(page, "**/refine");
   await button(page, "Refresh results").click();
-  await expect(button(page, "Refresh results")).toBeEnabled();
+  await again.asked;
+  await expect(page.locator("body")).toBeFocused();
+  again.release();
   await expect(grid(page)).toBeFocused();
 
   await run(page, MANY);

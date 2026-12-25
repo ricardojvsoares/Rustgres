@@ -89,6 +89,7 @@ what Postgres said, as received.
   covers the workspace.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
+- `lib/focus.svelte.ts` gives the focus back to the grid when rows are read again.
 - `lib/export.ts` saves a result as a file.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
