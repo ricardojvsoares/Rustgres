@@ -51,7 +51,7 @@ export class Editing {
     if (to === "down" && row + 1 < cells.total && row >= cells.lead) selection.move(row + 1, column, false);
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
-    if (to !== "elsewhere") view.box.focus();
+    if (to !== "elsewhere") view.focus();
   }
 
   /** Loads every selected row. Says why and returns nothing when the selection cannot be changed. */
@@ -71,7 +71,7 @@ export class Editing {
     const columns = range(chosen.left, chosen.right + 1);
     if (!columns.every((column) => this.writable(column))) return;
     this.of.table!.setNull(this.of.result, chosen.top, chosen.bottom, columns);
-    this.view.box.focus();
+    this.view.focus();
   }
 
   addRow() {
@@ -80,7 +80,7 @@ export class Editing {
     const column = table.meta!.columns.findIndex((c) => c.writable);
     void tick().then(() => {
       this.selection.move(this.cells.lead - 1, Math.max(0, column), false);
-      this.view.box.focus();
+      this.view.focus();
     });
   }
 
@@ -102,7 +102,7 @@ export class Editing {
     void tick().then(() => {
       const { row, column } = this.selection.cursor;
       if (this.cells.total) this.selection.move(row, column, false);
-      this.view.box.focus();
+      this.view.focus();
     });
   }
 }

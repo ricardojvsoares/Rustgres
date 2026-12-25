@@ -19,7 +19,7 @@ export function pressKey(grid: GridState, event: KeyboardEvent) {
   if (cells.editable && change(grid, event)) return event.preventDefault();
   if (key === "ContextMenu" || (key === "F10" && event.shiftKey)) {
     event.preventDefault();
-    return cellMenu(grid, document.getElementById(grid.idOf(row, column)) ?? view.box);
+    return cellMenu(grid, document.getElementById(grid.idOf(row, column)) ?? view.box!);
   }
   if (event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
     event.preventDefault();

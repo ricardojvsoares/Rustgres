@@ -32,7 +32,7 @@
   const { cells, columns, view, selection, editing } = grid;
 
   onMount(() => {
-    view.box.addEventListener("wheel", (event) => view.wheel(event), { passive: false });
+    view.box!.addEventListener("wheel", (event) => view.wheel(event), { passive: false });
     result.grid = grid.tools;
     if (result.place) void view.scrollTo(view.first);
     return () => {
@@ -47,27 +47,27 @@
   function rightClick(event: MouseEvent, row: number, column: number) {
     if (row >= cells.total) return;
     event.preventDefault();
-    view.box.focus();
+    view.focus();
     if (!selection.has(row, column)) selection.move(row, column, false);
     cellMenu(grid, { x: event.clientX, y: event.clientY });
   }
 
   function pressRow(event: PointerEvent, row: number) {
     if (event.button !== 0 || row >= cells.total) return;
-    view.box.focus();
+    view.focus();
     selection.selectRow(row, event.shiftKey);
   }
 
   function press(event: PointerEvent, row: number, column: number) {
     if (event.button !== 0) return;
     // Leaving the editor keeps its value, so do that before the cursor moves.
-    view.box.focus();
+    view.focus();
     selection.move(row, column, event.shiftKey);
   }
 
   function closeValue() {
     grid.viewed = null;
-    view.box.focus();
+    view.focus();
   }
 </script>
 

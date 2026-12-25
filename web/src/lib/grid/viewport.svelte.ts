@@ -10,8 +10,8 @@ const OVERSCAN = 4;
 
 /** Which rows and columns are in view, and how the grid scrolls. */
 export class Viewport {
-  /** The element that scrolls. */
-  box!: HTMLDivElement;
+  /** The element that scrolls. Null once the grid is gone, which can happen during every wait. */
+  box: HTMLDivElement | null = null;
   height = $state(0);
   width = $state(0);
   private scrollLeft = $state(0);
@@ -64,16 +64,18 @@ export class Viewport {
 
   /** Follows the user's scrolling. */
   scrolled() {
-    this.scrollLeft = this.box.scrollLeft;
-    if (Math.abs(this.box.scrollTop - this.expected) < 1.5) return;
+    const { scrollLeft, scrollTop } = this.box!;
+    this.scrollLeft = scrollLeft;
+    if (Math.abs(scrollTop - this.expected) < 1.5) return;
     this.expected = NaN;
-    this.first = rowAt(this.box.scrollTop, this.space, this.cells.tracked, this.rowHeight);
+    this.first = rowAt(scrollTop, this.space, this.cells.tracked, this.rowHeight);
   }
 
   scrollTo(row: number) {
     this.first = Math.min(Math.max(0, row), Math.max(0, this.cells.tracked - this.fitting));
     // The track may have just grown, so wait for it.
     return tick().then(() => {
+      if (!this.box) return;
       this.box.scrollTop = this.top;
       this.expected = this.box.scrollTop;
     });
@@ -88,9 +90,14 @@ export class Viewport {
     this.scrollTo(this.first + pixels / this.rowHeight);
   }
 
+  focus() {
+    this.box?.focus();
+  }
+
   /** Scrolls as little as possible to show a whole cell. */
   reveal(row: number, column: number) {
     const { box, first, fitting, width } = this;
+    if (!box) return;
     if (row < first) this.scrollTo(row);
     else if (row + 1 > first + fitting) this.scrollTo(row + 1 - fitting);
     const left = this.layout.lefts[column] ?? 0;

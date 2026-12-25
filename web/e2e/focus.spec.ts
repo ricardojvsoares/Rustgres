@@ -6,18 +6,31 @@ import { button, cell, cells, editor, status, treeItem } from "./helpers";
 
 const grid = (page: Page) => page.getByRole("grid");
 const active = (page: Page) => page.locator("[role=gridcell].active");
+const alert = (page: Page) => page.getByRole("alert");
 const input = (page: Page) => page.getByRole("textbox", { name: "Edit value" });
 const filter = (page: Page) => page.getByRole("textbox", { name: "Filter rows" });
 const review = (page: Page) => page.getByRole("button", { name: /^Review/ });
 
 const PEOPLE = `create table people(id int primary key, name text, twice int generated always as (id * 2) stored);
   insert into people select g, 'name ' || g from generate_series(1, 5) g`;
+const LONG = "create table long(id int primary key, note text); insert into long select g, 'note ' || g from generate_series(1, 3000) g";
 
 async function openTable(page: Page, backend: Backend, script = PEOPLE, name = "people") {
   await backend.sql(script);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, name).click();
   await expect(cells(page).first()).toBeVisible();
+}
+
+/** Holds the answers to some requests until the returned function is called. */
+async function hold(page: Page, url: string | RegExp) {
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route(url, async (route) => {
+    await held;
+    await route.continue().catch(() => {});
+  });
+  return { asked: page.waitForRequest(url), release };
 }
 
 test("Escape in the field of a cell gives the focus to the grid", async ({ workspace: page, backend }) => {
@@ -82,5 +95,51 @@ test("what is typed in a cell is kept when the keyboard leaves the tab", async (
   await expect(editor(page)).toBeFocused();
   await page.getByRole("tab", { name: "people" }).click();
   await expect(cell(page, "typed")).toHaveClass(/changed/);
+  expect(errors).toEqual([]);
+});
+
+for (const [how, leave] of [
+  ["for another tab", (page: Page) => button(page, "New tab").click()],
+  ["for its details", (page: Page) => page.getByRole("tab", { name: "Details" }).click()],
+] as const) {
+  test(`the way to the end stops without a word when the rows are left ${how}`, async ({ workspace: page, backend }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await openTable(page, backend, LONG, "long");
+    await cell(page, "1").click();
+    const count = await hold(page, "**/count");
+    await page.keyboard.press("Control+End");
+    await count.asked;
+    await leave(page);
+    await expect(grid(page)).toHaveCount(0);
+    const answer = page.waitForResponse("**/count");
+    count.release();
+    await (await answer).finished();
+    await page.getByRole("tab", { name: "long" }).click();
+    if (how === "for its details") await page.getByRole("tab", { name: "Data" }).click();
+    await expect(page.getByRole("navigation", { name: "Pages" })).toContainText("of 3,000 rows");
+    await expect(active(page)).toHaveText("1");
+    await expect(alert(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("a change that waits for its rows ends quietly when the rows are left", async ({ workspace: page, backend }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await openTable(page, backend, LONG, "long");
+  await cell(page, "1").click();
+  await button(page, "Go to end").click();
+  await expect(cell(page, "3000")).toBeVisible();
+  const rows = await hold(page, /\/rows\?/);
+  await page.keyboard.press("Control+Shift+Home");
+  await page.keyboard.press("Control+Delete");
+  await rows.asked;
+  await page.getByRole("tab", { name: "Details" }).click();
+  await expect(grid(page)).toHaveCount(0);
+  rows.release();
+  await page.getByRole("tab", { name: "Data" }).click();
+  await expect(review(page)).toHaveText("Review 3000 changes");
+  await expect(alert(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
