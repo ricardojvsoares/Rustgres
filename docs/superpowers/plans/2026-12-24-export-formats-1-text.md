@@ -1,0 +1,119 @@
+# Export formats, step 1: text formats
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Export a result as CSV, TSV, JSON, JSONL, Markdown, `INSERT` or `COPY`, find out before the download that a result is closed, and never wait for ever.
+
+**Architecture:** The browser first sends its choices. `Session` checks them against the open result, keeps the result open and gives the export a key. The download takes the export by that key, once. The `Encoder` writes each format one row at a time, straight from the cursor.
+
+**Tech stack:** as before. No new dependency.
+
+**Spec:** [2026-12-24-export-formats-design.md](../specs/2026-12-24-export-formats-design.md)
+
+## Global constraints
+
+- CSV and JSON stay byte for byte, except for the formula option.
+- A file that ends early must never look whole to the browser, whatever the reason: Postgres, a cancel, or a mistake of ours.
+- No name and no value can end the text it stands in. Numbers stand bare in a script only when they are written like one.
+- What nobody fetches, reads or asks about must end by itself, and must not keep the tab busy.
+- Postgres 15 and 19.
+
+## Review focus
+
+- `COPY` in `psql`: when the statement itself fails, `psql` reads the rows that follow as SQL (2).
+- `INSERT` through Rustgres: its editor turns every line break into LF, so a CR in a value must be written as `\r` (2).
+- A cancel that arrives while the browser takes nothing more (4).
+- A result that is closed between the two requests, by the same tab or by a schema change in another (4).
+
+## Interfaces
+
+```rust
+// pg/export.rs
+pub enum Format { Csv, Tsv, Json, Jsonl, Markdown, Insert, Copy }
+
+/// What the user chose.
+pub struct Choices { pub format: Format, pub table: Option<Target>, pub harmless_formulas: bool }
+pub struct Target { pub schema: String, pub name: String }
+
+impl Encoder {
+    /// Fails when the choices do not fit the columns.
+    pub fn new(choices: &Choices, columns: &[ColumnInfo], styles: &Styles) -> Result<Encoder, String>;
+    pub fn head(&self) -> Vec<u8>;
+    pub fn row(&mut self, values: &[Option<&str>]) -> Vec<u8>;
+    pub fn tail(&self) -> Vec<u8>;
+}
+
+// pg/event.rs
+pub struct ColumnInfo { pub name: String, pub type_name: String, pub fill: Option<Fill> }
+/// What gives a column of a table its value when a new row has none.
+pub enum Fill { Generated, Identity, Sequence }
+/// How the session writes dates and intervals, where that is not how every Postgres reads them.
+pub struct Styles { pub date: Option<String>, pub interval: Option<String> }
+
+// pg/session.rs
+pub async fn prepare_export(&self, result_id: u64, name: String, choices: Choices, within: Duration) -> Result<String, PgFail>;
+pub fn begin_export(&self, key: &str) -> Result<Download, NotBegun>;
+pub async fn export(&self, download: Download, out: Parts);
+pub async fn export_end(&self, key: &str) -> Option<Exported>;
+```
+
+A row cannot fail yet, so `row` returns no error. XLSX, in step 3, is the first format that needs one.
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /tabs/{id}/results/{result}/exports` | `{ format, name, table?, harmlessFormulas? }` | `{ key }` |
+| `GET /tabs/{id}/exports/{key}/file` | none | the file |
+| `GET /tabs/{id}/exports/{key}` | none | `{ rows, error }`, when the export has ended |
+| `POST /export` | the same as the first, and `{ columns, rows, styles? }` | the file |
+
+The first route refuses fields that it does not know. Step 2 adds `rows` and `columns` to it, and a server that ignored them would export everything.
+
+## The change-over
+
+The page of today goes on working with every commit:
+
+- `GET /tabs/{id}/results/{result}/export` stays. It uses the same code as the new download, under the key that the page chose.
+- `GET /tabs/{id}/exports/{key}` answers both. The page of today may ask before its download has begun, so a key that nobody knows is waited for, but only 30 seconds.
+- `POST /export` takes the body of today, because all new fields are optional.
+
+When the page uses the new routes, its author removes what is marked with "The page of 0.2": the route, `tabs::export` with its `Export`, `Session::begin_unprepared`, the branch for unknown keys in `Session::export_end`, and the test `the_page_of_0_2_goes_on`. A key that nobody knows is then "not found".
+
+## Task 1: what the panel must know
+
+- `fill` on the columns of a table tab: `generated`, `identity` (`GENERATED ALWAYS`) or `sequence` (`BY DEFAULT`, or a sequence that belongs to the column, as for `serial`).
+- `styles` in the `columns` event, only when it is needed. Postgres reports both settings by itself, so no query is added. ISO dates are read the same everywhere, and so are intervals in the style `postgres`.
+- The page sends both back when only it holds the rows. The rest it knows: `json` and `jsonb` from `typeName`.
+
+- [ ] Tests: `a_table_tab_tells_what_fills_its_columns`, `changed_styles_are_told_with_the_columns`.
+
+## Task 2: the formats
+
+- `pg/export.rs` holds the choices, CSV, TSV, JSON, JSONL and Markdown, `pg/export/script.rs` the scripts.
+- A number stands bare in a script when it is written like a JSON number and is not `-0`.
+- Texts with a backslash, CR or LF are written as `E'…'`, so each row is one line.
+- An `INSERT` ends after 500 rows, or before the row that would take it over 1 MB.
+- `COPY` scripts begin with `\set ON_ERROR_STOP on`. Without it, a `COPY` that fails at once makes `psql` run the rows as SQL.
+- Refused, with the reason: a script without a schema or table, a name that Postgres would cut, a result without columns in TSV, Markdown or a script, only generated columns in a script, harmless formulas in another format than CSV or TSV.
+
+- [ ] Tests without a database for each rule, then `scripts` and `imports` of a table with every type, then the attempts to break out, then random names and values.
+
+## Task 3: rows that only the browser holds
+
+- The new formats, `styles` and `fill`. A row with another number of values than there are columns is refused, and in a script also a zero character, which Postgres never sends.
+
+- [ ] Tests: `rows_held_by_the_browser_can_have_any_format`, `odd_rows_of_the_browser_are_refused`.
+
+## Task 4: exports that end
+
+- `prepare_export` waits for the tab, checks the result with Postgres too, and keeps the result open until the download begins or 30 seconds are over. Only the tab itself can close it before.
+- The download takes the export. A second one is refused and leaves the first alone.
+- The body of the download looks at how the export ended before it ends itself. So a file is whole only when the export says so, also after a panic.
+- A cancel ends an export that waits for the browser, and one that has not begun.
+- Closing the tab ends all of them.
+
+- [ ] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `another_statement_ends_a_prepared_export`, `closing_the_tab_ends_a_prepared_export`, `a_schema_change_elsewhere_waits_for_a_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_browser_that_hangs_up_frees_the_tab`.
+
+## Task 5: memory and documents
+
+- [ ] `export_memory.rs`: 200,000 rows in each format. By hand once: 1,000,000 rows in each format from the program itself, under 60 MB.
+- [ ] `docs/ARCHITECTURE.md`.
