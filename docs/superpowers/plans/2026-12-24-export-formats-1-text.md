@@ -92,7 +92,7 @@ When the page uses the new routes, its author removes what is marked with "The p
 - A number stands bare in a script when it is written like a JSON number and is not `-0`.
 - Texts with a backslash, CR or LF are written as `E'…'`, so each row is one line.
 - An `INSERT` ends after 500 rows, or before the row that would take it over 1 MB.
-- `COPY` scripts begin with `\set ON_ERROR_STOP on`. Without it, a `COPY` that fails at once makes `psql` run the rows as SQL.
+- `COPY` scripts begin with `\set ON_ERROR_STOP on`. Without it, a `COPY` that fails at once makes `psql` run the rows as SQL. The newest releases skip them, but not when a script is pasted into an interactive `psql`, where the setting has no effect either.
 - Refused, with the reason: a script without a schema or table, a name that Postgres would cut, a result without columns in TSV, Markdown or a script, only generated columns in a script, harmless formulas in another format than CSV or TSV.
 
 - [ ] Tests without a database for each rule, then `scripts` and `imports` of a table with every type, then the attempts to break out, then random names and values.

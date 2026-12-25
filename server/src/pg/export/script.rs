@@ -72,7 +72,7 @@ impl Script {
     }
 
     pub fn head(&self) -> Vec<u8> {
-        // Without the first line, psql would run the rows as SQL when COPY fails at once.
+        // Without the first line, many versions of psql run the rows as SQL when COPY fails at once.
         let (stop, start) = match self.copy {
             true => ("\\set ON_ERROR_STOP on\n", self.start.as_str()),
             false => ("", ""),

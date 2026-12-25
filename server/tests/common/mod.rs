@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod importing;
+pub mod psql;
 
 use rustgres::{
     pg::{
