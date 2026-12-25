@@ -146,6 +146,8 @@ names, refresh only that object, and drop it after seeing the exact statement.
   <img alt="The menu of a table in the explorer" src="docs/images/menu-light.png">
 </picture>
 
+In Settings → General, turn on **Group tables by prefix** to put tables sharing a prefix before the first underscore into folders within their schema. Single tables stay in the list. All table names stay intact.
+
 ### Diagrams
 
 **Open diagram** in a schema's menu draws its tables and foreign keys. Drag

@@ -90,7 +90,7 @@
     type: "type",
   };
   const icon = (row: TreeRow): IconName | undefined =>
-    row.object ? icons[row.object.kind] : row.kind === "schema" ? "schema" : row.kind === "group" ? "folder" : undefined;
+    row.object ? icons[row.object.kind] : row.kind === "schema" ? "schema" : (row.kind === "group" || row.kind === "prefix") ? "folder" : undefined;
 
   const schemas = $derived(catalog.schemas.length);
   const tables = $derived(catalog.schemas.reduce((sum, schema) => sum + schema.tables, 0));
