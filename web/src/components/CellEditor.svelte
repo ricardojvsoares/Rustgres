@@ -61,7 +61,7 @@
   style:width="{large ? Math.max(width, 420) : Math.max(width, 120)}px"
   oninput={() => (touched = true)}
   onkeydown={keys}
-  onblur={() => finish(true, "elsewhere")}
+  onblur={(event) => finish(true, event.relatedTarget ? "elsewhere" : "stay")}
   onpointerdown={(event) => event.stopPropagation()}
 ></textarea>
 

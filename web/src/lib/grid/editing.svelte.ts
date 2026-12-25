@@ -42,7 +42,7 @@ export class Editing {
     else if (cursor.row === row && cursor.column === column) this.open = { value };
   }
 
-  /** Closes the editor. */
+  /** Closes the editor. The grid gets the focus, unless something else has just got it. */
   done(value: string | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
@@ -52,8 +52,6 @@ export class Editing {
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
     if (to !== "elsewhere") view.box.focus();
-    // Keep the focus where a click moved it, but do not lose it with the editor.
-    else if (document.activeElement === document.body) view.box.focus();
   }
 
   /** Loads every selected row. Says why and returns nothing when the selection cannot be changed. */
