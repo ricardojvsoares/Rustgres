@@ -42,16 +42,21 @@ export class GridState {
       await result.pages.fetch(row, row);
       if (row >= this.of.result.known) await this.of.result.count(this.of.tab);
     }
+    // The value of a cell that is edited goes to where the cursor is, so that must not move.
+    if (this.editing.open) return;
     const target = Math.min(row, Math.max(0, this.cells.total - 1));
     await this.view.scrollTo(target);
     this.selection.move(target, this.selection.cursor.column, false);
   }
 
   async goToEnd(column = this.selection.cursor.column) {
+    const focus = this.view.focusLater();
     await this.of.result.settled;
     if (this.of.result.total === undefined) await this.of.result.count(this.of.tab);
+    // As above.
+    if (this.editing.open) return;
     this.selection.move(this.cells.total - 1, column, false);
-    this.view.box.focus();
+    focus();
   }
 
   /** Shows the value at the cursor in full. */
@@ -65,7 +70,7 @@ export class GridState {
   readonly tools: GridTools = {
     goToEnd: () => this.goToEnd(),
     goTo: (row) => report(this.goTo(row)),
-    focus: () => this.view.box.focus(),
+    focus: () => this.view.focus(),
     copy: () => report(copy(this)),
     copyRow: () => report(copy(this, { rows: true })),
     view: () => report(this.viewValue()),

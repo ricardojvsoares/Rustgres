@@ -1,5 +1,6 @@
 <script lang="ts">
   import { shortcutText } from "../lib/commands";
+  import { keepFocus } from "../lib/focus.svelte";
   import { layout, toggleResults } from "../lib/layout.svelte";
   import type { Tab } from "../lib/tab.svelte";
   import { tabs } from "../lib/tabs.svelte";
@@ -14,6 +15,9 @@
 
   let { tab }: { tab: Tab } = $props();
 
+  let box: HTMLElement;
+  keepFocus(() => box, () => tab);
+
   let filtering = $state(false);
   const result = $derived(tab.pane === "result" ? tab.shown : undefined);
   const showFilters = $derived(filtering || !!result?.refinement.filters.length);
@@ -25,7 +29,7 @@
   }
 </script>
 
-<section aria-label="Results" class={{ closed: !layout.results }}>
+<section bind:this={box} aria-label="Results" class={{ closed: !layout.results }}>
   <div class="bar">
     <div class="tabs" role="tablist" aria-label="Results">
       {#each tab.results as one, i (one.key)}

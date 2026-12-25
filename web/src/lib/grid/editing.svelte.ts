@@ -42,8 +42,8 @@ export class Editing {
     else if (cursor.row === row && cursor.column === column) this.open = { value };
   }
 
-  /** Closes the editor. */
-  done(value: string | undefined, to: "down" | "right" | "left" | "stay") {
+  /** Closes the editor. The grid gets the focus, unless something else has just got it. */
+  done(value: string | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
     this.open = null;
@@ -51,9 +51,7 @@ export class Editing {
     if (to === "down" && row + 1 < cells.total && row >= cells.lead) selection.move(row + 1, column, false);
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
-    if (to !== "stay") view.box.focus();
-    // Keep the focus where a click moved it, but do not lose it with the editor.
-    else if (document.activeElement === document.body) view.box.focus();
+    if (to !== "elsewhere") view.focus();
   }
 
   /** Loads every selected row. Says why and returns nothing when the selection cannot be changed. */
@@ -68,12 +66,13 @@ export class Editing {
   }
 
   async setNull() {
+    const focus = this.view.focusLater();
     const chosen = await this.wholeSelection();
     if (!chosen) return;
     const columns = range(chosen.left, chosen.right + 1);
     if (!columns.every((column) => this.writable(column))) return;
     this.of.table!.setNull(this.of.result, chosen.top, chosen.bottom, columns);
-    this.view.box.focus();
+    focus();
   }
 
   addRow() {
@@ -82,15 +81,16 @@ export class Editing {
     const column = table.meta!.columns.findIndex((c) => c.writable);
     void tick().then(() => {
       this.selection.move(this.cells.lead - 1, Math.max(0, column), false);
-      this.view.box.focus();
+      this.view.focus();
     });
   }
 
   async deleteRows() {
+    const focus = this.view.focusLater();
     const chosen = await this.wholeSelection();
     if (!chosen) return;
     this.of.table!.remove(this.of.result, chosen.top, chosen.bottom);
-    this.stay();
+    this.stay(focus);
   }
 
   undo() {
@@ -100,11 +100,11 @@ export class Editing {
   }
 
   /** Keeps the cursor on a row that exists. */
-  private stay() {
+  private stay(focus = () => this.view.focus()) {
     void tick().then(() => {
       const { row, column } = this.selection.cursor;
       if (this.cells.total) this.selection.move(row, column, false);
-      this.view.box.focus();
+      focus();
     });
   }
 }

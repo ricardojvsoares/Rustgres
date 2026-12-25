@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { app, report } from "../lib/app.svelte";
+  import { keepFocus } from "../lib/focus.svelte";
   import type { Table } from "../lib/table.svelte";
   import type { Tab } from "../lib/tab.svelte";
   import Details from "./Details.svelte";
@@ -19,6 +20,9 @@
   onMount(() => {
     if (!tab.shown && !tab.running) report(table.load());
   });
+
+  let box: HTMLDivElement;
+  keepFocus(() => box, () => tab);
 
   const tool = $derived(tab.shown?.grid);
 
@@ -42,7 +46,7 @@
   });
 </script>
 
-<div class="table" data-takes-files={tab.id}>
+<div bind:this={box} class="table" data-takes-files={tab.id}>
   <div class="bar">
     <div role="tablist" aria-label="View">
       <button role="tab" aria-selected={table.view === "data"} onclick={() => (table.view = "data")}>Data</button>
