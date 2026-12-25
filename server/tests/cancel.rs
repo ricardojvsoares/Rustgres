@@ -44,6 +44,13 @@ const FIRST_ROWS: &str = "FETCH 10 ";
 /// Longer than the limit of 10 seconds, and much shorter than the statements here.
 const LATE: Duration = Duration::from_secs(20);
 
+/// A table that takes a minute for each new row.
+const SLOW_TABLE: &str = "
+    create table t(a int);
+    create function slow() returns trigger language plpgsql
+        as $$ begin perform pg_sleep(60); return new; end $$;
+    create trigger slow before insert on t for each row execute function slow();";
+
 /// Stands between Rustgres and Postgres. It can accept connections without answering them, as a
 /// server does that is frozen.
 struct Between {
@@ -273,22 +280,15 @@ async fn a_connection_is_deleted_to_the_end() {
 async fn an_import_is_stopped_by_a_later_request() {
     both(|db| async move {
         let client = db.client().await;
-        client
-            .batch_execute(
-                "create table t(a int);
-                 create function slow() returns trigger language plpgsql
-                     as $$ begin perform pg_sleep(60); return new; end $$;
-                 create trigger slow before insert on t for each row execute function slow();",
-            )
-            .await
-            .unwrap();
+        client.batch_execute(SLOW_TABLE).await.unwrap();
         let between = Between::new(db, SslMode::Prefer).await;
         let import = begin(&between.db, same("csv", "t", &["a"])).await.unwrap();
         import.part(0, b"a\n1\n").await.unwrap();
         between.be_silent(1);
         let finish = import.finish(1);
         let cancel = async {
-            until(&client, &running("json_to_record")).await;
+            // Between the statements before it no request is needed to stop the import.
+            until(&client, &sleeping(1)).await;
             timeout(LATE, import.cancel()).await.expect("the import must be stopped")
         };
         let (finished, undone) = tokio::join!(finish, cancel);
