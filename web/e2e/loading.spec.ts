@@ -144,6 +144,44 @@ test("the first rows wait for the grid without moving anything, and the next one
   expect(asked).toEqual([]);
 });
 
+test("what is asked of a grid that is still on its way is done when it is there", async ({ workspace: page, backend }) => {
+  await backend.sql("create table orders(id int primary key, note text); insert into orders values (1, 'first')");
+  await button(page, "Refresh all schemas").click();
+  const arrive = await hold(page);
+  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
+  await button(page, "Next page").click();
+  arrive();
+  await expect(cell(page, "row 101")).toBeInViewport();
+  await expect(pager(page)).toContainText("101–200");
+
+  await page.reload();
+  const again = await hold(page);
+  await treeItem(page, "orders").click();
+  await button(page, "Add row").click();
+  await expect(grid(page)).toHaveCount(0);
+  again();
+  await expect(page.getByRole("rowheader", { name: "new" })).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+});
+
+test("what was asked of a grid that could not be loaded is forgotten", async ({ workspace: page }) => {
+  let fail = () => {};
+  const held = new Promise<void>((resolve) => (fail = resolve));
+  await page.route(LATER, async (route) => {
+    await held;
+    await route.abort();
+  });
+  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
+  await button(page, "Next page").click();
+  fail();
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await button(page, "Next page").click();
+  await page.unroute(LATER);
+  await button(page, "Try again").click();
+  await expect(cell(page, "row 1")).toBeInViewport();
+  await expect(pager(page)).toContainText("1–100");
+});
+
 test("a table that is opened to be edited gets the focus when its grid is there", async ({ workspace: page, backend }) => {
   await backend.sql("create table orders(id int primary key, note text); insert into orders values (1, 'first')");
   await button(page, "Refresh all schemas").click();
