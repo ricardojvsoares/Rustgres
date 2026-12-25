@@ -261,6 +261,41 @@ async fn the_tabs_of_a_deleted_connection_are_stopped_together() {
     .await;
 }
 
+/// The same for imports that are writing.
+#[tokio::test]
+async fn the_imports_of_a_deleted_connection_are_undone_together() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(SLOW_TABLE).await.unwrap();
+        let between = Between::new(db, SslMode::Prefer).await;
+        let app = App::new().login().await;
+        let mut form = form(&between.db);
+        form["sslMode"] = json!("prefer");
+        let saved = app.post("/api/connections", form).await.ok().json();
+        let connection = format!("/api/connections/{}", saved["id"].as_str().unwrap());
+        let mut finishing = JoinSet::new();
+        for _ in 0..3 {
+            let request = same("csv", "t", &["a"]);
+            let begun = app.post(&format!("{connection}/imports"), request).await.ok().json();
+            let import = format!("/api/imports/{}", begun["id"].as_str().unwrap());
+            app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await.ok();
+            let app = app.clone();
+            finishing.spawn(async move {
+                app.post(&format!("{import}/finish"), json!({ "parts": 1 })).await
+            });
+        }
+        until(&client, &sleeping(3)).await;
+        between.be_silent(3);
+        let deleted = timeout(LATE, app.delete(&connection)).await;
+        assert_eq!(deleted.expect("it must end").status, 204);
+        for finished in finishing.join_all().await {
+            assert_ne!(finished.status, 200);
+        }
+        assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 0);
+    })
+    .await;
+}
+
 /// The request is dropped right after it began, as when the browser is closed.
 #[tokio::test]
 async fn a_connection_is_deleted_to_the_end() {
