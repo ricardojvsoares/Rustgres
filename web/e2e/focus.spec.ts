@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
-import { button, cell, cells, editor, status, treeItem } from "./helpers";
+import { applied, button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // The focus stays in the grid, or goes where the user went. Without it, the keys do nothing.
 
@@ -9,11 +9,13 @@ const active = (page: Page) => page.locator("[role=gridcell].active");
 const alert = (page: Page) => page.getByRole("alert");
 const input = (page: Page) => page.getByRole("textbox", { name: "Edit value" });
 const filter = (page: Page) => page.getByRole("textbox", { name: "Filter rows" });
+const header = (page: Page, name: RegExp) => page.getByRole("columnheader", { name });
 const review = (page: Page) => page.getByRole("button", { name: /^Review/ });
 
 const PEOPLE = `create table people(id int primary key, name text, twice int generated always as (id * 2) stored);
   insert into people select g, 'name ' || g from generate_series(1, 5) g`;
 const LONG = "create table long(id int primary key, note text); insert into long select g, 'note ' || g from generate_series(1, 3000) g";
+const MANY = "select g as n, 'row ' || g as label from generate_series(1, 3000) g";
 
 async function openTable(page: Page, backend: Backend, script = PEOPLE, name = "people") {
   await backend.sql(script);
@@ -31,6 +33,12 @@ async function hold(page: Page, url: string | RegExp) {
     await route.continue().catch(() => {});
   });
   return { asked: page.waitForRequest(url), release };
+}
+
+async function command(page: Page, title: string) {
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type(title);
+  await page.keyboard.press("Enter");
 }
 
 test("Escape in the field of a cell gives the focus to the grid", async ({ workspace: page, backend }) => {
@@ -171,4 +179,96 @@ test("the way to the end gives up when a cell is edited meanwhile", async ({ wor
   await expect(page.getByRole("navigation", { name: "Pages" })).toContainText("of 3,000 rows");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("row", { name: /^edited/ })).toContainText("2typed");
+});
+
+test("the grid has the focus again after its table was read again", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  await cell(page, "name 2").click();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect(header(page, /^name/)).toHaveAttribute("aria-sort", "descending");
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(active(page)).toHaveText("4");
+
+  await active(page).click({ button: "right" });
+  await menuItem(page, "Sort ascending").click();
+  await expect(header(page, /^id/)).toHaveAttribute("aria-sort", "ascending");
+  await expect(grid(page)).toBeFocused();
+
+  await command(page, "Reload rows");
+  await expect(cell(page, "name 1")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+
+  // The button goes away with the rows.
+  const table = await hold(page, "**/table");
+  await button(page, "Refresh results").click();
+  await table.asked;
+  await expect(grid(page)).toHaveCount(0);
+  table.release();
+  await expect(grid(page)).toBeFocused();
+});
+
+test("the focus stays where the user went while a table is read again", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  await cell(page, "name 2").click();
+  const table = await hold(page, "**/table");
+  await page.keyboard.press("Alt+ArrowDown");
+  await table.asked;
+  await filter(page).click();
+  await page.keyboard.type("id ");
+  table.release();
+  await expect(cell(page, "name 1")).toBeVisible();
+  await page.keyboard.type("= 2");
+  await expect(filter(page)).toHaveValue("id = 2");
+  await page.keyboard.press("Enter");
+  await expect(cells(page)).toHaveText(["2", "name 2", "4"]);
+  await expect(filter(page)).toBeFocused();
+});
+
+test("the grid has the focus after a review", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  await cell(page, "name 2").click();
+  await page.keyboard.type("new");
+  await page.keyboard.press("Enter");
+  await review(page).press("Enter");
+  await button(page, "Back to rows").press("Enter");
+  await expect(cell(page, "new")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+  await review(page).press("Enter");
+  await expect(button(page, "Apply")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await applied(page);
+  await expect(grid(page)).toBeFocused();
+});
+
+test("the grid has the focus again after a query's rows were sorted or read again", async ({ workspace: page }) => {
+  await run(page, MANY);
+  await cell(page, "row 1").click();
+  await page.keyboard.press("Alt+ArrowDown");
+  await expect(cell(page, "row 999")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  const again = await hold(page, "**/refine");
+  await button(page, "Refresh results").click();
+  await again.asked;
+  await expect(button(page, "Refresh results")).toBeDisabled();
+  again.release();
+  await expect(button(page, "Refresh results")).toBeEnabled();
+  await expect(grid(page)).toBeFocused();
+
+  // The button for a message that is gone, and one that cannot be used while it works.
+  await page.route("**/refine", (route) => route.abort());
+  await page.keyboard.press("Alt+ArrowUp");
+  await button(page, "Dismiss").press("Enter");
+  await expect(alert(page)).toHaveCount(0);
+  await expect(grid(page)).toBeFocused();
+  const file = page.waitForEvent("download");
+  await button(page, "Export CSV").press("Enter");
+  await file;
+  await expect(grid(page)).toBeFocused();
+
+  // Running from the editor leaves the focus there.
+  await run(page, "select 1 as a");
+  await expect(cell(page, "1")).toBeVisible();
+  await expect(editor(page)).toBeFocused();
 });
