@@ -5,7 +5,7 @@ import { flushSync } from "svelte";
  * Keeps a key that is held down from acting on whatever has the focus now, until a key is pressed
  * anew. It was meant for what had the focus before.
  */
-function ignoreHeldKey() {
+export function ignoreHeldKey() {
   const stop = (event: KeyboardEvent) => {
     if (!event.repeat) return removeEventListener("keydown", stop, true);
     event.preventDefault();
