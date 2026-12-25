@@ -398,6 +398,11 @@ pub async fn prepare_export(
     Ok(Json(json!({ "key": key })))
 }
 
+/// Answers HEAD, which would otherwise run the export to learn its headers, and use up its key.
+pub async fn only_get() -> (StatusCode, [(header::HeaderName, &'static str); 1]) {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")])
+}
+
 /// The file of a prepared export.
 pub async fn export_file(
     State(app): State<AppState>,

@@ -861,6 +861,28 @@ async fn a_stalled_download_can_be_cancelled() {
     .await;
 }
 
+/// Some programs ask for the headers of a file before they fetch it.
+#[tokio::test]
+async fn asking_for_headers_does_not_use_up_a_download() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, MANY).await;
+        let body = json!({ "format": "csv", "name": "x" });
+        let (path, end) = prepared(&app, &result, body).await;
+        let old = format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x");
+        for path in [&path, &old] {
+            let head = app.send("HEAD", path, None, &[]).await;
+            assert_eq!((head.status.as_u16(), head.header("allow")), (405, Some("GET".into())));
+        }
+        for (path, end) in [(&path, end.as_str()), (&old, "/api/tabs/t/exports/k")] {
+            assert_eq!(app.get(path).await.ok().body.split(|byte| *byte == b'\n').count(), 1202);
+            let end = app.get(end).await.ok().json();
+            assert_eq!(end, json!({ "rows": 1200, "error": null }));
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_cancel_between_two_statements_harms_nothing() {
     both(|db| async move {
