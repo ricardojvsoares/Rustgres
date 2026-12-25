@@ -129,9 +129,11 @@ function schemaMenu(name: string): MenuEntry[] {
   ];
 }
 
-function groupMenu({ schema, label }: TreeRow): MenuEntry[] {
+function groupMenu({ kind, schema, label }: TreeRow): MenuEntry[] {
   const subject = { kind: "schema" as const, name: schema };
   const entries: MenuEntry[] = [{ label: "Refresh", icon: "refresh", run: () => void catalog.refreshSchema(schema) }];
+  // A prefix can be called "Tables" too.
+  if (kind === "prefix") return entries;
   if (label === "Tables") entries.push({ label: "Create table…", icon: "table", run: () => write(subject, "createTable", "new table") });
   if (label === "Views") entries.push({ label: "Create view…", icon: "view", run: () => write(subject, "createView", "new view") });
   return entries;
@@ -141,5 +143,5 @@ function groupMenu({ schema, label }: TreeRow): MenuEntry[] {
 export function treeMenu(row: TreeRow, at: { x: number; y: number } | Element) {
   if (row.object) openMenu(at, row.object.name, objectMenu(row.object), row.object.kind);
   else if (row.kind === "schema") openMenu(at, row.schema, schemaMenu(row.schema), "schema");
-  else if (row.kind === "group") openMenu(at, row.label, groupMenu(row), row.schema);
+  else if (row.kind === "group" || row.kind === "prefix") openMenu(at, row.label, groupMenu(row), row.schema);
 }
