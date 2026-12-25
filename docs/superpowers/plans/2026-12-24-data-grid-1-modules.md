@@ -20,6 +20,7 @@
 ## Review focus
 
 - An action that waits for rows while its tab is left or its result replaced. The grid reads `tab` and `result` each time it needs them, as the component did, and never keeps a copy (2).
+- A button pressed before the grid is there still works, or Next page is lost on a slow computer (3).
 - One root element in every state of `LazyGrid`, or the bar with the pages jumps (3).
 - A grid that is already downloaded has to be drawn at once, not a moment later, or the focus and the buttons miss it (3).
 
@@ -44,6 +45,7 @@
 | `components/GridHead.svelte` | Draws the headings, and resizes | Menu, dragging and fitting (6) |
 | `components/CellEditor.svelte` | Unchanged | An editor for each type (7) |
 | `components/LazyGrid.svelte` | Downloads the grid, and says so when that fails | |
+| `lib/grid/waiting.ts` | Keeps what is pressed until the grid is there | |
 
 `lib/table.svelte.ts` keeps the staged changes and is not changed. `Editing` is the only one that calls it to change them, so step 3 can stage an action as one operation, and step 5 can record it, without looking anywhere else.
 
@@ -70,7 +72,7 @@ Until step 6, the number of a column on screen is its position in the data. Ever
 
 | Measured on 2026-12-24 | Before | After |
 |---|---|---|
-| First page load: page, script, styles, two fonts | 273.0 KB | 267.4 KB |
+| First page load: page, script, styles, two fonts | 273.0 KB | 267.5 KB |
 | The grid, with the first result | | 8.7 KB |
 | 300 times `ArrowDown`, work of the page | 1.53 s | 1.50 s |
 | 300 frames through 100,000 rows | 2.77 s | 2.75 s |
