@@ -3,6 +3,7 @@ export interface Preferences {
   density: "comfortable" | "compact";
   /** What is shown after logging in: the tabs as they were, also a new one, or the connections. */
   startup: "restore" | "new" | "connections";
+  groupTables: boolean;
 
   fontSize: number;
   font: "jetbrains" | "system";
@@ -32,6 +33,7 @@ export interface Preferences {
 export const DEFAULTS: Preferences = {
   density: "comfortable",
   startup: "restore",
+  groupTables: false,
   fontSize: 13,
   font: "jetbrains",
   tabSize: 2,
@@ -60,6 +62,7 @@ export const NULL_LENGTH = 20;
 const VALID: Record<keyof Preferences, (value: unknown) => boolean> = {
   density: oneOf("comfortable", "compact"),
   startup: oneOf("restore", "new", "connections"),
+  groupTables: yesOrNo,
   fontSize: whole(FONT_SIZES.least, FONT_SIZES.most),
   font: oneOf("jetbrains", "system"),
   tabSize: oneOf(2, 4, 8),

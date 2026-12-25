@@ -27,7 +27,7 @@
 
   /** The choices on each page, for its button that restores them. */
   const ON_PAGE: Partial<Record<Category, (keyof Preferences)[]>> = {
-    general: ["density", "startup"],
+    general: ["density", "startup", "groupTables"],
     editor: ["fontSize", "font", "tabSize", "wrap", "autocomplete", "keywordCase"],
     execution: ["rowLimit", "timeout", "autocommit", "confirmRisky"],
     results: ["pageSize", "nullText", "booleans", "groupDigits"],
@@ -147,6 +147,7 @@
           {@render radios("Theme", "theme", app.theme, [["light", "Light"], ["dark", "Dark"], ["system", "Same as the system"]], (value) => setTheme(value as Theme))}
           {@render radios("Density", "density", preferences.density, [["comfortable", "Comfortable"], ["compact", "Compact"]], (value) => set("density", value))}
           {@render choice("startup", "When Rustgres opens", [["restore", "Show the tabs as they were"], ["new", "Also open a new query"], ["connections", "Show the connections"]], "Tabs are always kept, whatever you choose.")}
+          {@render toggle("groupTables", "Group tables by prefix", "Put tables sharing a prefix before the first underscore into folders.")}
           <div class="row">
             <div><strong>Panels</strong><p class="muted">Widths, heights and what is hidden are remembered for you.</p></div>
             <button onclick={resetLayout}>Reset panels</button>
