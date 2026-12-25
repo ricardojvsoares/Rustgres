@@ -270,19 +270,21 @@ fn a_copy_script_stops_when_copy_fails() {
 }
 
 #[test]
-fn a_script_sets_the_styles_of_its_values() {
-    let styles = Styles::new("German, DMY", "iso_8601");
-    let set = "SET LOCAL DateStyle = 'German, DMY';\nSET LOCAL IntervalStyle = 'iso_8601';\n";
-    for (format, next) in [(Format::Insert, "INSERT"), (Format::Copy, "COPY")] {
-        let list = columns(&[("a", "date")]);
-        let text = write(&into(format, "s", "t"), &list, &styles, &[&[Some("31.12.2024")]]);
-        assert!(
-            text.contains(&format!("BEGIN;\nSET LOCAL client_encoding = 'UTF8';\n{set}{next}"))
-        );
-        // It stays a text, whatever the browser sent back.
-        let odd = Styles { date: Some("x'; drop table t; --".into()), interval: None };
-        let text = write(&into(format, "s", "t"), &list, &odd, &[]);
-        assert!(text.contains("DateStyle = 'x''; drop table t; --';\n"), "{text}");
+fn a_script_has_only_dates_that_every_postgres_reads_the_same() {
+    let list = columns(&[("a", "date")]);
+    for (date, interval, change) in [
+        ("German, DMY", "postgres", "Run SET DateStyle = 'ISO'; in"),
+        ("ISO, MDY", "sql_standard", "Run SET IntervalStyle = 'postgres'; in"),
+        ("SQL, MDY", "iso_8601", "Run SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres'; in"),
+    ] {
+        let styles = Styles::new(date, interval);
+        for format in [Format::Insert, Format::Copy] {
+            let refused = Encoder::new(&into(format, "s", "t"), &list, &styles).err().unwrap();
+            assert!(refused.contains(change), "{refused}");
+        }
+        // The other formats have the values as the user sees them.
+        let row: [&[Option<&str>]; 1] = [&[Some("31.12.2024")]];
+        assert_eq!(write(&plainly(Format::Csv), &list, &styles, &row), "a\r\n31.12.2024\r\n");
     }
     assert_eq!(Styles::new("ISO, DMY", "postgres"), Styles::default());
 }
@@ -948,14 +950,13 @@ async fn rows_held_by_the_browser_can_have_any_format() {
                 { "name": "g", "typeName": "int4", "fill": "generated" },
                 { "name": "d", "typeName": "date" },
             ],
-            "rows": [["1", "2", "31.12.2024"], ["2", null, null]],
+            "rows": [["1", "2", "2024-12-31"], ["2", null, null]],
         });
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         app.post("/api/export", body).await
     };
     let file = export(json!({
         "format": "insert", "table": { "schema": "public", "name": "t" },
-        "styles": { "date": "German, DMY" },
     }))
     .await
     .ok();
@@ -963,9 +964,8 @@ async fn rows_held_by_the_browser_can_have_any_format() {
     let expected = [
         "BEGIN;",
         "SET LOCAL client_encoding = 'UTF8';",
-        "SET LOCAL DateStyle = 'German, DMY';",
         "INSERT INTO \"public\".\"t\" (\"id\", \"d\") OVERRIDING SYSTEM VALUE VALUES",
-        "(1, '31.12.2024'),",
+        "(1, '2024-12-31'),",
         "(2, NULL);",
         "COMMIT;",
         "",
@@ -973,7 +973,7 @@ async fn rows_held_by_the_browser_can_have_any_format() {
     assert_eq!(String::from_utf8(file.body).unwrap(), expected.join("\n"));
     let file = export(json!({ "format": "csv", "harmlessFormulas": true })).await.ok();
     let text = String::from_utf8(file.body).unwrap();
-    assert_eq!(text, "\"id\",\"g\",\"d\"\r\n1,2,\"31.12.2024\"\r\n2,,\r\n");
+    assert_eq!(text, "\"id\",\"g\",\"d\"\r\n1,2,\"2024-12-31\"\r\n2,,\r\n");
     let file = export(json!({ "format": "markdown" })).await.ok();
     assert!(file.header("content-disposition").unwrap().ends_with("UTF-8''x.md"));
 
@@ -982,6 +982,11 @@ async fn rows_held_by_the_browser_can_have_any_format() {
         (refused.status.as_u16(), &refused.json()["error"]["code"]),
         (422, &json!("rejected"))
     );
+    let table = json!({ "schema": "public", "name": "t" });
+    let styled = json!({ "format": "copy", "table": table, "styles": { "date": "German, DMY" } });
+    let refused = export(styled).await.json();
+    assert_eq!(refused["error"]["code"], "rejected");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("SET DateStyle = 'ISO';"));
     for (format, rows) in [("csv", json!([["1"]])), ("json", json!([["1", "2", "3", "4"]]))] {
         let refused = export(json!({ "format": format, "rows": rows })).await;
         assert_eq!(
@@ -989,7 +994,6 @@ async fn rows_held_by_the_browser_can_have_any_format() {
             "A row does not have one value for each column."
         );
     }
-    let table = json!({ "schema": "public", "name": "t" });
     for format in ["insert", "copy"] {
         let zero = json!({ "format": format, "table": table, "rows": [["1", "2", "\0"]] });
         assert_eq!(

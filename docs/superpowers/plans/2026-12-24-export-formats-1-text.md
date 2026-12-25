@@ -85,7 +85,7 @@ When the page uses the new routes, its author removes what is marked with "The p
 ## Task 1: what the panel must know
 
 - `fill` on the columns of a table tab: `generated`, `identity` (`GENERATED ALWAYS`) or `sequence` (`BY DEFAULT`, or a sequence that belongs to the column, as for `serial`).
-- `styles` in the `columns` event, only when it is needed. Postgres reports both settings by itself, so no query is added. ISO dates are read the same everywhere, and so are intervals in the style `postgres`.
+- `styles` in the `columns` event, only when it is needed. Postgres reports both settings by itself, so no query is added. ISO dates are read the same everywhere, and so are intervals in the style `postgres`. With any other style a script is refused, and the message says which setting to change.
 - The page sends both back when only it holds the rows. The rest it knows: `json` and `jsonb` from `typeName`.
 
 - [x] Tests: `a_table_tab_tells_what_fills_its_columns`, `changed_styles_are_told_with_the_columns`.

@@ -112,6 +112,9 @@ impl Encoder {
         styles: &Styles,
     ) -> Result<Encoder, String> {
         let harmless = choices.harmless_formulas;
+        if choices.format.is_script() {
+            styles.fit_a_script()?;
+        }
         let writer = match choices.format {
             Format::Csv => Writer::Delimited(Delimited { delimiter: ',', harmless }),
             Format::Tsv => Writer::Delimited(Delimited { delimiter: '\t', harmless }),
@@ -125,7 +128,6 @@ impl Encoder {
                 choices.format,
                 choices.table.as_ref(),
                 columns,
-                styles,
             )?)),
         };
         if columns.is_empty()

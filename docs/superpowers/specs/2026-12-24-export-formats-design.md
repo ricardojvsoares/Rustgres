@@ -77,7 +77,11 @@ COMMIT;
   values, with `OVERRIDING SYSTEM VALUE` where `INSERT` needs it. Sequences are
   not moved, and the panel says so. For a query, Rustgres cannot know which
   columns are generated.
-- A script sets `DateStyle` and `IntervalStyle` when the tab had changed them.
+- A script is refused when the `DateStyle` of the tab is not ISO or its
+  `IntervalStyle` is not `postgres`, because another Postgres could read
+  `01/02/2026` as another day. The message says what to run. Rustgres does not
+  switch the setting itself: the browser often holds the rows already, and the
+  session belongs to the user.
   `money` is read back only under the same `lc_monetary`.
 - `COPY … FROM stdin;` is followed by the rows and `\.`. Backslash, tab, LF and
   CR in a value become `\\`, `\t`, `\n` and `\r`.

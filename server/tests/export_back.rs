@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{App, connected},
+    app::{App, Response, connected},
     both,
     importing::{begin, request, texts},
     psql::psql,
@@ -18,16 +18,21 @@ async fn run(app: &App, connection: &str, tab: &str, script: &str) -> common::Ou
     app.post(&format!("/api/tabs/{tab}/run"), body).await.ok().lines()
 }
 
-/// Exports the result that a tab has just read. As the page does, it asks the server for an open
-/// result, and otherwise sends the rows.
+/// Exports the result that a tab has just read.
 async fn export(app: &App, tab: &str, read: &common::Output, choices: Value) -> Vec<u8> {
+    try_export(app, tab, read, choices).await.ok().body
+}
+
+/// As the page does, it asks the server for an open result, and otherwise sends the rows.
+async fn try_export(app: &App, tab: &str, read: &common::Output, choices: Value) -> Response {
     let columns = read.one("columns");
     let mut body = choices;
     body["name"] = json!("x");
     if read.one("done")["open"] == true {
         let path = format!("/api/tabs/{tab}/results/{}/exports", columns["resultId"]);
-        let key = app.post(&path, body).await.ok().json()["key"].as_str().unwrap().to_owned();
-        return app.get(&format!("/api/tabs/{tab}/exports/{key}/file")).await.ok().body;
+        let reply = app.post(&path, body).await;
+        let Some(key) = reply.json()["key"].as_str().map(str::to_owned) else { return reply };
+        return app.get(&format!("/api/tabs/{tab}/exports/{key}/file")).await;
     }
     // An editable table's last column holds the version of each row.
     let own = !read.all("table").is_empty() && read.one("table")["editable"] == true;
@@ -42,7 +47,7 @@ async fn export(app: &App, tab: &str, read: &common::Output, choices: Value) -> 
     if let Some(styles) = columns.get("styles") {
         body["styles"] = styles.clone();
     }
-    app.post("/api/export", body).await.ok().body
+    app.post("/api/export", body).await
 }
 
 async fn open_table(app: &App, connection: &str, schema: &str, table: &str) -> common::Output {
@@ -233,7 +238,7 @@ async fn every_type_is_read_back() {
 }
 
 #[tokio::test]
-async fn dates_and_intervals_are_read_back_in_any_style() {
+async fn dates_and_intervals_are_read_back_whatever_the_styles() {
     both(|db| async move {
         let client = db.client().await;
         client
@@ -270,16 +275,30 @@ async fn dates_and_intervals_are_read_back_in_any_style() {
             ("German, DMY", "sql_standard"),
         ] {
             let set = format!("set datestyle = '{date}'; set intervalstyle = '{interval}'");
-            run(&app, &id, "t", &set).await.ok();
             // Once from the browser, and once from the open result.
             for script in [
                 "select * from source".to_owned(),
                 "select s.* from source s, generate_series(1, 300)".to_owned(),
             ] {
-                let read = run(&app, &id, "t", &script).await.ok();
+                run(&app, &id, "t", &set).await.ok();
+                let mut read = run(&app, &id, "t", &script).await.ok();
                 for format in ["insert", "copy"] {
                     let choices = json!({ "format": format, "table": table });
-                    let script = export(&app, "t", &read, choices).await;
+                    let mut reply = try_export(&app, "t", &read, choices.clone()).await;
+                    if reply.status == 422 {
+                        // Nothing was changed, and what the message says helps.
+                        let said = reply.json()["error"]["message"].as_str().unwrap().to_owned();
+                        let help = said.split_once("Run ").unwrap().1.split_once(" in a ").unwrap();
+                        let show = run(&app, &id, "t", "show datestyle; show intervalstyle").await;
+                        assert_eq!(show.rows(), [&json!([date]), &json!([interval])]);
+                        run(&app, &id, "t", help.0).await.ok();
+                        read = run(&app, &id, "t", &script).await.ok();
+                        reply = try_export(&app, "t", &read, choices).await;
+                    } else {
+                        let usual = date.starts_with("ISO") && interval == "postgres";
+                        assert!(usual || format == "copy", "{date}, {interval}");
+                    }
+                    let script = reply.ok().body;
                     let about = format!("{format}, {date}, {interval}");
                     assert_eq!(psql(&db, &script, "-f {}").await, (0, String::new()), "{about}");
                     let one = "create table once as select distinct on (id) * from target;

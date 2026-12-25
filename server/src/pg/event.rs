@@ -124,6 +124,22 @@ impl Styles {
     pub fn is_usual(&self) -> bool {
         *self == Styles::default()
     }
+
+    /// Whoever runs a script has a style of their own, and would read 01/02/2026 as another day.
+    /// The rows are often read already, so only the user can have them written in another style.
+    pub fn fit_a_script(&self) -> Result<(), String> {
+        let change = match (&self.date, &self.interval) {
+            (None, None) => return Ok(()),
+            (Some(_), None) => "SET DateStyle = 'ISO';",
+            (None, Some(_)) => "SET IntervalStyle = 'postgres';",
+            (Some(_), Some(_)) => "SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres';",
+        };
+        Err(format!(
+            "Another Postgres could misread the dates or intervals of this result, because of the \
+             DateStyle or IntervalStyle of its tab. Run {change} in a query tab, read the rows \
+             there again, and export them then."
+        ))
+    }
 }
 
 impl ColumnInfo {

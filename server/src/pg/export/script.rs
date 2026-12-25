@@ -4,7 +4,7 @@ use super::{Format, Kind, Target, is_number, unique};
 use crate::pg::{
     ddl::literal,
     edit::quote,
-    event::{ColumnInfo, Fill, Styles},
+    event::{ColumnInfo, Fill},
 };
 
 /// The most rows and bytes in one `INSERT`, so that an error still points near its row.
@@ -16,8 +16,6 @@ const MAX_NAME: usize = 63;
 pub(super) struct Script {
     /// Whether it is one `COPY` instead of many `INSERT`s.
     copy: bool,
-    /// The settings that the values need.
-    settings: String,
     /// What stands before the rows of each statement.
     start: String,
     /// Which values are written, and what they are.
@@ -32,7 +30,6 @@ impl Script {
         format: Format,
         table: Option<&Target>,
         columns: &[ColumnInfo],
-        styles: &Styles,
     ) -> Result<Script, String> {
         let copy = format == Format::Copy;
         let table = target(table)?;
@@ -62,13 +59,7 @@ impl Script {
             true => format!("COPY {table} ({names}) FROM stdin;\n"),
             false => format!("INSERT INTO {table} ({names}){insist} VALUES\n"),
         };
-        let mut settings = String::new();
-        for (name, value) in [("DateStyle", &styles.date), ("IntervalStyle", &styles.interval)] {
-            if let Some(value) = value {
-                settings += &format!("SET LOCAL {name} = {};\n", literal(value));
-            }
-        }
-        Ok(Script { copy, settings, start, places, rows: 0, bytes: 0 })
+        Ok(Script { copy, start, places, rows: 0, bytes: 0 })
     }
 
     pub fn head(&self) -> Vec<u8> {
@@ -77,8 +68,7 @@ impl Script {
             true => ("\\set ON_ERROR_STOP on\n", self.start.as_str()),
             false => ("", ""),
         };
-        let settings = &self.settings;
-        format!("{stop}BEGIN;\nSET LOCAL client_encoding = 'UTF8';\n{settings}{start}").into_bytes()
+        format!("{stop}BEGIN;\nSET LOCAL client_encoding = 'UTF8';\n{start}").into_bytes()
     }
 
     pub fn row(&mut self, values: &[Option<&str>]) -> Vec<u8> {
