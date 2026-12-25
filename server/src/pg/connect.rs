@@ -73,6 +73,35 @@ async fn in_time<T>(
     })??)
 }
 
+/// The options of a Postgres address whose values can have an `@`.
+const TEXT_OPTIONS: [&str; 14] = [
+    "application_name",
+    "fallback_application_name",
+    "options",
+    "user",
+    "password",
+    "host",
+    "dbname",
+    "service",
+    "passfile",
+    "sslcert",
+    "sslkey",
+    "sslrootcert",
+    "sslcrl",
+    "krbsrvname",
+];
+
+/// Whether every `@` of an address stands where it can mean only one thing. In a password, an `@`
+/// that is not written as `%40` ends it too early, and so does a `?`, which leaves the real `@`
+/// among the options. The rest of the password would then be taken for a host or a database, and
+/// those are shown and stored as they are.
+fn is_clear(base: &str, query: &str) -> bool {
+    let is_text =
+        |pair: &str| pair.split_once('=').is_some_and(|(name, _)| TEXT_OPTIONS.contains(&name));
+    base.matches('@').count() < 2
+        && query.split('&').all(|pair| !pair.contains('@') || is_text(pair))
+}
+
 impl ConnConfig {
     pub fn from_url(url: &str) -> Result<ConnConfig, String> {
         let url = url.trim();
@@ -80,6 +109,13 @@ impl ConnConfig {
             return Err("The address must start with postgres://".into());
         }
         let (base, query) = url.split_once('?').unwrap_or((url, ""));
+        // Not repeated, because nobody knows which part of it is the password.
+        if !is_clear(base, query) {
+            return Err("It is not clear what an @ in this address belongs to. In the user, \
+                        password, database and options, write @ as %40, : as %3A, / as %2F, ? as \
+                        %3F, # as %23 and % as %25."
+                .into());
+        }
         let mode = query.split('&').find_map(|pair| pair.strip_prefix("sslmode="));
         let ssl_mode = match mode {
             None | Some("allow") => SslMode::Prefer,

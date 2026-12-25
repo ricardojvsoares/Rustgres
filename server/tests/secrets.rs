@@ -164,13 +164,19 @@ async fn failures_do_not_print_secrets() {
 }
 
 /// Addresses that are refused, each for another reason.
-const WRONG_URLS: [&str; 6] = [
+const WRONG_URLS: [&str; 11] = [
     "mysql://ana:SECRET@db/shop",
     "postgres://ana:SECRET@db:port/shop",
     "postgres://ana:SECRET@one,two/shop",
     "postgres://ana:SECRET%ff@db/shop",
     "postgres://ana@db/shop?sslmode=require;password=SECRET",
     "ana:SECRET@db/shop",
+    // The secret is only the second half of the password.
+    "postgres://ana:pa@SECRET@db/shop",
+    "postgres://ana:pa@x/SECRET@db/shop",
+    "postgres://ana:pa@SECRET/x@db/shop",
+    "postgres://ana:pa@SECRET?x@db/shop",
+    "postgres://ana:4711?SECRET@db/shop",
 ];
 
 #[test]

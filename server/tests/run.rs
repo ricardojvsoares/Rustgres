@@ -312,3 +312,59 @@ fn urls_are_parsed() {
         assert!(ConnConfig::from_url(bad).is_err(), "{bad}");
     }
 }
+
+/// An `@` that is not written as a code moves a part of the password into the name of the host or
+/// the database, and a `?` moves it into the options.
+#[test]
+fn an_address_that_can_be_read_in_two_ways_is_refused() {
+    for bad in [
+        "postgres://ana:pa@ss@db/shop",
+        "postgres://ana:pa@ss/x@db/shop",
+        "postgres://ana:pa@x/ss@db/shop",
+        "postgres://ana:pa@x:55/ss@db/shop",
+        "postgres://ana:pa@ss:5@db/shop",
+        "postgres://ana:pa@ss,x@db/shop",
+        "postgres://ana:pa@@db/shop",
+        "postgres://ana:pa@ss?x@db/shop",
+        "postgres://ana:4711?ss@db/shop",
+        "postgres://ana:4711?ss@db/shop?application_name=me@work",
+        "postgres://ana:4711?x=ss@db/shop",
+        "postgres://ana:47/11?ss&x=y@db/shop",
+        "postgres://ana@mail.example:pa@db/shop",
+        "postgres://ana:pa@db/sh@op",
+    ] {
+        let message = "It is not clear what an @ in this address belongs to. In the user, \
+                       password, database and options, write @ as %40, : as %3A, / as %2F, ? as \
+                       %3F, # as %23 and % as %25.";
+        assert_eq!(ConnConfig::from_url(bad).unwrap_err(), message, "{bad}");
+    }
+
+    let read = |url: &str| {
+        let c = ConnConfig::from_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        let password = c.password.map(|password| password.expose().clone());
+        (c.user, password.unwrap_or_default(), c.host, c.port, c.database)
+    };
+    let is = |user: &str, password: &str, host: &str, port, database: &str| {
+        (user.into(), password.into(), host.into(), port, database.into())
+    };
+    let codes = "postgres://a%40b:%40%3A%2F%3F%23%25@db/sh%40op";
+    assert_eq!(read(codes), is("a@b", "@:/?#%", "db", 5432, "sh@op"));
+    // These stay in the password, so nothing is moved.
+    assert_eq!(read("postgres://ana:a:b/c#d%@db/shop"), is("ana", "a:b/c#d%", "db", 5432, "shop"));
+    assert_eq!(read("postgres://ana:pa@[::1]:5433/shop"), is("ana", "pa", "::1", 5433, "shop"));
+    assert_eq!(read("postgres://ana:pa@[fe80::1]/shop"), is("ana", "pa", "fe80::1", 5432, "shop"));
+    assert_eq!(read("postgres://ana@db"), is("ana", "", "db", 5432, "ana"));
+    assert_eq!(read("postgres://db:5433/shop"), is("postgres", "", "db", 5433, "shop"));
+    // The value of an option may have an `@`.
+    for options in [
+        "application_name=me@work",
+        "sslmode=require&application_name=me@work@home",
+        "options=-csearch_path%3Da@b&connect_timeout=5",
+        "sslrootcert=/certs/a@b.pem&schema=public",
+    ] {
+        let url = format!("postgres://ana:pa@db/shop?{options}");
+        assert_eq!(read(&url), is("ana", "pa", "db", 5432, "shop"), "{options}");
+        let url = format!("postgres://db/shop?{options}");
+        assert_eq!(read(&url), is("postgres", "", "db", 5432, "shop"), "{options}");
+    }
+}
