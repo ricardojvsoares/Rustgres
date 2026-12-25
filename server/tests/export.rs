@@ -1017,6 +1017,43 @@ async fn hanging_up_stops_postgres() {
     .await;
 }
 
+/// Nobody listens any more when its turn comes, and it has not asked Postgres for anything.
+#[tokio::test]
+async fn a_download_given_up_while_it_waits_cancels_nothing() {
+    both(|db| async move {
+        let app = App::new().login().await;
+        let mut far = form(&db);
+        far["host"] = json!("127.0.0.1");
+        far["port"] = json!(slow_to_connect(&db).await);
+        let id = app.post("/api/connections", far).await.ok().json()["id"].clone();
+        let id = id.as_str().unwrap();
+        let result = open(&app, id, LONG).await;
+        let csv = json!({ "format": "csv", "name": "x" });
+        let (first, _) = prepared(&app, &result, csv.clone()).await;
+        let (second, end) = prepared(&app, &result, csv).await;
+        // Nobody reads the first, so that it holds the tab.
+        let holding = app.start("GET", &first, None, &[]).await;
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move { app.get(&second).await.status }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        waiting.abort();
+        let next = async {
+            let body = json!({ "connectionId": id, "script": "select pg_sleep(1)" });
+            app.post("/api/tabs/t/run", body).await.ok().lines()
+        };
+        let go_on = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(holding);
+        };
+        let (next, ()) = tokio::join!(next, go_on);
+        next.ok();
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+    })
+    .await;
+}
+
 /// A lost network must not cost the user what they have not committed yet.
 #[tokio::test]
 async fn hanging_up_leaves_the_transaction_of_the_user_alone() {

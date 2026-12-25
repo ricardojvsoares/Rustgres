@@ -981,7 +981,10 @@ impl Session {
         // A cancel would fail the user's transaction, and a lost network is no wish to lose it.
         let spare = state.cursor.as_ref().is_some_and(|cursor| cursor.holder == Holder::User);
         // The user may have stopped it while it waited for its turn.
-        let ended = if self.exports.stops() == stops {
+        let ended = if out.is_closed() {
+            // Nobody waited for its turn, so there is nothing to stop.
+            Err(Stop::Closed)
+        } else if self.exports.stops() == stops {
             let work = self.write_rows(state, &order, &mut rows, &out);
             let hung_up = async {
                 if spare {
