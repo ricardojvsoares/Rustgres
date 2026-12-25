@@ -12,7 +12,10 @@ use rustgres::pg::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 fn columns(list: &[(&str, &str)]) -> Vec<ColumnInfo> {
     let column = |(name, type_name): &(&str, &str)| ColumnInfo {
@@ -926,6 +929,33 @@ async fn the_ends_of_exports_are_kept_for_a_while() {
         };
         let limit = Duration::from_secs(5);
         tokio::time::timeout(limit, asked).await.expect("an unknown key is waited for");
+    })
+    .await;
+}
+
+/// HTTP/1.0 has no sign for a file that breaks off, so the page must ask how the export ended.
+#[tokio::test]
+async fn a_failure_over_http_1_0_can_be_asked_for() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = app.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let sql = "select repeat('x', 100), 100 / (5000 - g) from generate_series(1, 9000) g";
+        let result = open(&app, &id, sql).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let cookie = app.cookie();
+        let request = format!("GET {path} HTTP/1.0\r\nhost: localhost\r\ncookie: {cookie}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.0 200"), "{}", &reply[..100]);
+        assert!(!reply.to_lowercase().contains("transfer-encoding"));
+        let end = app.get(&end).await.ok().json();
+        assert_eq!(end, json!({ "rows": 4000, "error": "division by zero" }));
     })
     .await;
 }
