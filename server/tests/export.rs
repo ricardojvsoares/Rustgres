@@ -811,3 +811,65 @@ async fn a_browser_that_hangs_up_frees_the_tab() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn rows_held_by_the_browser_can_have_any_format() {
+    let app = App::new().login().await;
+    let export = async |more: Value| {
+        let mut body = json!({
+            "name": "x",
+            "columns": [
+                { "name": "id", "typeName": "int4", "fill": "identity" },
+                { "name": "g", "typeName": "int4", "fill": "generated" },
+                { "name": "d", "typeName": "date" },
+            ],
+            "rows": [["1", "2", "31.12.2024"], ["2", null, null]],
+        });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        app.post("/api/export", body).await
+    };
+    let file = export(json!({
+        "format": "insert", "table": { "schema": "public", "name": "t" },
+        "styles": { "date": "German, DMY" },
+    }))
+    .await
+    .ok();
+    assert!(file.header("content-disposition").unwrap().ends_with("UTF-8''x.sql"));
+    let expected = [
+        "BEGIN;",
+        "SET LOCAL client_encoding = 'UTF8';",
+        "SET LOCAL DateStyle = 'German, DMY';",
+        "INSERT INTO \"public\".\"t\" (\"id\", \"d\") OVERRIDING SYSTEM VALUE VALUES",
+        "(1, '31.12.2024'),",
+        "(2, NULL);",
+        "COMMIT;",
+        "",
+    ];
+    assert_eq!(String::from_utf8(file.body).unwrap(), expected.join("\n"));
+    let file = export(json!({ "format": "csv", "harmlessFormulas": true })).await.ok();
+    let text = String::from_utf8(file.body).unwrap();
+    assert_eq!(text, "\"id\",\"g\",\"d\"\r\n1,2,\"31.12.2024\"\r\n2,,\r\n");
+    let file = export(json!({ "format": "markdown" })).await.ok();
+    assert!(file.header("content-disposition").unwrap().ends_with("UTF-8''x.md"));
+
+    let refused = export(json!({ "format": "copy" })).await;
+    assert_eq!(
+        (refused.status.as_u16(), &refused.json()["error"]["code"]),
+        (422, &json!("rejected"))
+    );
+    for (format, rows) in [("csv", json!([["1"]])), ("json", json!([["1", "2", "3", "4"]]))] {
+        let refused = export(json!({ "format": format, "rows": rows })).await;
+        assert_eq!(
+            refused.json()["error"]["message"],
+            "A row does not have one value for each column."
+        );
+    }
+    let table = json!({ "schema": "public", "name": "t" });
+    for format in ["insert", "copy"] {
+        let zero = json!({ "format": format, "table": table, "rows": [["1", "2", "\0"]] });
+        assert_eq!(
+            export(zero).await.json()["error"]["message"],
+            "A value holds a zero character."
+        );
+    }
+}

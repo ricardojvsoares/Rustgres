@@ -486,29 +486,45 @@ pub async fn export_end(
 pub const EXPORT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportRows {
     format: Format,
     name: String,
+    #[serde(default)]
+    table: Option<Target>,
+    #[serde(default)]
+    harmless_formulas: bool,
+    /// These two are as they came with the result.
     columns: Vec<ColumnInfo>,
+    #[serde(default)]
+    styles: Styles,
     rows: Vec<Vec<Cell>>,
 }
 
 pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
-    let choices = Choices { format: body.format, table: None, harmless_formulas: false };
-    let mut encoder = Encoder::new(&choices, &body.columns, &Styles::default())
+    let ExportRows { format, name, table, harmless_formulas, columns, styles, rows } = body;
+    let choices = Choices { format, table, harmless_formulas };
+    let mut encoder = Encoder::new(&choices, &columns, &styles)
         .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
     let mut file = encoder.head();
-    for row in &body.rows {
+    for row in &rows {
+        if row.len() != columns.len() {
+            return Err(ApiError::invalid("A row does not have one value for each column."));
+        }
         let text = |cell: &'_ Cell| match cell {
             Cell::Null => None,
             Cell::Text(text) | Cell::Shortened { short: text, .. } => Some(text.clone()),
         };
         let values: Vec<Option<String>> = row.iter().map(text).collect();
         let values: Vec<Option<&str>> = values.iter().map(Option::as_deref).collect();
+        if format.is_script() && values.iter().flatten().any(|text| text.contains('\0')) {
+            // Programs that read a script take it for the end of the line.
+            return Err(ApiError::invalid("A value holds a zero character."));
+        }
         file.extend(encoder.row(&values));
     }
     file.extend(encoder.tail());
-    Ok((attachment(body.format, &body.name), file).into_response())
+    Ok((attachment(format, &name), file).into_response())
 }
 
 /// Headers that make the browser save the reply as a file.
