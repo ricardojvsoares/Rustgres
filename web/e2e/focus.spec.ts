@@ -272,3 +272,13 @@ test("the grid has the focus again after a query's rows were sorted or read agai
   await expect(cell(page, "1")).toBeVisible();
   await expect(editor(page)).toBeFocused();
 });
+
+test("dismissing a message gives the focus back", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  await cell(page, "10").click();
+  await page.keyboard.type("7");
+  await expect(alert(page)).toContainText("Postgres sets the column twice itself.");
+  await button(page, "Dismiss").click();
+  await expect(alert(page)).toHaveCount(0);
+  await expect(grid(page)).toBeFocused();
+});
