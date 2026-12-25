@@ -215,7 +215,7 @@ fn history_never_holds_a_password() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
     let entry = NewHistory {
-        error: Some(format!("syntax error at or near \"{PASSWORD}\"")),
+        error: Some(format!("syntax error at or near \"{PASSWORD}\"").into()),
         ..ran("a", &format!("alter role me password '{PASSWORD}'"))
     };
     store.add_history(&entry).unwrap();
