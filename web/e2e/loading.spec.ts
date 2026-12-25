@@ -209,6 +209,12 @@ late("a table can be changed as soon as its grid is there, and not before", asyn
   await button(page, "Set NULL").click();
   await expect(page.getByRole("alert")).toHaveCount(0);
   for (const name of NEED) await expect(button(page, name), name).toBeEnabled();
+
+  // Rows that are not on screen are not offered either.
+  expect(await offered(page, ["Export CSV"])).toEqual({ "Export CSV": true });
+  await page.getByRole("button", { name: /^Review/ }).click();
+  await expect(page.getByRole("region", { name: "Review" })).toBeVisible();
+  expect(await offered(page, ["Export CSV", "Export JSON"])).toEqual({ "Export CSV": false, "Export JSON": false });
 });
 
 late("the pages of a result can be turned as soon as the grid is there, and not before", async ({ workspace: page, context, download }) => {
