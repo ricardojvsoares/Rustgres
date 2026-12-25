@@ -3,7 +3,7 @@
 use super::{
     connect::ConnConfig,
     ddl,
-    event::{FailKind, PgFail},
+    event::{FailKind, Fill, PgFail},
 };
 use serde::Serialize;
 use std::{
@@ -404,6 +404,8 @@ pub struct ColumnMeta {
     /// Whether Postgres counts up when there is no value.
     #[serde(skip)]
     pub identity: bool,
+    #[serde(skip)]
+    pub fill: Option<Fill>,
 }
 
 pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<TableMeta, PgFail> {
@@ -429,6 +431,12 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
     let meta = |column: Column| ColumnMeta {
         writable: column.generated.is_empty() && column.identity != "a",
         identity: !column.identity.is_empty(),
+        fill: match (column.identity.as_str(), column.sequence) {
+            _ if !column.generated.is_empty() => Some(Fill::Generated),
+            ("a", _) => Some(Fill::Identity),
+            ("d", _) | (_, Some(_)) => Some(Fill::Sequence),
+            _ => None,
+        },
         name: column.name,
         type_name: column.type_name,
         nullable: column.nullable,

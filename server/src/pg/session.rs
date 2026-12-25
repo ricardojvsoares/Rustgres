@@ -5,7 +5,10 @@
 use super::{
     connect::{ConnConfig, Connected},
     edit::ApplyFail,
-    event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
+    event::{
+        Cell, ColumnInfo, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
+        char_position,
+    },
     export::{Encoder, Format},
     refine::Refinement,
 };
@@ -110,6 +113,7 @@ pub struct Session {
     cancel: CancelToken,
     tls: MakeRustlsConnect,
     lost: Arc<SyncMutex<Option<PgFail>>>,
+    styles: Arc<SyncMutex<Styles>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
     /// Tells a cancel from a timeout, which Postgres reports alike.
@@ -124,6 +128,8 @@ struct State {
     notices: mpsc::Receiver<Event>,
     /// How many of the last columns the running query adds for Rustgres's own use.
     hidden: usize,
+    /// What fills its other columns, in their order. Empty when that is not known.
+    fills: Vec<Option<Fill>>,
     options: Options,
 }
 
@@ -167,12 +173,13 @@ type Exports = SyncMutex<HashMap<String, watch::Sender<Option<Exported>>>>;
 
 impl Session {
     pub async fn open(config: &ConnConfig) -> Result<Session, PgFail> {
-        let Connected { client, tls, notices, lost } = config.connect().await?;
+        let Connected { client, tls, notices, lost, styles } = config.connect().await?;
         Ok(Session {
             cancel: client.cancel_token(),
             client,
             tls,
             lost,
+            styles,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
@@ -181,6 +188,7 @@ impl Session {
                 cursor: None,
                 notices,
                 hidden: 0,
+                fills: Vec::new(),
                 options: Options::default(),
             }),
         })
@@ -206,6 +214,10 @@ impl Session {
         Some(PgFail { kind: FailKind::Connection, ..reason.unwrap_or_else(unknown) })
     }
 
+    fn styles(&self) -> Styles {
+        self.styles.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub fn is_busy(&self) -> bool {
         self.state.try_lock().is_err()
     }
@@ -223,15 +235,24 @@ impl Session {
 
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, options: Options, out: Out) {
-        self.run_all(&sql::split(script), 0, options, out).await;
+        let state = &mut *self.start().await;
+        self.work(state, &sql::split(script), options, &out).await;
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
     /// Runs one query as it is. Text that holds several statements is refused, not split.
-    /// The last `hidden` columns are for Rustgres's own use, so exports leave them out.
-    pub async fn browse(&self, query: String, hidden: usize, out: Out) {
+    /// The last `hidden` columns are for Rustgres's own use, so exports leave them out. `fills`
+    /// tells what fills the others.
+    pub async fn browse(&self, query: String, hidden: usize, fills: Vec<Option<Fill>>, out: Out) {
         let end = query.encode_utf16().count();
         let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
-        self.run_all(&[statement], hidden, Options::default(), out).await;
+        let state = &mut *self.start().await;
+        state.hidden = hidden;
+        state.fills = fills;
+        self.work(state, &[statement], Options::default(), &out).await;
+        state.hidden = 0;
+        state.fills.clear();
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
     /// Runs one query again, sorted and filtered. Refuses anything that may change data.
@@ -259,7 +280,7 @@ impl Session {
         if guard && self.exec(&format!("SAVEPOINT {REFINE}")).await.is_err() {
             self.set_tx(Tx::Failed);
         }
-        self.work(state, &[query], 0, options, out).await;
+        self.work(state, &[query], options, out).await;
         if !guard || self.is_lost() {
             return;
         }
@@ -316,21 +337,7 @@ impl Session {
         Ok(query)
     }
 
-    async fn run_all(&self, statements: &[Statement], hidden: usize, options: Options, out: Out) {
-        let state = &mut *self.start().await;
-        self.work(state, statements, hidden, options, &out).await;
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
-    }
-
-    async fn work(
-        &self,
-        state: &mut State,
-        statements: &[Statement],
-        hidden: usize,
-        options: Options,
-        out: &Out,
-    ) {
-        state.hidden = hidden;
+    async fn work(&self, state: &mut State, statements: &[Statement], options: Options, out: &Out) {
         state.options = options;
         if self.reopened.swap(false, Ordering::Relaxed) {
             let message = "The connection had closed and was reopened. Temporary tables and \
@@ -550,8 +557,11 @@ impl Session {
             }
             return Err(rejected("Query parameters such as $1 are not supported.").into());
         }
-        let columns: Vec<ColumnInfo> =
+        let mut columns: Vec<ColumnInfo> =
             prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
+        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+            column.fill = *fill;
+        }
 
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
@@ -602,7 +612,8 @@ impl Session {
                 return Err(self.failed_fetch(state, self.fail(e)).await.into());
             }
         }
-        send(out, Event::Columns { index, result_id, limit, columns }).await?;
+        let styles = self.styles();
+        send(out, Event::Columns { index, result_id, limit, columns, styles }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
@@ -752,9 +763,10 @@ impl Session {
                 Some(Err(e)) => return Err(self.fail(e).into()),
                 Some(Ok(SimpleQueryMessage::RowDescription(_))) => {
                     if let Some((index, columns)) = columns {
-                        let columns = columns.to_vec();
-                        send(out, Event::Columns { index, result_id: None, limit: None, columns })
-                            .await?;
+                        let (columns, styles) = (columns.to_vec(), self.styles());
+                        let event =
+                            Event::Columns { index, result_id: None, limit: None, columns, styles };
+                        send(out, event).await?;
                     }
                 }
                 Some(Ok(SimpleQueryMessage::Row(row))) => {

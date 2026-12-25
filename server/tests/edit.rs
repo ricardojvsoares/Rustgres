@@ -92,7 +92,7 @@ async fn table_queries_filter_and_sort() {
         let sort = |column: &str, descending| Some(Sort { column: column.into(), descending });
         let ids = async |filter: Option<&str>, sort: Option<Sort>| -> Vec<String> {
             let sql = select_sql(&table, true, filter, sort.as_ref()).unwrap();
-            let out = collect(|out| s.browse(sql, 0, out)).await.ok();
+            let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
             out.rows().iter().map(|row| row[0].as_str().unwrap().to_owned()).collect()
         };
         assert_eq!(ids(None, None).await, ["1", "2", "3", "4"]);
@@ -102,14 +102,14 @@ async fn table_queries_filter_and_sort() {
         assert!(select_sql(&table, true, None, sort("nope", true).as_ref()).is_err());
 
         let attack = select_sql(&table, true, Some("true); drop table t; --"), None).unwrap();
-        let out = collect(|out| s.browse(attack, 0, out)).await;
+        let out = collect(|out| s.browse(attack, 0, vec![], out)).await;
         assert_eq!(out.all("failed").len(), 1);
         assert_eq!(s.tx(), Tx::Auto);
         assert_eq!(values(&db, "select count(*)::text from t").await, ["4"]);
 
         let view = meta(&db, "v").await;
         let sql = select_sql(&view, false, None, None).unwrap();
-        let out = collect(|out| s.browse(sql, 0, out)).await.ok();
+        let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
         assert_eq!(out.one("columns")["columns"].as_array().unwrap().len(), 2);
     })
     .await;
@@ -211,7 +211,7 @@ async fn values_of_every_type_survive() {
         let edits = json!([update("1", &xmin(&db, "t", 1).await, set.clone())]);
         s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
         let sql = select_sql(&table, true, None, None).unwrap();
-        let out = collect(|out| s.browse(sql, 0, out)).await.ok();
+        let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
         for (i, column) in table.columns.iter().enumerate().skip(1) {
             assert_eq!(out.rows()[0][i], set[&column.name], "{}", column.name);
         }
@@ -235,7 +235,7 @@ async fn partitioned_tables_can_be_edited() {
         let (s, table) = (db.session().await, meta(&db, "t").await);
         assert_eq!(not_editable(&table, false), None);
         let sql = select_sql(&table, true, None, None).unwrap();
-        let out = collect(|out| s.browse(sql, 0, out)).await.ok();
+        let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
         let seen = |row: usize| out.rows()[row][2].as_str().unwrap().to_owned();
         let edits = json!([
             // This moves the row to the other partition.

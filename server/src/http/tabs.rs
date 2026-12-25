@@ -188,12 +188,13 @@ pub async fn table(
     let editable = reason.is_none();
     let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
         .map_err(ApiError::invalid)?;
+    let fills = meta.columns.iter().map(|column| column.fill).collect();
     let session = app.sessions.get_or_open(&id, &config).await?;
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move {
         let event = Event::Table { editable, reason, meta: Box::new(meta) };
         if sender.send(event).await.is_ok() {
-            session.browse(sql, usize::from(editable), sender).await;
+            session.browse(sql, usize::from(editable), fills, sender).await;
         }
     });
     Ok(stream(receiver, None))

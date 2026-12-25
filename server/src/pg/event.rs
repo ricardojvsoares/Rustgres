@@ -39,6 +39,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
         columns: Vec<ColumnInfo>,
+        #[serde(skip_serializing_if = "Styles::is_usual")]
+        styles: Styles,
     },
     /// Sent as a bare array.
     #[serde(skip)]
@@ -77,11 +79,51 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
     pub type_name: String,
+    /// Known only in a table tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
+}
+
+/// What gives a column of a table its value when a new row has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Fill {
+    /// An expression. The column takes no other value.
+    Generated,
+    /// A sequence. An `INSERT` must insist on another value.
+    Identity,
+    /// A sequence, unless there is a value.
+    Sequence,
+}
+
+/// How a session writes dates and intervals, where not every Postgres would read them the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Styles {
+    /// Its `DateStyle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// Its `IntervalStyle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+}
+
+impl Styles {
+    pub fn new(date: &str, interval: &str) -> Styles {
+        // Dates in the style ISO are read the same, whatever the order of day and month.
+        Styles {
+            date: (!date.starts_with("ISO")).then(|| date.to_owned()),
+            interval: (interval != "postgres").then(|| interval.to_owned()),
+        }
+    }
+
+    pub fn is_usual(&self) -> bool {
+        *self == Styles::default()
+    }
 }
 
 impl ColumnInfo {
@@ -90,7 +132,7 @@ impl ColumnInfo {
             Kind::Array(element) => format!("{}[]", element.name()),
             _ => type_.name().to_owned(),
         };
-        ColumnInfo { name: name.to_owned(), type_name }
+        ColumnInfo { name: name.to_owned(), type_name, fill: None }
     }
 }
 

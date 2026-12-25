@@ -747,7 +747,11 @@ fn types_have_the_names_of_postgres() {
 #[test]
 fn an_export_is_read_back_unchanged() {
     let columns: Vec<ColumnInfo> = [("id", "int8"), ("a, \"b\"", "text"), ("note", "text")]
-        .map(|(name, type_name)| ColumnInfo { name: name.into(), type_name: type_name.into() })
+        .map(|(name, type_name)| ColumnInfo {
+            name: name.into(),
+            type_name: type_name.into(),
+            fill: None,
+        })
         .into();
     let rows = [
         [Some("9223372036854775807"), Some(""), None],
