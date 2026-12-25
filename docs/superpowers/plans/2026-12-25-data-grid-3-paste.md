@@ -108,7 +108,7 @@ All are checked before anything is staged, in this order, and each message gives
 
 The request for a review is measured in bytes before it is sent, because a server that refuses a body that is too large often breaks the connection, and the browser then cannot say why. Beyond 16 MB the changes stay and the message gives both sizes.
 
-**`apply` no longer sends the statements back.** Today its request holds the changes and all of their SQL, so changes that could be reviewed can be too large to apply. The preview returns a SHA-256 of the statements with them, and `apply` sends that. The server writes the statements again and compares, as today. `sha2` is there already.
+**`apply` no longer sends the statements back.** Today its request holds the changes and all of their SQL, so changes that could be reviewed can be too large to apply. The preview returns a SHA-256 of the statements with them, and `apply` sends that. Each statement goes in with its length, so that two different lists never give the same input. The server writes the statements again and compares, as today. `sha2` is there already.
 
 ## Decisions: staging
 
@@ -144,6 +144,7 @@ pub enum ApplyFail {
 }
 ```
 
+- **This starts when the export branch and step 2 of the SSH tunnels are in `main`,** because both change `session.rs`. From then on there is one way to stop: the next statement of a tab waits until a request to stop is finished. What follows must fit that, and is read again before task 2.
 - **"Stop" uses the route that stops queries.** `apply` runs inside `stop_when`, and looks for the stop before each statement and before `COMMIT`. Today a stop that comes between two statements is lost, also when the tab is closed: the rest is then applied. After a stop everything is rolled back, the review stays, and it says "Stopped. Nothing was applied."
 - **A stop during `COMMIT`** ends it only while Postgres still checks deferred constraints. If Postgres has saved, the changes are applied and the page says so. The answer to `COMMIT` counts, never the wish to stop.
 - **The connection is lost before `COMMIT`:** Postgres rolls back, so this stays an ordinary failure.
