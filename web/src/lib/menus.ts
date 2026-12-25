@@ -2,6 +2,7 @@ import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject, type TreeRow } from "./catalog.svelte";
 import { copyText } from "./grid/text";
+import { newId } from "./ids";
 import { openMenu, type MenuEntry } from "./menu.svelte";
 import { runOptions } from "./preferences.svelte";
 import { hasRows } from "./table.svelte";
@@ -39,7 +40,7 @@ async function drop(subject: Subject, name: string, what: string) {
   });
   if (!sure) return;
   // A tab of its own, so that an open transaction elsewhere is not involved.
-  const tab = new Tab({ id: crypto.randomUUID(), connectionId, title: name, sql: "", revision: 0 });
+  const tab = new Tab({ id: newId(), connectionId, title: name, sql: "", revision: 0 });
   // The dialog was the question, so this does not wait for a COMMIT that the hidden tab never gets.
   const options = runOptions();
   await tab.run(sql, null, { ...options, autocommit: true, timeoutMs: Math.min(options.timeoutMs ?? DROP_WITHIN, DROP_WITHIN) });
