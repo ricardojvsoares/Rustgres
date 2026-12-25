@@ -273,12 +273,13 @@ async fn the_imports_of_a_deleted_connection_are_undone_together() {
         form["sslMode"] = json!("prefer");
         let saved = app.post("/api/connections", form).await.ok().json();
         let connection = format!("/api/connections/{}", saved["id"].as_str().unwrap());
-        let mut finishing = JoinSet::new();
+        let (mut finishing, mut imports) = (JoinSet::new(), Vec::new());
         for _ in 0..3 {
             let request = same("csv", "t", &["a"]);
             let begun = app.post(&format!("{connection}/imports"), request).await.ok().json();
             let import = format!("/api/imports/{}", begun["id"].as_str().unwrap());
             app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await.ok();
+            imports.push(import.clone());
             let app = app.clone();
             finishing.spawn(async move {
                 app.post(&format!("{import}/finish"), json!({ "parts": 1 })).await
@@ -290,6 +291,9 @@ async fn the_imports_of_a_deleted_connection_are_undone_together() {
         assert_eq!(deleted.expect("it must end").status, 204);
         for finished in finishing.join_all().await {
             assert_ne!(finished.status, 200);
+        }
+        for import in imports {
+            assert_eq!(app.delete(&import).await.status, 410, "it is forgotten");
         }
         assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 0);
     })
