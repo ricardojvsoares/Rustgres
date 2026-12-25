@@ -152,6 +152,7 @@
             <div><strong>Panels</strong><p class="muted">Widths, heights and what is hidden are remembered for you.</p></div>
             <button onclick={resetLayout}>Reset panels</button>
           </div>
+          <p class="note"><a class="muted" href="/licenses.txt" target="_blank" rel="noopener">Licences of the software in Rustgres</a></p>
         {:else if category === "editor"}
           {@render number("fontSize", "Font size", "px", FONT_SIZES.least, FONT_SIZES.most)}
           {@render choice("font", "Font", [["jetbrains", "JetBrains Mono"], ["system", "The system's own"]])}

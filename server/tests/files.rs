@@ -36,15 +36,39 @@ async fn fonts_and_icons_are_served_with_their_types() {
     assert_eq!(font.header("content-type").as_deref(), Some("font/woff2"));
     assert!(font.header("cache-control").unwrap().contains("immutable"));
 
-    for (path, kind) in [
-        ("/manifest.webmanifest", "application/manifest+json"),
-        ("/icon-512.png", "image/png"),
-        ("/licenses.txt", "text/plain; charset=utf-8"),
-    ] {
+    for (path, kind) in
+        [("/manifest.webmanifest", "application/manifest+json"), ("/icon-512.png", "image/png")]
+    {
         assert_eq!(
             app.get(path).await.ok().header("content-type").as_deref(),
             Some(kind),
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+async fn the_licences_of_the_server_and_the_interface_are_served_to_everyone() {
+    let app = App::new();
+    let page = app.get("/licenses.txt").await.ok();
+    assert_eq!(page.header("content-type").as_deref(), Some("text/plain; charset=utf-8"));
+    let index = app.get("/").await.ok();
+    let own = ["content-type", "content-length"];
+    for name in index.headers.keys().filter(|name| !own.contains(&name.as_str())) {
+        assert_eq!(page.headers.get(name), index.headers.get(name), "{name}");
+    }
+    let br = app.send("GET", "/licenses.txt", None, &[("accept-encoding", "br")]).await.ok();
+    assert_eq!(br.header("content-encoding").as_deref(), Some("br"));
+
+    let text = String::from_utf8(page.body).unwrap();
+    let named = |name: &str| {
+        text.lines().any(|line| line.starts_with(&format!("{name} ")) && line.ends_with(')'))
+    };
+    for name in ["tokio", "musl,", "svelte", "@fontsource-variable/inter", "vite"] {
+        assert!(named(name), "{name}");
+    }
+    assert!(text.contains("Copyright 2016 The Inter Project Authors"));
+    for unused in ["typescript", "vitest", "playwright", "serde_derive", "tempfile"] {
+        assert!(!named(unused), "{unused}");
     }
 }
