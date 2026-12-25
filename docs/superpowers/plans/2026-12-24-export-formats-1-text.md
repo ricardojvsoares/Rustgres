@@ -114,7 +114,7 @@ When the page uses the new routes, its author removes what is marked with "The p
 - The download takes the export. A second one is refused and leaves the first alone.
 - The body of the download looks at how the export ended before it ends itself. So a file is whole only when the export says so, also after a panic.
 - A cancel ends an export that waits for the browser, and one that has not begun.
-- The tab then stays taken until the cancel has reached Postgres, or it would stop the next statement.
+- The tab then stays taken until the cancel has reached Postgres, or it would stop the next statement. Postgres does not say when it has acted on one, so the tab waits another 100 ms (`CANCEL_ARRIVES`). `Session::abandon` does not help here: it shows that the work has ended, and this work has ended already. When `Canceller` can wait until Postgres closes the connection of the request, that replaces the 100 ms.
 - Closing the tab ends all of them.
 
 - [x] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `what_closes_a_result_ends_its_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_cancelled_download_does_not_cancel_what_comes_next`, `a_browser_that_hangs_up_frees_the_tab`.
