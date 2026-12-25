@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { setting } from "./helpers";
+import { menuItem, setting } from "./helpers";
 
 const item = (page: Page, name: string | RegExp) =>
   page.getByRole("treeitem", { name, exact: typeof name === "string" });
@@ -233,4 +233,20 @@ test("table prefix grouping is optional, flat, and scoped to each schema", async
   await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by prefix").uncheck());
   await expect(item(page, "products_price_history")).toBeVisible();
   await expect(item(page, "products")).toHaveCount(0);
+});
+
+test("a folder of tables has a menu", async ({ workspace: page, backend }) => {
+  // One folder has the name of a group, which offers more.
+  await backend.sql(`create table a_1(id int); create table a_2(id int);
+    create table "Views_1"(id int); create table "Views_2"(id int)`);
+  await refresh(page);
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by prefix").check());
+  await item(page, "Views").click({ button: "right" });
+  await expect(page.getByRole("menuitem")).toHaveText(["Refresh"]);
+  await page.keyboard.press("Escape");
+  await item(page, "a").click();
+  await backend.sql("create table a_3(id int)");
+  await page.keyboard.press("Shift+F10");
+  await menuItem(page, "Refresh").click();
+  await expect(item(page, "a_3")).toHaveAttribute("aria-level", "4");
 });
