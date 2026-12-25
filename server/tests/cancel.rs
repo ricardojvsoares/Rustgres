@@ -12,7 +12,7 @@ use common::{
 use rustgres::{
     pg::{
         connect::ConnConfig,
-        event::{Event, FailKind},
+        event::{Event, FailKind, Tx},
         import::ImportFail,
         session::{Options, Session},
     },
@@ -29,6 +29,7 @@ use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::mpsc,
+    task::JoinSet,
     time::timeout,
 };
 
@@ -170,6 +171,50 @@ async fn a_tab_can_be_used_after_a_stop_without_an_answer() {
         let next = timeout(LATE, run(&s, "select 1")).await.expect("the tab must be free again");
         next.ok();
         assert_eq!(between.asked(), [TLS_REQUEST]);
+    })
+    .await;
+}
+
+/// A condition: this many tabs run one of the sleeping statements.
+fn sleeping(tabs: usize) -> String {
+    format!(
+        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+          AND state = 'active' AND wait_event = 'PgSleep') = {tabs}"
+    )
+}
+
+/// The browser has gone, so nobody else would stop the statement.
+#[tokio::test]
+async fn a_statement_without_a_reader_is_asked_again() {
+    both(|db| async move {
+        let mut tabs = Vec::new();
+        for script in ["select pg_sleep(60)", "do 'begin perform pg_sleep(60); end'"] {
+            for before in ["", "begin"] {
+                let between = Between::new(db.clone(), SslMode::Prefer).await;
+                let s = between.session().await;
+                run(&s, before).await.ok();
+                between.be_silent(1);
+                let events = start(&s, script, Options::default());
+                tabs.push((between, s, before, events));
+            }
+        }
+        until(&db.client().await, &sleeping(4)).await;
+        let mut stopping = JoinSet::new();
+        for (between, s, before, events) in tabs {
+            drop(events);
+            stopping.spawn(async move {
+                let next = timeout(LATE, run(&s, "select 1")).await.expect("it must be stopped");
+                assert_eq!(between.asked(), [TLS_REQUEST]);
+                if before.is_empty() {
+                    next.ok();
+                } else {
+                    // The user's transaction has failed with the statement.
+                    assert_eq!(next.one("failed")["error"]["sqlstate"], "25P02");
+                    assert_eq!(s.tx(), Tx::Failed);
+                }
+            });
+        }
+        stopping.join_all().await;
     })
     .await;
 }

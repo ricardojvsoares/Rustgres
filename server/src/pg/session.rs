@@ -827,9 +827,17 @@ impl Session {
         }
     }
 
-    /// Stops work whose reader has gone.
+    /// Stops work whose reader has gone, and waits until it has ended.
     async fn abandon(&self, state: &mut State) {
         let _ = self.canceller.cancel().await;
+        // That request can get lost. This one has nothing in it that a repeated request could
+        // stop, and Postgres answers it as soon as the work has ended.
+        let ended = self.exec("");
+        let again = async {
+            tokio::time::sleep(CANCEL_AGAIN).await;
+            Stopped::ByUser
+        };
+        let _ = self.stop_when(again, ended).await;
         let check = match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => return self.roll_back().await,
             Some(Holder::Complete) => {
