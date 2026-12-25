@@ -1451,7 +1451,9 @@ async fn cancel_asks_until_it_is_heard() {
             .batch_execute(
                 "create table t(a int);
                  create function deaf() returns trigger language plpgsql as $$ begin
-                     begin perform pg_sleep(60); exception when query_canceled then end;
+                     for n in 1..2 loop
+                         begin perform pg_sleep(60); exception when query_canceled then end;
+                     end loop;
                      perform pg_sleep(60);
                      return new;
                  end $$;
@@ -1466,7 +1468,9 @@ async fn cancel_asks_until_it_is_heard() {
             tokio::time::timeout(Duration::from_secs(20), import.cancel()).await
         });
         assert_eq!(cancelled, Ok(true));
-        assert!(finished.is_err());
+        // Postgres has stopped, and was not given up.
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        assert_eq!(fail.message, "The import was cancelled, and nothing was written.");
     })
     .await;
 }

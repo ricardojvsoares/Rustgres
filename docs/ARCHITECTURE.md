@@ -34,7 +34,8 @@ connection is running. Both give up after 10 seconds without an answer.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
   saved connection is deleted. If the connection was changed, the next request
-  undoes it.
+  undoes it. When Postgres does not stop within 10 seconds, the import ends
+  without its answer.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,

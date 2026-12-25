@@ -6,7 +6,7 @@ use common::{
     TestDb,
     app::{App, form, running, until},
     both,
-    importing::{begin, same},
+    importing::{NO_CONNECTION, begin, same},
     run,
 };
 use rustgres::{
@@ -286,7 +286,7 @@ async fn the_imports_of_a_deleted_connection_are_undone_together() {
             });
         }
         until(&client, &sleeping(3)).await;
-        between.be_silent(3);
+        between.be_silent(usize::MAX);
         let deleted = timeout(LATE, app.delete(&connection)).await;
         assert_eq!(deleted.expect("it must end").status, 204);
         for finished in finishing.join_all().await {
@@ -333,8 +333,81 @@ async fn an_import_is_stopped_by_a_later_request() {
         let (finished, undone) = tokio::join!(finish, cancel);
         assert!(undone);
         let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
-        assert_eq!(fail.kind, FailKind::Cancelled);
+        // It has stopped, and was not given up.
+        let message = "The import was cancelled, and nothing was written.";
+        assert_eq!((fail.kind, fail.message.as_str()), (FailKind::Cancelled, message));
         assert_eq!(between.asked(), [TLS_REQUEST]);
+    })
+    .await;
+}
+
+/// A server that is frozen cannot keep the user waiting. When it goes on, it undoes the import.
+#[tokio::test]
+async fn an_import_that_cannot_be_stopped_is_given_up() {
+    both(|db| async move {
+        let client = db.client().await;
+        // New rows wait for this session.
+        let setup = "create table t(a int);
+            create function held() returns trigger language plpgsql
+                as $$ begin perform pg_advisory_xact_lock(1); return new; end $$;
+            create trigger held before insert on t for each row execute function held();
+            select pg_advisory_lock(1)";
+        client.batch_execute(setup).await.unwrap();
+        let between = Between::new(db, SslMode::Prefer).await;
+        let import = begin(&between.db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        between.be_silent(usize::MAX);
+        let cancel = async {
+            until(&client, &running("INSERT INTO")).await;
+            import.cancel().await
+        };
+        let ended = timeout(LATE, async { tokio::join!(import.finish(1), cancel) }).await;
+        let (finished, undone) = ended.expect("it must end");
+        assert!(undone);
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        let message = "The import was cancelled, and nothing was written. Postgres did not stop \
+                       its work within 10 seconds, so the table may stay locked until it does.";
+        assert_eq!((fail.kind, fail.message.as_str()), (FailKind::Cancelled, message));
+        assert!(matches!(import.finish(1).await, Err(ImportFail::Ended)));
+
+        // When the INSERT can go on and succeeds, it is undone.
+        client.batch_execute("select pg_advisory_unlock(1)").await.unwrap();
+        until(&client, NO_CONNECTION).await;
+        assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 0);
+    })
+    .await;
+}
+
+/// Once `COMMIT` was sent, only its answer tells how the import ended.
+#[tokio::test]
+async fn an_import_that_is_given_up_while_saving_is_not_called_undone() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(SLOW_TABLE).await.unwrap();
+        let deferred = "drop trigger slow on t;
+            create constraint trigger slow after insert on t deferrable initially deferred
+                for each row execute function slow()";
+        client.batch_execute(deferred).await.unwrap();
+        let between = Between::new(db, SslMode::Prefer).await;
+        let import = begin(&between.db, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        between.be_silent(usize::MAX);
+        let cancel = async {
+            until(&client, &running("COMMIT")).await;
+            import.cancel().await
+        };
+        let ended = timeout(LATE, async { tokio::join!(import.finish(1), cancel) }).await;
+        let (finished, undone) = ended.expect("it must end");
+        assert!(!undone);
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        let message = "The connection was lost while Postgres was saving the rows, so they may be \
+                       in the table or not. Look before you import them again. (Postgres did not \
+                       stop its work within 10 seconds.)";
+        assert_eq!((fail.kind, fail.message.as_str()), (FailKind::Connection, message));
+        // Asking again must not sound more certain.
+        let Err(ImportFail::Pg(again)) = import.finish(1).await else { panic!("no answer") };
+        assert_eq!((again.kind, again.message), (fail.kind, fail.message));
+        assert!(!import.cancel().await);
     })
     .await;
 }
