@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import { justBeforeClosed } from "./helpers";
 
@@ -46,6 +46,52 @@ test("the palette opens again right after it was closed", async ({ workspace: pa
   await expect(search).toHaveCount(0);
   await expect(editor(page)).toBeFocused();
   await expect(editor(page)).toHaveText("select 1");
+});
+
+test("text typed right after a dialog closes arrives at the cursor", async ({ workspace: page }) => {
+  // The editor puts the cursor back after 10 ms, when the page is not busy. Here it is.
+  await page.evaluate(() => {
+    const later = window.setTimeout;
+    window.setTimeout = ((run: () => void, ms?: number) => later(run, ms === 10 ? 2000 : ms)) as typeof setTimeout;
+  });
+  /** Closes what `keys` open, and types at once. */
+  const check = async (keys: string, field: (page: Page) => Locator, close: () => Promise<void>) => {
+    await editor(page).fill("select 1");
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press(keys);
+    await field(page).focus();
+    await close();
+    await page.keyboard.type("xyz");
+    await expect(editor(page)).toHaveText("sxyzelect 1");
+  };
+  const escape = () => page.keyboard.press("Escape");
+  const search = () => page.getByRole("combobox", { name: "Search commands" });
+  await check("Control+k", search, escape);
+  await check("Control+k", search, () => page.mouse.click(5, 5));
+  await check("Control+s", () => page.getByRole("dialog").getByRole("textbox").first(), escape);
+  await check("Control+Comma", () => page.getByRole("dialog").getByRole("tab", { name: "General" }), escape);
+  // The browser may close it without asking the page.
+  await check("Control+k", search, () => page.getByRole("dialog").evaluate((dialog: HTMLDialogElement) => {
+    dialog.close();
+    return new Promise((done) => dialog.addEventListener("close", () => done(), { once: true }));
+  }));
+  // What was selected still is, so typing replaces it.
+  await editor(page).fill("select 1");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+k");
+  await expect(search()).toBeFocused();
+  await escape();
+  await page.keyboard.type("new");
+  await expect(editor(page)).toHaveText("new");
+  // When it had no focus before, it gets none.
+  await editor(page).blur();
+  await page.keyboard.press("Control+k");
+  await expect(search()).toBeFocused();
+  await escape();
+  await page.keyboard.type("other");
+  await expect(editor(page)).not.toBeFocused();
+  await expect(editor(page)).toHaveText("new");
 });
 
 test("the palette can be chosen in the palette", async ({ workspace: page }) => {

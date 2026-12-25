@@ -82,12 +82,20 @@ async fn an_import_takes_little_memory() {
         for existing in [
             json!({ "rows": "replace" }),
             json!({ "rows": "match", "key": ["id"], "update": true }),
+            // A new table.
+            json!({ "rows": "keep" }),
         ] {
-            let request = json!({
+            let mut request = json!({
                 "schema": "public", "table": "k", "format": { "type": "jsonl" },
                 "columns": [{ "from": "id", "to": "id" }, { "from": "a", "to": "a" }],
                 "seen": ["id", "a"], "existing": existing,
             });
+            if existing["rows"] == "keep" {
+                request["table"] = json!("created");
+                request["create"] = json!(true);
+                request["columns"][0]["kind"] = json!("bigint");
+                request["columns"][1]["kind"] = json!("text");
+            }
             let (taken, outcome) = taken(&db, request, &many).await;
             assert_eq!(outcome.inserted + outcome.updated, ROWS);
             assert!(taken < 4 * MB, "{existing} took {} MB", taken / MB);

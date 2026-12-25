@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     import::{Format, shorten},
-    pg::catalog::{self, ColumnMeta},
+    pg::catalog::ColumnMeta,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -25,6 +25,9 @@ pub struct Into {
     schema: String,
     table: String,
     columns: Vec<Mapped>,
+    /// Whether the import would create the table. A preview does not.
+    #[serde(default)]
+    create: bool,
     /// The choice of the user, when there is one already.
     #[serde(default)]
     existing: Existing,
@@ -59,9 +62,17 @@ pub async fn warnings(
     (text, last): (&[u8], bool),
     rows: u64,
 ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
-    let Into { schema, table, columns, existing } = into;
-    let request =
-        Request { schema, table, format, columns, seen: Vec::new(), existing, skip_invalid: true };
+    let Into { schema, table, columns, create, existing } = into;
+    let request = Request {
+        schema,
+        table,
+        create,
+        format,
+        columns,
+        seen: Vec::new(),
+        existing,
+        skip_invalid: true,
+    };
     let work = async {
         let (import, lacks) = Import::open(config, request, true).await?;
         let (warnings, many) = import.warnings(text, last, rows).await?;
@@ -86,6 +97,8 @@ impl Import {
     ) -> Result<(Vec<Warning>, Option<String>), ImportFail> {
         // Whatever happens, this is never committed.
         let mut open = self.stage.lock().await.take()?;
+        // One more tells that there are more.
+        open.rows.limit = MAX_WARNINGS + 1;
         // Postgres does not notice at once that nobody waits any more.
         let limit = format!("SET LOCAL statement_timeout = {}", PATIENCE.as_millis());
         self.step(open.client.batch_execute(&limit)).await?;
@@ -101,8 +114,6 @@ impl Import {
             format!("DELETE FROM {STAGE} AS i WHERE i.\"row\" OPERATOR(pg_catalog.>) {rows}");
         self.step(client.batch_execute(&rest)).await?;
 
-        // One more tells that there are more.
-        read.limit = MAX_WARNINGS + 1;
         self.check(&client, &mut read, &layout.types, quick, true).await?;
         // The values of the other rows can be read. In an invalid row nothing would be rounded.
         let columns = columns(&read.targets);
@@ -192,7 +203,7 @@ pub async fn target(
     table: &str,
     read_only: bool,
 ) -> Result<Described, ImportFail> {
-    let meta = catalog::table_meta(client, schema, table).await?;
+    let meta = super::find_table(client, schema, table).await?;
     let state = State::read(client, meta.oid).await?;
     let reason = if meta.kind != "table" {
         Some(super::no_table(meta.kind))

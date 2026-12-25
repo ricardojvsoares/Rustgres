@@ -11,6 +11,7 @@
 //! before `pg_catalog`, so every name in these statements says where it is from.
 
 mod check;
+mod create;
 mod existing;
 mod preview;
 
@@ -18,12 +19,12 @@ pub use existing::{Affected, Existing};
 pub use preview::{Described as TargetTable, Into, Warning, target, warnings};
 
 use super::{
-    catalog::{self, TableMeta},
+    catalog::{self, Object, TableMeta},
     connect::{Canceller, ConnConfig, Connected},
     edit::{self, quote},
     event::{FailKind, PgFail},
 };
-use crate::import::{Broken, Format, Reader, Row, Value, json::each_item, shorten};
+use crate::import::{Broken, Format, Reader, Row, Value, detect::Kind, json::each_item, shorten};
 use existing::{Counts, Plan, State, affected};
 use futures_util::SinkExt;
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,9 @@ const UNKNOWN: &str = "The connection was lost while Postgres was saving the row
 pub struct Request {
     pub schema: String,
     pub table: String,
+    /// Whether the table is to be created, with the chosen columns.
+    #[serde(default)]
+    pub create: bool,
     pub format: Format,
     pub columns: Vec<Mapped>,
     /// All names that the preview showed. Others are reported, because nobody chose to leave
@@ -84,6 +88,8 @@ pub struct Request {
 pub struct Mapped {
     pub from: String,
     pub to: String,
+    /// The type of the column, when the table is to be created.
+    pub kind: Option<Kind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -110,10 +116,10 @@ pub struct Problems {
 }
 
 impl Problems {
-    /// Adds a row with one mistake.
-    fn add(&mut self, row: u64, line: u64, column: Option<&str>, message: &str) {
+    /// Adds a row with its mistakes, each with the name of its column. Keeps at most `limit`.
+    fn add(&mut self, row: u64, line: u64, mistakes: &[(Option<&str>, String)], limit: usize) {
         self.rows += 1;
-        if self.first.len() < MAX_PROBLEMS {
+        for (column, message) in mistakes.iter().take(limit.saturating_sub(self.first.len())) {
             let column = column.map(shorten);
             self.first.push(Problem { row, line, column, message: shorten(message) });
         }
@@ -145,6 +151,9 @@ pub struct Outcome {
     /// The rows of the file that were skipped.
     pub invalid: Problems,
     pub unexpected: Vec<Unexpected>,
+    /// The table, when the import created it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<Object>,
 }
 
 #[derive(Debug)]
@@ -258,7 +267,7 @@ impl Import {
         let reader = Reader::new(&request.format).map_err(ImportFail::Refused)?;
         let Connected { client, canceller, lost, .. } = config.connect().await?;
         let described = describe(&client, &request).await;
-        let Described { meta, layout, state, affects, targets, quick, lacks } =
+        let Described { plan, layout, targets, quick, lacks } =
             described.map_err(|fail| locked(fail, &request.table))?;
         if let Some(message) = lacks.clone().filter(|_| !preview) {
             return Err(ImportFail::Refused(message));
@@ -280,7 +289,6 @@ impl Import {
             problems: Problems::default(),
             limit: MAX_PROBLEMS,
         };
-        let plan = Plan::new(request.existing, &meta, &state, affects, &rows.targets);
         let sql = plan.sql();
         let affects = plan.affects.clone();
         let open = Open {
@@ -343,15 +351,23 @@ impl Import {
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
-        let Open { client, mut rows, layout, plan, skip, quick, .. } = *open;
+        let Open { client, mut rows, mut layout, plan, skip, quick, .. } = *open;
         // A JSON file without rows has no names, and one with nothing but invalid rows neither.
         if (skip || rows.problems.rows == 0) && (rows.header || rows.valid() > 0) {
             rows.check_names()?;
         }
-        self.keep_table(&client, &layout).await?;
+        if plan.create.is_none() {
+            self.keep_table(&client, &layout).await?;
+        }
         self.check(&client, &mut rows, &layout.types, quick, skip).await?;
         if rows.problems.rows > 0 && !skip {
             return Err(ImportFail::Invalid(rows.problems));
+        }
+        let mut created = None;
+        if let Some(create) = &plan.create {
+            let (made, table) = self.create(&client, create, layout).await?;
+            layout = made;
+            created = Some(table);
         }
         let Counts { inserted, updated, kept, deleted } =
             self.write(&client, &plan, &layout, &rows).await?;
@@ -364,6 +380,7 @@ impl Import {
             deleted,
             invalid: rows.problems,
             unexpected,
+            created,
         };
         self.go_on()?;
         // From here on only the answer of Postgres tells how it ended.
@@ -505,10 +522,8 @@ impl Import {
             && let Some(c) = named_character(&fail.message)
         {
             fail.message = format!(
-                "This database cannot store the character \"{}\" (U+{:04X}), so nothing was \
-                 imported. ({})",
-                c.escape_debug(),
-                u32::from(c),
+                "This database cannot store the character {}, so nothing was imported. ({})",
+                shown(c),
                 fail.message
             );
         }
@@ -534,6 +549,31 @@ fn named_character(message: &str) -> Option<char> {
     let byte = |word: &str| u8::from_str_radix(word.strip_prefix("0x")?, 16).ok();
     let bytes: Vec<u8> = message.split_whitespace().filter_map(byte).collect();
     std::str::from_utf8(&bytes).ok()?.chars().next()
+}
+
+fn shown(c: char) -> String {
+    format!("\"{}\" (U+{:04X})", c.escape_debug(), u32::from(c))
+}
+
+/// Says which of these names the encoding of the database cannot store, when Postgres said that
+/// about one.
+fn strange_name<'a>(fail: &PgFail, names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let message = fail.is(&SqlState::UNTRANSLATABLE_CHARACTER).then_some(&fail.message)?;
+    let character = named_character(message)?;
+    let name = shorten(names.into_iter().find(|name| name.contains(character))?);
+    Some(format!(
+        "The name \"{name}\" has the character {}, which this database cannot store.",
+        shown(character)
+    ))
+}
+
+/// Finds a table that exists.
+async fn find_table(client: &Client, schema: &str, table: &str) -> Result<TableMeta, ImportFail> {
+    let found = catalog::table_meta(client, schema, table).await;
+    found.map_err(|fail| match strange_name(&fail, [schema, table]) {
+        Some(message) => ImportFail::Refused(message),
+        None => fail.into(),
+    })
 }
 
 /// Says which table was meant when somebody else keeps it locked.
@@ -573,6 +613,7 @@ fn no_table(kind: &str) -> String {
 
 /// Refuses what no table can take.
 fn check_choice(request: &Request) -> Result<(), ImportFail> {
+    create::check_choice(request).map_err(ImportFail::Refused)?;
     if request.columns.is_empty() {
         return Err(ImportFail::Refused("Choose at least one column.".into()));
     }
@@ -613,6 +654,25 @@ struct Layout {
 type Found = (Option<u32>, Option<i16>, u32, i32);
 
 impl Layout {
+    /// The questions about a table that does not exist yet.
+    fn of_new(table: &str, targets: &[Target]) -> Layout {
+        let names = targets.iter().map(|target| &*target.to);
+        let (table, types) = (Layout::columns(table, names), Layout::types(targets));
+        Layout { table, types, found: Vec::new(), named: Vec::new() }
+    }
+
+    /// Asks for these columns of a table. A view has no `tableoid`.
+    fn columns<'a>(table: &str, names: impl Iterator<Item = &'a str>) -> String {
+        let names: String = names.map(|name| format!(", {}", quote(name))).collect();
+        format!("SELECT tableoid{names} FROM {table}")
+    }
+
+    /// Asks for the types that the `INSERT` names.
+    fn types(targets: &[Target]) -> String {
+        let types = targets.iter().map(|target| format!("NULL::{}", target.exact_type));
+        format!("SELECT {}", types.collect::<Vec<_>>().join(", "))
+    }
+
     async fn read(
         client: &Client,
         table: String,
@@ -648,14 +708,12 @@ impl Layout {
 }
 
 struct Described {
-    meta: TableMeta,
+    plan: Plan,
     layout: Layout,
-    state: State,
-    /// Empty unless the table is to be replaced.
-    affects: Vec<Affected>,
     targets: Vec<Target>,
     quick: bool,
-    /// Says which column every new row needs, when it was not chosen.
+    /// Says which column every new row needs, when it was not chosen, or why the table cannot be
+    /// created.
     lacks: Option<String>,
 }
 
@@ -667,7 +725,16 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     let settings = "SET LOCAL search_path = ''; SET LOCAL lock_timeout = '3s';
                     SET LOCAL statement_timeout = '30s'";
     client.batch_execute(settings).await?;
-    let meta = catalog::table_meta(client, &request.schema, &request.table).await?;
+    let described = match request.create {
+        true => create::describe(client, request).await?,
+        false => describe_existing(client, request).await?,
+    };
+    client.batch_execute("COMMIT").await?;
+    Ok(described)
+}
+
+async fn describe_existing(client: &Client, request: &Request) -> Result<Described, ImportFail> {
+    let meta = find_table(client, &request.schema, &request.table).await?;
     if meta.kind != "table" {
         return Err(ImportFail::Refused(no_table(meta.kind)));
     }
@@ -679,14 +746,8 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         }
     }
     // Nobody can change the columns from here to the end of this transaction.
-    let columns: String =
-        request.columns.iter().map(|column| format!(", {}", quote(&column.to))).collect();
-    // A view has no `tableoid`.
-    let table = format!(
-        "SELECT tableoid{columns} FROM {}.{}",
-        quote(&request.schema),
-        quote(&request.table)
-    );
+    let names = request.columns.iter().map(|column| &*column.to);
+    let table = Layout::columns(&edit::target(&meta), names);
     if Layout::ask(client, &table).await?.first().and_then(|found| found.0) != Some(meta.oid) {
         return Err(ImportFail::Refused(CHANGED.into()));
     }
@@ -697,10 +758,7 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
         Existing::Keep | Existing::Match { .. } => Vec::new(),
     };
     let chosen: Vec<&str> = request.columns.iter().map(|column| column.to.as_str()).collect();
-    // New in Postgres 16.
-    let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
-               IS NOT NULL";
-    let quick = client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0));
+    let quick = can_check_quickly(client).await?;
     let typed = !matches!(request.format, Format::Csv(_));
     // A trigger can still set a value, and a rule can do anything with a row.
     let required = |column: &Mapped| {
@@ -734,15 +792,14 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
             is_list: shape.delimiter.is_some(),
             unrounded: shape.unrounded,
             required: required(column),
+            guessed: None,
             place: None,
         })
     };
     let targets = request.columns.iter().map(target).collect::<Result<Vec<_>, _>>();
     let targets = targets.map_err(ImportFail::Refused)?;
     // The `INSERT` names these types, and a name can be given to another domain.
-    let types: Vec<String> =
-        targets.iter().map(|target| format!("NULL::{}", target.exact_type)).collect();
-    let layout = Layout::read(client, table, format!("SELECT {}", types.join(", "))).await?;
+    let layout = Layout::read(client, table, Layout::types(&targets)).await?;
     if !layout.agrees() {
         return Err(ImportFail::Refused(CHANGED.into()));
     }
@@ -750,8 +807,15 @@ async fn describe(client: &Client, request: &Request) -> Result<Described, Impor
     let lacks = state.needed.iter().find(|name| !chosen.contains(&name.as_str())).map(|name| {
         format!("Every new row needs a value for the column {name}, but none was chosen.")
     });
-    client.batch_execute("COMMIT").await?;
-    Ok(Described { meta, layout, state, affects, targets, quick, lacks })
+    let plan = Plan::new(request.existing.clone(), &meta, &state, affects, &targets);
+    Ok(Described { plan, layout, targets, quick, lacks })
+}
+
+/// Whether this Postgres has functions that check a value. They are new in Postgres 16.
+async fn can_check_quickly(client: &Client) -> Result<bool, tokio_postgres::Error> {
+    let sql = "SELECT pg_catalog.to_regprocedure('pg_catalog.pg_input_is_valid(text, text)') \
+               IS NOT NULL";
+    Ok(client.query_typed(sql, &[]).await?.first().is_some_and(|row| row.get(0)))
 }
 
 /// How the values of a column are written.
@@ -848,13 +912,15 @@ async fn begin_unlimited(client: &Client, begin: &str) -> Result<(), tokio_postg
 }
 
 /// Opens the transaction of the import with the statement `begin`, and makes its temporary table.
+/// Default privileges can take the rights on it away, but its owner can always have them back.
 async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFail> {
     begin_unlimited(client, begin).await?;
     let right =
         "SELECT pg_catalog.has_database_privilege(pg_catalog.current_database(), 'TEMPORARY')";
     let allowed = client.query_typed(right, &[]).await?.first().is_some_and(|row| row.get(0));
     let create = "CREATE TEMPORARY TABLE rustgres_import
-                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP";
+                      (\"row\" bigint, line bigint, data pg_catalog.json) ON COMMIT DROP;
+                  GRANT ALL ON pg_temp.rustgres_import TO CURRENT_USER";
     client.batch_execute(create).await.map_err(|e| {
         let mut fail = PgFail::from(e);
         if !allowed && fail.is(&SqlState::INSUFFICIENT_PRIVILEGE) {
@@ -868,14 +934,13 @@ async fn begin_transaction(client: &Client, begin: &str) -> Result<(), ImportFai
 
 /// A temporary table is read in the order in which it was written, so that generated keys follow
 /// the file.
-fn insert_sql(meta: &TableMeta, targets: &[Target]) -> String {
+fn insert_sql(table: &str, targets: &[Target]) -> String {
     let names: Vec<String> = targets.iter().map(|target| quote(&target.to)).collect();
     let values: Vec<String> =
         (1..).zip(targets).map(|(n, target)| target.value(&format!("r.c{n}"))).collect();
     let columns = (1..).zip(targets).map(|(n, target)| (format!("c{n}"), target.read_as()));
     format!(
-        "INSERT INTO {} ({})\nSELECT {}\nFROM {STAGE} AS i\nCROSS JOIN LATERAL {}",
-        edit::target(meta),
+        "INSERT INTO {table} ({})\nSELECT {}\nFROM {STAGE} AS i\nCROSS JOIN LATERAL {}",
         names.join(", "),
         values.join(", "),
         record("i.data", "r", columns)
@@ -910,6 +975,9 @@ struct Target {
     unrounded: Option<&'static str>,
     /// Whether NULL is refused for sure. What a domain says about it is asked only before the check.
     required: bool,
+    /// The type of a new column. It was suggested for the first rows, so later ones have to be
+    /// written in the same way.
+    guessed: Option<Kind>,
     /// Which column of the file it is, once that is known.
     place: Option<usize>,
 }
@@ -939,7 +1007,7 @@ impl Target {
 
     /// The text that Postgres reads as this value. Fails when it cannot store it.
     fn text(&self, value: Value) -> Result<Option<String>, String> {
-        Ok(Some(match (value, self.list) {
+        let text = match (value, self.list) {
             (Value::Null | Value::Missing, _) => return Ok(None),
             (Value::Json(list), Some(delimiter)) if list.starts_with('[') => {
                 let mut out = String::new();
@@ -952,7 +1020,11 @@ impl Target {
             // An array that was written as a text, as Postgres does.
             (Value::Text(text), Some(_)) => text,
             (value, _) => self.plain(value),
-        }))
+        };
+        match self.guessed.and_then(|kind| kind.refuses(&text)) {
+            Some(message) => Err(message.into()),
+            None => Ok(Some(text)),
+        }
     }
 
     fn plain(&self, value: Value) -> String {
@@ -1025,7 +1097,7 @@ struct Rows {
     unexpected: Vec<(usize, Unexpected)>,
     read: u64,
     problems: Problems,
-    /// How many mistakes the check of the values lists.
+    /// How many mistakes are listed.
     limit: usize,
 }
 
@@ -1041,8 +1113,11 @@ impl Rows {
         self.read = number;
         let mut values = match values {
             Ok(values) => values,
-            Err(message) => return self.problems.add(number, line, None, &message),
+            Err(message) => {
+                return self.problems.add(number, line, &[(None, message)], self.limit);
+            }
         };
+        let mut mistakes = Vec::new();
         let mut texts = Vec::with_capacity(self.targets.len());
         for (n, target) in (1..).zip(&self.targets) {
             // Nothing else needs the value.
@@ -1054,16 +1129,23 @@ impl Rows {
                     false => "and updating would clear it. Write null to do that.",
                 };
                 let message = format!("The row has no \"{}\", {why}", shorten(&target.from));
-                return self.problems.add(number, line, Some(&target.from), &message);
+                mistakes.push((target.place, (Some(&*target.from), message)));
+                continue;
             }
             match target.text(value) {
                 // A name that is left out is NULL.
                 Ok(None) => {}
                 Ok(Some(text)) => texts.push((n, text)),
                 Err(message) => {
-                    return self.problems.add(number, line, Some(&target.from), &message);
+                    mistakes.push((target.place, (Some(&*target.from), message)));
                 }
             }
+        }
+        if !mistakes.is_empty() {
+            // In the order of the file, as the check lists them.
+            mistakes.sort_by_key(|(place, _)| *place);
+            let mistakes: Vec<_> = mistakes.into_iter().map(|(_, mistake)| mistake).collect();
+            return self.problems.add(number, line, &mistakes, self.limit);
         }
         lines.add(number, line, texts);
         for (place, unexpected) in &mut self.unexpected {

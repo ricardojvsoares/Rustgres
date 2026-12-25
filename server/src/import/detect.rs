@@ -7,7 +7,12 @@ use serde::{
 };
 use std::{collections::HashSet, fmt, ops::RangeInclusive};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// How many decimals of a second Postgres keeps.
+const DECIMALS: usize = 6;
+/// How many of them a value may have when the others are zeros.
+const MAX_DECIMALS: usize = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Boolean,
@@ -19,6 +24,75 @@ pub enum Kind {
     Uuid,
     Jsonb,
     Text,
+}
+
+impl Kind {
+    /// Says why a value must not go into a new column of this type, and what helps.
+    ///
+    /// The type was suggested for the first rows, so a later value has to be written in a way that
+    /// leads to the same suggestion. How Postgres would read another one depends on its settings
+    /// and version, or a part gets lost. Spaces around the value, years before Christ and a few
+    /// words are fine too, because they mean the same everywhere.
+    pub fn refuses(self, text: &str) -> Option<&'static str> {
+        let text = text.trim_ascii();
+        let found = match self {
+            Kind::Boolean | Kind::Uuid | Kind::Jsonb | Kind::Text => return None,
+            Kind::Bigint | Kind::Numeric => number(text),
+            Kind::Date | Kind::Timestamp | Kind::Timestamptz => moment(text).or_else(|| {
+                let (date, era) = text.split_at_checked(text.len().checked_sub(3)?)?;
+                if era.eq_ignore_ascii_case(" bc") { moment_in(date, true) } else { None }
+            }),
+        };
+        if found.is_some_and(|found| wider(self, found) == self) || self.has_word(text) {
+            return None;
+        }
+        Some(match (self, found) {
+            (Kind::Bigint, Some(_)) => {
+                "Whole numbers must be written like 1234 here and fit into 64 bits, or import the \
+                 column as numeric."
+            }
+            (Kind::Bigint, None) => {
+                "Whole numbers must be written like 1234 here, without zeros or a plus sign at the \
+                 start, or import the column as text."
+            }
+            (Kind::Date, Some(Kind::Timestamp)) => {
+                "This value has a time, so import the column as timestamp or text."
+            }
+            (Kind::Date, Some(_)) => {
+                "This value has a time and a time zone, so import the column as timestamptz or \
+                 text."
+            }
+            (Kind::Date, None) => {
+                "Dates must be written like 2024-01-31 here, or import the column as text."
+            }
+            (Kind::Timestamp, Some(_)) => {
+                "This value has a time zone, so import the column as timestamptz or text."
+            }
+            (Kind::Timestamp, None) => {
+                "Times must be written like 2024-01-31 10:30:00 here, with at most six decimals, \
+                 or import the column as text."
+            }
+            (Kind::Timestamptz, Some(_)) => {
+                "This value has no time zone, so import the column as timestamp or text."
+            }
+            (Kind::Timestamptz, None) => {
+                "Times must be written like 2024-01-31 10:30:00+02 here, with at most six \
+                 decimals, or import the column as text."
+            }
+            _ => {
+                "Numbers must be written like 1234.5 here, without zeros or a plus sign at the \
+                 start, or import the column as text."
+            }
+        })
+    }
+
+    /// Whether the text is a word that every Postgres reads as the same value of this type. It is
+    /// no reason to suggest the type, because more than one has it.
+    fn has_word(self, text: &str) -> bool {
+        let is = |word: &str| text.eq_ignore_ascii_case(word);
+        let infinite = is("infinity") || is("-infinity");
+        (infinite && self != Kind::Bigint) || (is("nan") && self == Kind::Numeric)
+    }
 }
 
 /// Finds the type that fits every value of one column and changes none.
@@ -122,8 +196,13 @@ fn is_two_digits(text: &str, range: RangeInclusive<u32>) -> bool {
 
 /// Finds a date, or a date with a time and perhaps a time zone, as ISO 8601 writes them.
 fn moment(text: &str) -> Option<Kind> {
+    moment_in(text, false)
+}
+
+/// The same, for a year before or after Christ.
+fn moment_in(text: &str, before: bool) -> Option<Kind> {
     let (date, rest) = text.split_at_checked(10)?;
-    if !is_date(date) {
+    if !is_date(date, before) {
         return None;
     }
     if rest.is_empty() {
@@ -138,7 +217,7 @@ fn moment(text: &str) -> Option<Kind> {
     }
 }
 
-fn is_date(text: &str) -> bool {
+fn is_date(text: &str, before: bool) -> bool {
     let mut parts = text.splitn(3, '-');
     let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
@@ -147,7 +226,10 @@ fn is_date(text: &str) -> bool {
         return false;
     }
     let year = year.parse::<u32>().unwrap_or(0);
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    // The year before the year 1 is 1 BC, so that one is a leap year.
+    let counted = if before { year.saturating_sub(1) } else { year };
+    let leap =
+        counted.is_multiple_of(4) && (!counted.is_multiple_of(100) || counted.is_multiple_of(400));
     let days = match month {
         "02" if leap => 29,
         "02" => 28,
@@ -158,14 +240,19 @@ fn is_date(text: &str) -> bool {
     year > 0 && is_two_digits(month, 1..=12) && is_two_digits(day, 1..=days)
 }
 
-/// Postgres would turn 24:00 and a second 60 into another time, and round a seventh digit.
+/// Postgres would turn 24:00 and a second 60 into another time, and round what comes after the
+/// sixth decimal. Zeros there mean nothing. It reads no value of more than about a hundred bytes.
 fn is_time(text: &str) -> bool {
     let mut parts = text.splitn(3, ':');
     let hour = parts.next().is_some_and(|hour| is_two_digits(hour, 0..=23));
     let minute = parts.next().is_some_and(|minute| is_two_digits(minute, 0..=59));
     let second = parts.next().is_none_or(|second| match second.split_once('.') {
         Some((second, fraction)) => {
-            is_two_digits(second, 0..=59) && is_digits(fraction) && fraction.len() <= 6
+            let kept = fraction.trim_end_matches('0').len();
+            is_two_digits(second, 0..=59)
+                && is_digits(fraction)
+                && kept <= DECIMALS
+                && fraction.len() <= MAX_DECIMALS
         }
         None => is_two_digits(second, 0..=59),
     });
