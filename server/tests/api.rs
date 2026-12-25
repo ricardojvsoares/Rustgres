@@ -82,7 +82,7 @@ async fn environment_connection_is_listed_and_fixed() {
             "postgres://postgres:test@{}:{}/{}?sslmode=disable",
             c.host, c.port, c.database
         );
-        let app = App::with(|config| config.database_url = Some(url)).login().await;
+        let app = App::with(|config| config.database_url = Some(url.into())).login().await;
         let list = app.get("/api/connections").await.json();
         assert_eq!((&list[0]["id"], &list[0]["name"]), (&json!("env"), &json!("default")));
         assert_eq!(run(&app, "t", "env", "select 1").await.ok().rows().len(), 1);
@@ -322,7 +322,7 @@ async fn an_unused_result_does_not_block_schema_changes() {
 async fn a_saved_password_goes_only_to_its_server() {
     both(|db| async move {
         let url = "postgres://postgres:test@db.internal/d?sslmode=disable".to_owned();
-        let app = App::with(|config| config.database_url = Some(url)).login().await;
+        let app = App::with(|config| config.database_url = Some(url.into())).login().await;
         let saved = app.post("/api/connections", form(&db)).await.ok().json();
         let id = saved["id"].as_str().unwrap();
         for (field, value) in [("host", json!("127.0.0.9")), ("port", json!(1))] {

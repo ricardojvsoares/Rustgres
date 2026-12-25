@@ -2,7 +2,10 @@ mod common;
 
 use axum::http::StatusCode;
 use common::app::{App, PASSWORD, Response};
-use rustgres::store::{SavedConnection, SslMode, Store, StoreError};
+use rustgres::{
+    secret::Secret,
+    store::{SavedConnection, SslMode, Store, StoreError},
+};
 use serde_json::json;
 use std::{path::Path, time::Duration};
 
@@ -137,7 +140,7 @@ async fn assert_blocked(app: &App, cookies: &str) {
 fn app_in(dir: &Path, key: Option<[u8; 32]>, password: &str) -> App {
     App::with(|config| {
         config.data_dir = dir.into();
-        config.key = key;
+        config.key = key.map(Secret::new);
         config.password = password.into();
     })
 }

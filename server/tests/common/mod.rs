@@ -26,6 +26,10 @@ impl TestDb {
         Arc::new(Session::open(&self.config).await.unwrap())
     }
 
+    pub fn password(&self) -> &str {
+        self.config.password.as_ref().unwrap().expose()
+    }
+
     /// A direct connection, for checking what Rustgres did.
     pub async fn client(&self) -> tokio_postgres::Client {
         client(&self.config).await
@@ -51,7 +55,7 @@ async fn client(c: &ConnConfig) -> tokio_postgres::Client {
         .host(&c.host)
         .port(c.port)
         .user(&c.user)
-        .password(c.password.as_deref().unwrap())
+        .password(c.password.as_ref().unwrap().expose())
         .dbname(&c.database)
         .connect(tokio_postgres::NoTls)
         .await

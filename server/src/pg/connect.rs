@@ -2,7 +2,7 @@ use super::{
     edit::quote,
     event::{Event, FailKind, PgFail},
 };
-use crate::store::SslMode;
+use crate::{secret::Secret, store::SslMode};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
-use tokio_postgres::{AsyncMessage, Client, config::Host};
+use tokio_postgres::{AsyncMessage, CancelToken, Client, config::Host};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,7 +29,7 @@ pub struct ConnConfig {
     pub port: u16,
     pub database: String,
     pub user: String,
-    pub password: Option<String>,
+    pub password: Option<Secret>,
     pub ssl_mode: SslMode,
     pub ca_cert: Option<String>,
     pub read_only: bool,
@@ -40,9 +40,66 @@ pub struct ConnConfig {
 /// An open connection. `lost` holds the reason once Postgres has ended it.
 pub struct Connected {
     pub client: Client,
-    pub tls: MakeRustlsConnect,
+    pub canceller: Canceller,
     pub notices: mpsc::Receiver<Event>,
     pub lost: Arc<Mutex<Option<PgFail>>>,
+}
+
+/// The only way to stop what a connection is running. It knows how the server is reached.
+pub struct Canceller {
+    token: CancelToken,
+    tls: MakeRustlsConnect,
+    address: String,
+}
+
+impl Canceller {
+    /// Asks Postgres to stop the running statement. That may come too late, and Postgres does not
+    /// say whether it did. Fails when the server does not answer in time, because the caller may
+    /// hold a tab meanwhile.
+    pub async fn cancel(&self) -> Result<(), PgFail> {
+        in_time(&self.address, self.token.cancel_query(self.tls.clone())).await
+    }
+}
+
+/// Limits all of the work. The library's own limit covers only the TCP connection, and a server
+/// that accepts it can still be silent.
+async fn in_time<T>(
+    address: &str,
+    work: impl Future<Output = Result<T, tokio_postgres::Error>>,
+) -> Result<T, PgFail> {
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, work).await;
+    Ok(result.map_err(|_| {
+        PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
+    })??)
+}
+
+/// The options of a Postgres address whose values can have an `@`.
+const TEXT_OPTIONS: [&str; 14] = [
+    "application_name",
+    "fallback_application_name",
+    "options",
+    "user",
+    "password",
+    "host",
+    "dbname",
+    "service",
+    "passfile",
+    "sslcert",
+    "sslkey",
+    "sslrootcert",
+    "sslcrl",
+    "krbsrvname",
+];
+
+/// Whether every `@` of an address stands where it can mean only one thing. In a password, an `@`
+/// that is not written as `%40` ends it too early, and so does a `?`, which leaves the real `@`
+/// among the options. The rest of the password would then be taken for a host or a database, and
+/// those are shown and stored as they are.
+fn is_clear(base: &str, query: &str) -> bool {
+    let is_text =
+        |pair: &str| pair.split_once('=').is_some_and(|(name, _)| TEXT_OPTIONS.contains(&name));
+    base.matches('@').count() < 2
+        && query.split('&').all(|pair| !pair.contains('@') || is_text(pair))
 }
 
 impl ConnConfig {
@@ -52,11 +109,20 @@ impl ConnConfig {
             return Err("The address must start with postgres://".into());
         }
         let (base, query) = url.split_once('?').unwrap_or((url, ""));
+        // Not repeated, because nobody knows which part of it is the password.
+        if !is_clear(base, query) {
+            return Err("It is not clear what an @ in this address belongs to. In the user, \
+                        password, database and options, write @ as %40, : as %3A, / as %2F, ? as \
+                        %3F, # as %23 and % as %25."
+                .into());
+        }
         let mode = query.split('&').find_map(|pair| pair.strip_prefix("sslmode="));
         let ssl_mode = match mode {
             None | Some("allow") => SslMode::Prefer,
             Some("verify-ca") => SslMode::VerifyFull,
-            Some(mode) => SslMode::parse(mode).ok_or(format!("Unknown sslmode {mode}"))?,
+            // Not repeated, because `?sslmode=require;password=…` would show the password.
+            Some(mode) => SslMode::parse(mode)
+                .ok_or("Unknown sslmode. Use disable, prefer, require or verify-full.")?,
         };
         let parsed = tokio_postgres::Config::from_str(base)
             .map_err(|_| "This is not a valid Postgres address.".to_owned())?;
@@ -70,7 +136,8 @@ impl ConnConfig {
             .get_password()
             .map(|bytes| String::from_utf8(bytes.to_vec()))
             .transpose()
-            .map_err(|_| "The password must be UTF-8 text.")?;
+            .map_err(|_| "The password must be UTF-8 text.")?
+            .map(Secret::from);
         Ok(ConnConfig {
             host,
             port: parsed.get_ports().first().copied().unwrap_or(5432),
@@ -100,7 +167,7 @@ impl ConnConfig {
                 SslMode::Require | SslMode::VerifyFull => tokio_postgres::config::SslMode::Require,
             });
         if let Some(password) = &self.password {
-            config.password(password);
+            config.password(password.expose());
         }
         // Startup options survive RESET ALL, unlike SET.
         let mut options = Vec::new();
@@ -117,12 +184,8 @@ impl ConnConfig {
             config.options(options.join(" "));
         }
         let tls = MakeRustlsConnect::new(self.tls_config()?);
-        // connect_timeout covers only the TCP connection, so also limit login.
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, config.connect(tls.clone()));
-        let (client, mut connection) = connect.await.map_err(|_| {
-            let address = format!("{}:{}", self.host, self.port);
-            PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
-        })??;
+        let address = format!("{}:{}", self.host, self.port);
+        let (client, mut connection) = in_time(&address, config.connect(tls.clone())).await?;
 
         let (sender, notices) = mpsc::channel(NOTICE_LIMIT);
         let lost = Arc::new(Mutex::new(None));
@@ -145,7 +208,8 @@ impl ConnConfig {
                 }
             }
         });
-        Ok(Connected { client, tls, notices, lost })
+        let canceller = Canceller { token: client.cancel_token(), tls, address };
+        Ok(Connected { client, canceller, notices, lost })
     }
 
     fn tls_config(&self) -> Result<ClientConfig, PgFail> {

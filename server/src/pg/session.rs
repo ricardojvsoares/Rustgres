@@ -3,7 +3,7 @@
 //! Large results stay in Postgres behind a `SCROLL` cursor and are read a page at a time.
 
 use super::{
-    connect::{ConnConfig, Connected},
+    connect::{Canceller, ConnConfig, Connected},
     edit::ApplyFail,
     event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
     export::{Encoder, Format},
@@ -24,10 +24,9 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use tokio_postgres::{
-    CancelToken, Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream,
-    error::SqlState, types::Type,
+    Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
+    types::Type,
 };
-use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub const PAGE: u64 = 500;
 /// Postgres finishes a whole `FETCH` before sending any of it. Reading a page in growing steps
@@ -107,8 +106,7 @@ impl From<PgFail> for Stop {
 
 pub struct Session {
     client: Client,
-    cancel: CancelToken,
-    tls: MakeRustlsConnect,
+    canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
@@ -167,11 +165,10 @@ type Exports = SyncMutex<HashMap<String, watch::Sender<Option<Exported>>>>;
 
 impl Session {
     pub async fn open(config: &ConnConfig) -> Result<Session, PgFail> {
-        let Connected { client, tls, notices, lost } = config.connect().await?;
+        let Connected { client, canceller, notices, lost } = config.connect().await?;
         Ok(Session {
-            cancel: client.cancel_token(),
             client,
-            tls,
+            canceller,
             lost,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
@@ -411,7 +408,7 @@ impl Session {
         // A request that arrives between two steps of the work has no effect, so repeat it.
         loop {
             let ask = async {
-                let _ = self.cancel.cancel_query(self.tls.clone()).await;
+                let _ = self.canceller.cancel().await;
                 tokio::time::sleep(CANCEL_AGAIN).await;
             };
             tokio::select! {
@@ -830,9 +827,17 @@ impl Session {
         }
     }
 
-    /// Stops work whose reader has gone.
+    /// Stops work whose reader has gone, and waits until it has ended.
     async fn abandon(&self, state: &mut State) {
-        let _ = self.cancel.cancel_query(self.tls.clone()).await;
+        let _ = self.canceller.cancel().await;
+        // That request can get lost. This one has nothing in it that a repeated request could
+        // stop, and Postgres answers it as soon as the work has ended.
+        let ended = self.exec("");
+        let again = async {
+            tokio::time::sleep(CANCEL_AGAIN).await;
+            Stopped::ByUser
+        };
+        let _ = self.stop_when(again, ended).await;
         let check = match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => return self.roll_back().await,
             Some(Holder::Complete) => {
@@ -1100,7 +1105,7 @@ impl Session {
             return Ok(());
         }
         self.set_stopped(Some(Stopped::ByUser));
-        Ok(self.cancel.cancel_query(self.tls.clone()).await?)
+        self.canceller.cancel().await
     }
 
     /// Closes the open result when it has not been used for `limit`.

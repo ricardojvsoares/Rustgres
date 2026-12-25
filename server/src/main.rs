@@ -7,10 +7,13 @@ use std::{
 };
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        None | Some("serve") => serve(),
-        Some("healthcheck") => healthcheck(),
-        Some(other) => fail(&format!("Unknown command {other}. Use serve or healthcheck.")),
+    // `args` would print one that is not UTF-8.
+    let command = std::env::args_os().nth(1);
+    match command.as_ref().map(|command| command.to_str()) {
+        None | Some(Some("serve")) => serve(),
+        Some(Some("healthcheck")) => healthcheck(),
+        // Not repeated, because it can be an address with a password.
+        Some(_) => fail("Unknown command. Use serve or healthcheck."),
     }
 }
 
@@ -37,9 +40,10 @@ fn serve() -> ExitCode {
 async fn run(config: Config) -> Result<(), String> {
     let port = config.port;
     if let Some(url) = &config.database_url {
-        ConnConfig::from_url(url).map_err(|e| format!("DATABASE_URL: {e}"))?;
+        ConnConfig::from_url(url.expose()).map_err(|e| format!("DATABASE_URL: {e}"))?;
     }
-    let store = Store::open(&config.data_dir, config.key).map_err(|e| e.to_string())?;
+    let key = config.key.as_ref().map(|key| *key.expose());
+    let store = Store::open(&config.data_dir, key).map_err(|e| e.to_string())?;
     let app = router(AppState::new(config, store));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await

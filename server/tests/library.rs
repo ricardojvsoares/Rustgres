@@ -11,7 +11,7 @@ async fn connected(db: &TestDb) -> (App, String) {
     let c = &db.config;
     let form = json!({
         "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-        "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false,
+        "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false,
         "color": null, "defaultSchema": " ",
     });
     let saved = app.post("/api/connections", form).await.ok().json();

@@ -294,7 +294,7 @@ async fn tables_are_edited_over_http() {
         let c = &db.config;
         let mut form = json!({
             "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
-            "password": c.password, "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
+            "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
         });
         let id = app.post("/api/connections", form.clone()).await.ok().json()["id"].clone();
         let open = json!({ "connectionId": id, "schema": "public", "table": "t", "filter": null,
