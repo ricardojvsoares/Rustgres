@@ -40,7 +40,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, Statement, error::SqlState, types::Type};
+use tokio_postgres::{
+    Client, Statement,
+    error::{DbError, SqlState},
+    types::Type,
+};
 
 /// About how much text goes to Postgres at a time.
 const PIECE: usize = 64 * 1024;
@@ -51,6 +55,9 @@ const LONG: usize = 1024;
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 /// The most invalid values that are described.
 const MAX_PROBLEMS: usize = 1000;
+/// Where Postgres finds out that a row does not fit into a page. That depends on its values, so it
+/// cannot be known before.
+const TOO_WIDE: &str = "RelationGetBufferForTuple";
 /// What to say when the rows were judged by a table that is not the same any more.
 const CHANGED: &str = "The table was changed after this import began, so nothing was written. \
                        Import the file again.";
@@ -517,7 +524,16 @@ impl Import {
         if let Some(reason) = lost.as_ref().filter(|_| e.is_closed()) {
             return PgFail { kind: FailKind::Connection, ..reason.clone() };
         }
+        // The code is the same for other limits, and the message has many languages.
+        let too_wide = e.as_db_error().and_then(DbError::routine) == Some(TOO_WIDE);
         let mut fail = PgFail::from(e);
+        if too_wide {
+            fail.message = format!(
+                "A row takes more space than Postgres has for one, so nothing was written. That \
+                 happens with very many columns, so leave some of them out. ({})",
+                fail.message
+            );
+        }
         if fail.is(&SqlState::UNTRANSLATABLE_CHARACTER)
             && let Some(c) = named_character(&fail.message)
         {

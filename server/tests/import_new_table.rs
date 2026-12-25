@@ -578,6 +578,9 @@ async fn a_failure_leaves_no_table() {
         let failed = import(&db, new("csv", "t", &columns), &file).await;
         let Err(ImportFail::Pg(fail)) = failed else { panic!("{failed:?}") };
         assert_eq!(fail.sqlstate.as_deref(), Some("54000"));
+        let why = "A row takes more space than Postgres has for one, so nothing was written. That \
+                   happens with very many columns, so leave some of them out. (row is too big: ";
+        assert!(fail.message.starts_with(why), "{}", fail.message);
         nothing().await;
     })
     .await;
