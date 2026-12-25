@@ -14,6 +14,7 @@
 <script lang="ts">
   import type { ComponentProps } from "svelte";
   import { errorText } from "../lib/api";
+  import { restoreCursor } from "../lib/dialog";
   import { load } from "../lib/load";
   import Failure from "./Failure.svelte";
 
@@ -22,6 +23,15 @@
   /** Counts up to load the grid once more. */
   let attempt = $state(0);
   const download = (_attempt: number) => downloadGrid();
+
+  /** Where the focus was when the rows came. */
+  const before = document.activeElement as HTMLElement | null;
+  // "Try again" takes the focus and goes away with it.
+  $effect(() => {
+    if (!Grid || !attempt || document.activeElement !== document.body) return;
+    before?.focus();
+    restoreCursor();
+  });
 </script>
 
 <!-- One element in every case, because the parent gives it the place between the bars. -->

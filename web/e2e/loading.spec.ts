@@ -262,6 +262,55 @@ late("a table that is opened to be edited gets the focus when its grid is there"
   await expect(cell(page, "typed")).toHaveClass(/changed/);
 });
 
+late("a grid that arrives does not take the focus from where the user went", async ({ workspace: page, backend, download }) => {
+  await backend.sql(ORDERS);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "orders").click({ button: "right" });
+  await menuItem(page, "Edit data").click();
+  await expect(pager(page)).toBeVisible();
+  const filter = page.getByRole("textbox", { name: "Filter rows" });
+  await filter.click();
+  await page.keyboard.type("id ");
+  download.arrive();
+  await expect(cell(page, "note 1")).toBeVisible();
+  await expect(button(page, "Add row")).toBeEnabled();
+  await page.keyboard.type("= 7");
+  await expect(filter).toHaveValue("id = 7");
+  await expect(filter).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(cells(page)).toHaveText(["7", "note 7"]);
+  await expect(filter).toBeFocused();
+});
+
+late("after another try the focus is where it would have been", async ({ workspace: page, backend, download }) => {
+  await backend.sql(ORDERS);
+  await button(page, "Refresh all schemas").click();
+  download.fail();
+  await run(page, "select 'here' as a");
+  await expect(editor(page)).toBeFocused();
+  await treeItem(page, "orders").click({ button: "right" });
+  await menuItem(page, "Edit data").click();
+  await button(page, "Try again").press("Enter");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  download.arrive();
+  await button(page, "Try again").press("Enter");
+  await expect(cell(page, "note 1")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+});
+
+late("another try for the rows of a query leads back to the editor", async ({ workspace: page, download }) => {
+  download.fail();
+  await run(page, "select 'here' as a");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  download.arrive();
+  await button(page, "Try again").press("Enter");
+  await expect(cell(page, "here")).toBeVisible();
+  await expect(editor(page)).toBeFocused();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" -- more");
+  await expect(editor(page)).toHaveText("select 'here' as a -- more");
+});
+
 /** Answers late, so that the page is drawn while it waits. */
 const slowly = (page: Page, path: string) =>
   page.route(path, async (route) => {

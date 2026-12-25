@@ -22,12 +22,23 @@
 
   const tool = $derived(tab.shown?.grid);
 
+  /** Where the focus was when "Edit data" began to wait. */
+  let before: Element | null = null;
+
   // "Edit data" waits for the rows, which say whether they can be edited.
   $effect(() => {
-    if (!table.wantsEditing || !tool || tab.running) return;
+    if (!table.wantsEditing) return;
+    const now = document.activeElement;
+    if (!tool || tab.running) {
+      before ??= now;
+      return;
+    }
     table.wantsEditing = false;
+    const moved = before && now !== before && now !== document.body;
+    before = null;
     if (!table.editable) app.notice = table.reason ?? "These rows cannot be edited.";
-    tool.focus();
+    // Who went on elsewhere meanwhile stays there.
+    if (!moved) tool.focus();
   });
 </script>
 
