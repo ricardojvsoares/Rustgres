@@ -1,5 +1,6 @@
 import { api, request } from "./api";
 import { app, ask } from "./app.svelte";
+import { newId } from "./ids";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
@@ -17,7 +18,7 @@ export async function exportResult(tab: Tab, format: Format) {
     const file = await request("POST", "/export", { format, name, columns: result.columns, rows });
     return saveBlob(await file.blob(), `${name}.${format}`);
   }
-  const key = crypto.randomUUID();
+  const key = newId();
   tab.exporting = true;
   try {
     saveLink(`/api/tabs/${tab.id}/results/${result.resultId}/export?${new URLSearchParams({ format, name, key })}`);

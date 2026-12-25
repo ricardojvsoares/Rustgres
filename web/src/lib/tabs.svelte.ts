@@ -1,6 +1,7 @@
 import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
+import { newId } from "./ids";
 import { Tab, type View } from "./tab.svelte";
 
 const PING_INTERVAL = 60_000;
@@ -71,7 +72,7 @@ class Tabs {
       return open;
     }
     return this.add(
-      new Tab({ id: crypto.randomUUID(), connectionId: app.connectionId!, title: object.name, sql: "", revision: 0, object }),
+      new Tab({ id: newId(), connectionId: app.connectionId!, title: object.name, sql: "", revision: 0, object }),
     );
   }
 
@@ -89,7 +90,7 @@ class Tabs {
     const title = { history: "History", statistics: "Statistics", diagram: "", import: "" }[view.kind];
     this.add(
       new Tab({
-        id: crypto.randomUUID(), connectionId: app.connectionId!, sql: "", revision: 0, view,
+        id: newId(), connectionId: app.connectionId!, sql: "", revision: 0, view,
         title: title || `${(view as { schema: string }).schema} diagram`,
       }),
     );
@@ -102,14 +103,14 @@ class Tabs {
     if (open && (!file || open.importing?.take(file))) return this.select(open);
     this.add(
       new Tab({
-        id: crypto.randomUUID(), connectionId: app.connectionId!, sql: "", revision: 0,
+        id: newId(), connectionId: app.connectionId!, sql: "", revision: 0,
         view: { kind: "import", schema, object, file }, title: object ? `Import into ${object.name}` : "Import",
       }),
     );
   }
 
   open(sql = "", title = this.freeTitle()) {
-    return this.add(new Tab({ id: crypto.randomUUID(), connectionId: app.connectionId!, title, sql, revision: 0 }));
+    return this.add(new Tab({ id: newId(), connectionId: app.connectionId!, title, sql, revision: 0 }));
   }
 
   private freeTitle() {
@@ -146,7 +147,7 @@ class Tabs {
 
   reopen() {
     const tab = this.closed.pop();
-    if (tab) this.add(new Tab({ id: crypto.randomUUID(), connectionId: tab.connectionId, title: tab.title, sql: tab.sql, revision: 0 }));
+    if (tab) this.add(new Tab({ id: newId(), connectionId: tab.connectionId, title: tab.title, sql: tab.sql, revision: 0 }));
   }
 
   /** Drops the tabs of a deleted connection. */
