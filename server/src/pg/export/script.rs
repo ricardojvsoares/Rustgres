@@ -1,4 +1,9 @@
 //! Writes rows as SQL that puts them into a table again.
+//!
+//! People paste scripts into an interactive `psql`. When a `COPY` fails there, `psql` reads its rows
+//! as commands. So no row has a character that ends a statement or begins a command that exists, and
+//! none begins like a statement. What stays open: a terminal can cut a long pasted line, which loses
+//! data and could end a text of an `INSERT` in the wrong place, so `psql -f` is the safe way.
 
 use super::{Format, Kind, Target, is_number, unique};
 use crate::pg::{
@@ -6,12 +11,17 @@ use crate::pg::{
     edit::quote,
     event::{ColumnInfo, Fill},
 };
+use std::fmt::Write;
 
 /// The most rows and bytes in one `INSERT`, so that an error still points near its row.
 const MAX_ROWS: usize = 500;
 const MAX_BYTES: usize = 1024 * 1024;
 /// Postgres cuts longer names, and could then find another table.
 const MAX_NAME: usize = 63;
+
+/// Fails before `COMMIT` where `\xc2\x85` would be two characters.
+const ONLY_UTF8: &str = "DO $$BEGIN IF current_setting('server_encoding') NOT IN ('UTF8', 'SQL_ASCII') \
+     THEN RAISE 'These rows need a database in UTF8. Export them as INSERT.'; END IF; END$$;\n";
 
 pub(super) struct Script {
     /// Whether it is one `COPY` instead of many `INSERT`s.
@@ -20,6 +30,8 @@ pub(super) struct Script {
     start: String,
     /// Which values are written, and what they are.
     places: Vec<(usize, Kind)>,
+    /// Whether a value of `COPY` has bytes that are right only in UTF-8.
+    utf8: bool,
     /// How many rows and bytes the open `INSERT` has.
     rows: usize,
     bytes: usize,
@@ -41,7 +53,7 @@ impl Script {
             }
             // Postgres works these out itself, and takes no value for them.
             if column.fill != Some(Fill::Generated) {
-                names.push(quote(&name));
+                names.push(identifier(&name));
                 places.push((place, Kind::of(column)));
             }
         }
@@ -59,7 +71,7 @@ impl Script {
             true => format!("COPY {table} ({names}) FROM stdin;\n"),
             false => format!("INSERT INTO {table} ({names}){insist} VALUES\n"),
         };
-        Ok(Script { copy, start, places, rows: 0, bytes: 0 })
+        Ok(Script { copy, start, places, utf8: false, rows: 0, bytes: 0 })
     }
 
     pub fn head(&self) -> Vec<u8> {
@@ -75,8 +87,11 @@ impl Script {
         let places = self.places.iter();
         let values = places.map(|(place, kind)| (*kind, values.get(*place).copied().flatten()));
         if self.copy {
-            let fields: Vec<String> = values.map(|(_, value)| field(value)).collect();
-            return format!("{}\n", fields.join("\t")).into_bytes();
+            let values: Vec<Option<&str>> = values.map(|(_, value)| value).collect();
+            let odd = |text: &&str| text.contains(|c: char| c.is_control() && !c.is_ascii());
+            self.utf8 |= values.iter().flatten().any(odd);
+            let fields: Vec<String> = values.into_iter().map(field).collect();
+            return line(&fields.join("\t")).into_bytes();
         }
         let values: Vec<String> = values.map(|(kind, value)| constant(kind, value)).collect();
         let row = format!("({})", values.join(", "));
@@ -96,6 +111,7 @@ impl Script {
 
     pub fn tail(&self) -> Vec<u8> {
         let end = match (self.copy, self.rows) {
+            (true, _) if self.utf8 => &format!("\\.\n{ONLY_UTF8}"),
             (true, _) => "\\.\n",
             (false, 0) => "",
             (false, _) => ";\n",
@@ -121,7 +137,7 @@ fn target(table: Option<&Target>) -> Result<String, String> {
             ));
         }
     }
-    Ok(format!("{}.{}", quote(schema), quote(name)))
+    Ok(format!("{}.{}", identifier(schema), identifier(name)))
 }
 
 /// A value in an `INSERT`. Postgres reads a quoted one as the type of its column.
@@ -132,10 +148,24 @@ fn constant(kind: Kind, value: Option<&str>) -> String {
         (Kind::Number, text) if is_number(text) && text != "-0" => text.into(),
         (Kind::Boolean, "t") => "true".into(),
         (Kind::Boolean, "f") => "false".into(),
-        // Editors change line breaks, also that of Rustgres. An escaped one stays as it is.
-        (_, text) if text.contains(['\r', '\n']) => {
-            let escaped = text.replace('\\', "\\\\").replace('\'', "''");
-            format!("E'{}'", escaped.replace('\r', "\\r").replace('\n', "\\n"))
+        // Editors change line breaks, also that of Rustgres, and terminals act on such characters.
+        (_, text) if text.contains(is_control) => {
+            let mut out = String::from("E'");
+            for c in text.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("''"),
+                    '\t' => out.push_str("\\t"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    c if is_control(c) => {
+                        // Right in every encoding that has the character.
+                        let _ = write!(out, "\\u{:04x}", u32::from(c));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out + "'"
         }
         (_, text) => literal(text),
     }
@@ -145,14 +175,66 @@ fn constant(kind: Kind, value: Option<&str>) -> String {
 fn field(value: Option<&str>) -> String {
     let Some(text) = value else { return "\\N".into() };
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
+            // `\t` and others are also commands of psql. After one that it does not know, such as
+            // `\x09`, it skips the rest of the line.
+            '\\' | ';' | '`' => hex(&mut out, c),
+            c if is_control(c) => hex(&mut out, c),
+            // The name of a variable of psql would follow. A time stays as it is.
+            ':' if !chars.peek().is_some_and(char::is_ascii_digit) => hex(&mut out, c),
             c => out.push(c),
         }
     }
     out
+}
+
+/// A row of `COPY`. Nothing that begins with a digit is a statement, whatever follows, and the same
+/// goes for other than ASCII. Any other first character is escaped.
+fn line(fields: &str) -> String {
+    let values = fields.trim_start_matches('\t');
+    let (tabs, _) = fields.split_at(fields.len() - values.len());
+    let mut out = String::with_capacity(fields.len() + 4);
+    out.push_str(tabs);
+    let mut rest = values.chars();
+    match rest.next() {
+        Some(c) if c.is_ascii() && !c.is_ascii_digit() && c != '\\' => {
+            hex(&mut out, c);
+            out.push_str(rest.as_str());
+        }
+        _ => out.push_str(values),
+    }
+    out.push('\n');
+    out
+}
+
+/// A quoted name. Only this form of one can hold escapes.
+fn identifier(name: &str) -> String {
+    if !name.contains(is_control) {
+        return quote(name);
+    }
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if is_control(c) => {
+                let _ = write!(out, "\\{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    format!("U&{}", quote(&out))
+}
+
+/// Terminals and their line editors act on these. U+0088 deletes a word, which can be an escape.
+fn is_control(c: char) -> bool {
+    c.is_control()
+}
+
+/// Writes the bytes of a character as escapes. They have two digits, so that no other can follow.
+fn hex(out: &mut String, c: char) {
+    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+        let _ = write!(out, "\\x{byte:02x}");
+    }
 }

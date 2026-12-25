@@ -83,8 +83,17 @@ COMMIT;
   switch the setting itself: the browser often holds the rows already, and the
   session belongs to the user.
   `money` is read back only under the same `lc_monetary`.
-- `COPY … FROM stdin;` is followed by the rows and `\.`. Backslash, tab, LF and
-  CR in a value become `\\`, `\t`, `\n` and `\r`.
+- `COPY … FROM stdin;` is followed by the rows and `\.`. Control characters,
+  backslash, `;`, a backtick, and `:` before anything but a digit become `\xNN`.
+  So does the first character of a row, unless it is a digit. When a script is
+  pasted into an interactive `psql` and `COPY` fails, `psql` reads the rows as
+  commands, and `\t` is one that can run a program. After `\x09`, which it does
+  not know, it skips the rest of the line.
+- Control characters above ASCII, such as U+0085, are written as their bytes in
+  UTF-8. A script that has one fails in a database in another encoding.
+- `INSERT` and names have control characters as escapes too, because terminals
+  act on them.
+- The panel recommends `psql -f`: a terminal can cut a long pasted line.
 - No names stand in comments, because a line break in a name could end one.
 
 ### XLSX

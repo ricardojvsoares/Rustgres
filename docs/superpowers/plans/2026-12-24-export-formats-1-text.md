@@ -97,10 +97,10 @@ When the page uses the new routes, its author removes what is marked with "The p
 - Texts with a backslash, CR or LF are written as `E'…'`, so each row is one line.
 - An `INSERT` ends after 500 rows, or before the row that would take it over 1 MB.
 - `COPY` scripts begin with `\set ON_ERROR_STOP on`. Without it, a `COPY` that fails at once makes `psql` run the rows as SQL. The newest releases skip them, but not when a script is pasted into an interactive `psql`, where the setting has no effect either.
-- **Open:** in that last case a value can still get out when `COPY` fails at once: `commit; …` runs as SQL, and a tab, a space and a text in backticks run a shell command, because `\t` is also a command of `psql`. The escapes come from the design, so they stay until that is decided.
+- In that last case nothing in a row may be a command. So `\xNN` stands for control characters, backslash, `;`, backticks, and `:` before anything but a digit, and for the first character of a row unless it is a digit. `\t` would be a command of `psql` that runs backticks. U+0080 to U+009F count as control characters, because `libedit` edits the line with them.
 - Refused, with the reason: a script without a schema or table, a name that Postgres would cut, a result without columns in TSV, Markdown or a script, only generated columns in a script, harmless formulas in another format than CSV or TSV.
 
-- [x] Tests without a database for each rule, then `export_back.rs`: a table with every type through `psql` and the import, the attempts to break out, and random names and values.
+- [x] Tests without a database for each rule, then `export_back.rs`: a table with every type through `psql` and the import, the attempts to break out, and random names and values. `nothing_breaks_out_of_a_pasted_script` types hostile scripts into an interactive `psql`.
 
 ## Task 3: rows that only the browser holds
 

@@ -259,14 +259,58 @@ fn a_copy_script_stops_when_copy_fails() {
         "BEGIN;",
         "SET LOCAL client_encoding = 'UTF8';",
         "COPY \"public\".\"t\" (\"id\", \"id_2\") FROM stdin;",
-        "-0\ta\\tb\\\\c\\r\\nd",
+        "\\x2d0\ta\\x09b\\x5cc\\x0d\\x0ad",
         "\\N\t",
-        "NaN\t\\\\.",
+        "\\x4eaN\t\\x5c.",
         "\\.",
         "COMMIT;",
         "",
     ];
     assert_eq!(text, expected.join("\n"));
+}
+
+/// `psql` reads the rows as commands when `COPY` fails in a terminal.
+#[test]
+fn no_row_of_a_copy_is_a_command() {
+    let row = |values: &[Option<&str>]| {
+        let list = columns(&vec![("a", "text"); values.len()]);
+        let choices = into(Format::Copy, "s", "t");
+        let script = write(&choices, &list, &Styles::default(), &[values]);
+        script.lines().nth(4).unwrap().to_owned()
+    };
+    for (value, written) in [
+        ("1;2`3`", r"1\x3b2\x603\x60"),
+        ("1\u{1}2\u{8}\u{b}\u{c}\u{1b}\u{7f}3", r"1\x012\x08\x0b\x0c\x1b\x7f3"),
+        // Times stay, and names of variables do not.
+        ("10:30:00 :a :'b' ::", r"10:30:00 \x3aa \x3a'b' \x3a\x3a"),
+        // Only a digit cannot begin a statement.
+        ("drop table t", r"\x64rop table t"),
+        ("(select 1)", r"\x28select 1)"),
+        (" x", r"\x20x"),
+        ("\\x", r"\x5cx"),
+        ("é", "é"),
+        ("\u{85}\u{a0}", "\\xc2\\x85\u{a0}"),
+        ("", ""),
+    ] {
+        assert_eq!(row(&[Some(value)]), written);
+    }
+    assert_eq!(row(&[Some(""), Some(""), Some("a"), Some("b")]), "\t\t\\x61\tb");
+    assert_eq!(row(&[None, Some("a")]), "\\N\ta");
+}
+
+#[test]
+fn control_characters_are_escaped_in_an_insert_and_in_names() {
+    let script = write(
+        &into(Format::Insert, "a\u{1a}\"\\", "t\n\u{88}"),
+        &columns(&[("\r", "text"), ("a\\", "text")]),
+        &Styles::default(),
+        &[&[Some("\t\u{1a}'\\\u{88}"), Some("é\u{a0}")]],
+    );
+    let expected = [
+        r#"INSERT INTO U&"a\001a""\\".U&"t\000a\0088" (U&"\000d", "a\") VALUES"#,
+        "(E'\\t\\u001a''\\\\\\u0088', 'é\u{a0}');",
+    ];
+    assert_eq!(script.lines().skip(2).take(2).collect::<Vec<_>>(), expected);
 }
 
 #[test]

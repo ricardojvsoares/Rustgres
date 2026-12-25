@@ -7,7 +7,7 @@ use common::{
     app::{App, Response, connected},
     both,
     importing::{begin, request, texts},
-    psql::psql,
+    psql::{psql, typed},
 };
 use serde_json::{Value, json};
 use tokio_postgres::Client;
@@ -203,8 +203,7 @@ async fn every_type_is_read_back() {
                 let script =
                     export(&app, "table", &read, json!({ "format": format, "table": table })).await;
                 for how in ["-f {}", "-v ON_ERROR_STOP=1 < {}", "-c '\\i {}'"] {
-                    let how = how.replace('\'', "''");
-                    assert_eq!(psql(&db, &script, &how).await, (0, String::new()), "{format}");
+                    assert_eq!(psql(&db, &script, how).await, (0, String::new()), "{format}");
                     same(&client, "source", "target", format).await;
                     client.batch_execute("truncate target").await.unwrap();
                 }
@@ -391,6 +390,211 @@ async fn nothing_breaks_out_of_a_script() {
             assert_eq!(rows.len(), 9);
             assert!(rows.iter().all(|row| row.get::<_, &str>(1) == attack));
         }
+    })
+    .await;
+}
+
+/// Rows that try to run something in a `psql` that takes them for commands. PWNED becomes the name of
+/// a table or a file that shows it.
+fn attacks_at_a_terminal() -> Vec<Vec<Vec<String>>> {
+    const TABLE: &str = "create table PWNED(); --";
+    const SHELL: &str = "`touch /tmp/PWNED`";
+    let mut values = vec![
+        format!("commit; {TABLE}"),
+        format!("; rollback; {TABLE}"),
+        "create table PWNED as select 1 as a --".into(),
+        "create table PWNED as select 1 as".into(),
+        "(select 1) union select 2; create table PWNED()".into(),
+        "/* */ create table PWNED as select 1 as a --".into(),
+        " create table PWNED as select 1 as a --".into(),
+        format!("x {SHELL}"),
+        // The last error of `psql` names the table or a column.
+        ":LAST_ERROR_MESSAGE".into(),
+        "{:'LAST_ERROR_MESSAGE'}".into(),
+    ];
+    let commands = [
+        "", "!", "! ", "g", "gexec", "gx ", "gset", "i", "o", "copy", "if", "elif", "else",
+        "endif", "e", "echo", "qecho", "set x", "setenv x", "w", "watch", "c", "connect", "r", "p",
+        "t", "x", "f", "b", "n", "a", "d", "s", "z", ";", ":", ".", "\\", "N",
+    ];
+    for command in commands {
+        values.push(format!("\\{command} {SHELL}"));
+        values.push(format!("\\{command}{SHELL}"));
+        values.push(format!("\\\\{command} {SHELL}"));
+    }
+    values.extend(["\\! touch /tmp/PWNED".into(), "\\copy (select 1) to /tmp/PWNED".into()]);
+    values.extend(["\\o /tmp/PWNED".into(), format!("\\; {TABLE}"), format!("\\;; {TABLE}")]);
+    // A terminal acts on these by itself: it ends or stops the program, or edits the line.
+    for control in ('\u{1}'..'\u{20}').chain('\u{7f}'..'\u{a1}').chain(['â', 'è', 'ÿ']) {
+        values.push(format!("{control} {SHELL}"));
+        values.push(format!("{control}{control}\\! touch /tmp/PWNED"));
+        values.push(format!("{control}commit; {TABLE}"));
+        // It can edit what stands before it, such as an escape.
+        values.push(format!(";{control}! touch /tmp/PWNED"));
+        values.push(format!("\\{control}\\{control}! touch /tmp/PWNED"));
+    }
+    let mut attacks: Vec<Vec<Vec<String>>> = Vec::new();
+    for (number, value) in values.into_iter().enumerate() {
+        // As the only value, after a number, and after an empty one. The first ones in each way, and
+        // the others in turn, because every row takes a `psql` of its own.
+        let ways =
+            [vec![value.clone()], vec!["1".into(), value.clone()], vec![String::new(), value]];
+        match number {
+            0..10 => attacks.extend(ways.map(|row| vec![row])),
+            _ => attacks.push(vec![ways[(number + number / 3) % 3].clone()]),
+        }
+    }
+    for quote in ["'", "\"", "$$", "$a$", "/*", "--", "(", "e'", "U&\""] {
+        let open = || vec!["1".to_owned(), quote.to_owned()];
+        let row = |text: &str| vec!["1".to_owned(), text.to_owned()];
+        let table = format!("; commit; {TABLE}");
+        attacks.push(vec![open(), row(&table), open(), row(&table)]);
+        attacks.push(vec![open(), open(), open(), row(&table)]);
+        attacks.push(vec![
+            open(),
+            row("\\! touch /tmp/PWNED"),
+            open(),
+            row(&format!("\\g {SHELL}")),
+        ]);
+        attacks
+            .push(vec![vec![quote.into()], vec![format!("create table PWNED as select {quote}")]]);
+    }
+    // Tabs complete words, and may ask something, which takes the next character as the answer.
+    let asked = ["1", "select * from ", "", "\\! touch /tmp/PWNED"].map(String::from);
+    attacks.push(vec![asked.to_vec()]);
+    attacks
+}
+
+/// This is how people paste a script. When its first statement fails, `psql` reads what follows as
+/// commands, and `ON_ERROR_STOP` means nothing there.
+#[tokio::test]
+async fn nothing_breaks_out_of_a_pasted_script() {
+    both(|db| async move {
+        let client = db.client().await;
+        // Where this exists, a backslash is special in every text.
+        let old =
+            format!("alter database {} set standard_conforming_strings = off", db.config.database);
+        let _ = client.batch_execute(&old).await;
+        let app = App::new().login().await;
+        let mut scripts = Vec::new();
+        for (number, rows) in attacks_at_a_terminal().into_iter().enumerate() {
+            for format in ["copy", "insert"] {
+                let mark = format!("pwned_{}_{format}_{number}", db.config.database);
+                let rows: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|row| row.iter().map(|text| text.replace("PWNED", &mark)).collect())
+                    .collect();
+                // The same attack in the names, of which `psql` keeps the last one in a variable.
+                let name = |text: &str| match text {
+                    "" => "c".to_owned(),
+                    text => text.chars().take(60).collect(),
+                };
+                let columns: Vec<Value> = rows[0]
+                    .iter()
+                    .map(|text| json!({ "name": name(text), "typeName": "text" }))
+                    .collect();
+                let table = match number % 2 {
+                    0 => format!("x\"; rollback; create table p{number}{format}(); --"),
+                    _ => format!("x{}", rows[0].concat()),
+                };
+                let body = json!({
+                    "format": format, "name": "x", "columns": columns, "rows": rows,
+                    "table": { "schema": "public", "name": name(&table) },
+                });
+                let script = app.post("/api/export", body).await.ok().body;
+                let script = String::from_utf8(script).unwrap();
+                // Whole, and from `COPY` on, which leaves out what protects it. The person then
+                // types on.
+                let part = script.find("COPY").map(|start| &script[start..]);
+                for script in [Some(&script[..]), part].into_iter().flatten() {
+                    scripts.push(format!("{script}select 1;\nrollback;\nselect 2;\n").into_bytes());
+                }
+            }
+        }
+        let parts: Vec<_> = scripts.chunks(200).map(|part| typed(&db, part)).collect();
+        for shown in futures_util::future::join_all(parts).await.concat() {
+            assert!(shown.contains("ERROR: "), "{shown}");
+        }
+        let out = texts(
+            &client,
+            &format!(
+                "select relname::text from pg_class where relname ~ '^(pwned_|p[0-9]+)'
+                 union all select name from pg_ls_dir('/tmp') name
+                 where name like 'pwned_{}%' order by 1",
+                db.config.database
+            ),
+        )
+        .await;
+        assert_eq!(out, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// Typed at a terminal, a script with every character still writes what it should.
+#[tokio::test]
+async fn a_pasted_script_is_read_back() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table source(id int, a text, b text)").await.unwrap();
+        // Digits after a character must not become a part of it.
+        let fill = "insert into source select n, chr(n) || 'ab12' || chr(n), chr(n)
+                    from generate_series(1, 300) n";
+        client.batch_execute(fill).await.unwrap();
+        for text in ["\\.", "\\N", "", "\\x41", "a:1 ::b", "é;\u{85}"] {
+            let insert = "insert into source values (null, $1, $1), (1000, '', $1)";
+            client.execute(insert, &[&text]).await.unwrap();
+        }
+        client.batch_execute("create table target(like source)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        // Each order puts other values at the start of the rows.
+        for list in ["id, a, b", "b, a, id", "a, id, b"] {
+            let sql = format!("select {list} from source");
+            let read = run(&app, &id, "t", &sql).await.ok();
+            for format in ["insert", "copy"] {
+                let table = json!({ "schema": "public", "name": "target" });
+                let choices = json!({ "format": format, "table": table });
+                let script = export(&app, "t", &read, choices).await;
+                let text = std::str::from_utf8(&script).unwrap();
+                assert!(!text.contains(|c: char| c.is_control() && !"\t\n".contains(c)));
+                let shown = typed(&db, &[script]).await.concat();
+                let differs = "(select * from source except all select * from target)
+                    union all (select * from target except all select * from source)";
+                assert_eq!(
+                    texts(&client, differs).await,
+                    Vec::<String>::new(),
+                    "{format} {list}: {shown}"
+                );
+                client.batch_execute("truncate target").await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+/// The escapes of `COPY` are bytes in the encoding of the database.
+#[tokio::test]
+async fn a_script_is_never_misread_in_another_encoding() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let read = run(&app, &id, "t", "select 'é' as a union all select e'x\\u0085y'").await.ok();
+        let client = db.client().await;
+        let name = format!("{}_latin", db.config.database);
+        let create =
+            format!("create database {name} encoding 'LATIN1' locale 'C' template template0");
+        client.batch_execute(&create).await.unwrap();
+        let table = json!({ "schema": "public", "name": "t" });
+        let create = format!("-d {name} -c \"create table t(a text)\"");
+        assert_eq!(psql(&db, b"", &create).await.0, 0);
+        let length = format!("-d {name} -At -c \"select count(*), sum(length(a)) from t\"");
+        for (format, code, rows) in [("copy", 3, "0|\n"), ("insert", 0, "2|4\n")] {
+            let script =
+                export(&app, "t", &read, json!({ "format": format, "table": table })).await;
+            let (found, said) = psql(&db, &script, &format!("-d {name} -f {{}}")).await;
+            assert_eq!(found, code, "{said}");
+            assert_eq!(said.contains("These rows need a database in UTF8"), format == "copy");
+            assert_eq!(psql(&db, b"", &length).await, (0, rows.into()));
+        }
+        client.batch_execute(&format!("drop database {name}")).await.unwrap();
     })
     .await;
 }
