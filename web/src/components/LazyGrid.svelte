@@ -24,7 +24,7 @@
 </script>
 
 <script lang="ts">
-  import type { ComponentProps } from "svelte";
+  import { untrack, type ComponentProps } from "svelte";
   import { errorText } from "../lib/api";
   import { restoreCursor } from "../lib/dialog";
   import { load } from "../lib/load";
@@ -38,7 +38,11 @@
 
   /** Where the focus was when the rows came. */
   const before = document.activeElement as HTMLElement | null;
-  // "Try again" takes the focus and goes away with it.
+  /** "Try again" goes away when it is pressed. When it is back, so is the focus. */
+  function keepFocus(button: HTMLButtonElement) {
+    if (untrack(() => attempt) && document.activeElement === document.body) button.focus();
+  }
+  // When the grid came instead, the focus goes back to where it was before.
   $effect(() => {
     if (!Grid || !attempt || document.activeElement !== document.body) return;
     before?.focus();
@@ -55,7 +59,7 @@
       <p class="muted">Loading…</p>
     {:catch error}
       <Failure {tab} text={errorText(error)} />
-      <button onclick={() => attempt++}>Try again</button>
+      <button {@attach keepFocus} onclick={() => attempt++}>Try again</button>
     {/await}
   </div>
 {/if}
