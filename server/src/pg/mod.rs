@@ -5,6 +5,7 @@ pub mod diagram;
 pub mod edit;
 pub mod event;
 pub mod export;
+pub mod exports;
 pub mod import;
 pub mod imports;
 pub mod refine;

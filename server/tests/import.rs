@@ -5,8 +5,8 @@ use rustgres::{
         detect::{Detector, Kind},
     },
     pg::{
-        event::ColumnInfo,
-        export::{Encoder, Format as Export},
+        event::{ColumnInfo, Styles},
+        export::{Choices, Encoder, Format as Export},
     },
 };
 use serde_json::json;
@@ -758,7 +758,12 @@ fn types_have_the_names_of_postgres() {
 #[test]
 fn an_export_is_read_back_unchanged() {
     let columns: Vec<ColumnInfo> = [("id", "int8"), ("a, \"b\"", "text"), ("note", "text")]
-        .map(|(name, type_name)| ColumnInfo { name: name.into(), type_name: type_name.into() })
+        .map(|(name, type_name)| ColumnInfo {
+            name: name.into(),
+            type_name: type_name.into(),
+            fill: None,
+            depends: None,
+        })
         .into();
     let rows = [
         [Some("9223372036854775807"), Some(""), None],
@@ -766,14 +771,21 @@ fn an_export_is_read_back_unchanged() {
         [None, Some("\"quoted\", \\ and ; \t é 🦀"), Some("NULL")],
     ];
     let export = |format, columns: &[ColumnInfo], rows: &[&[Option<&str>]]| {
-        let mut encoder = Encoder::new(format, columns);
+        let choices = Choices { format, table: None, harmless_formulas: false };
+        let mut encoder = Encoder::new(&choices, columns, &Styles::default()).unwrap();
         let mut file = encoder.head();
         rows.iter().for_each(|row| file.extend(encoder.row(row)));
         file.extend(encoder.tail());
         String::from_utf8(file).unwrap()
     };
     let slices: Vec<&[Option<&str>]> = rows.iter().map(|row| &row[..]).collect();
-    for (from, to) in [(Export::Csv, csv()), (Export::Json, Format::Json)] {
+    let tsv = Format::Csv(Csv { delimiter: '\t', ..Csv::default() });
+    for (from, to) in [
+        (Export::Csv, csv()),
+        (Export::Tsv, tsv),
+        (Export::Json, Format::Json),
+        (Export::Jsonl, Format::Jsonl),
+    ] {
         let (names, read) = read_all(&to, &export(from, &columns, &slices));
         assert_eq!(names, ["id", "a, \"b\"", "note"]);
         let read: Vec<Vec<Option<String>>> = read

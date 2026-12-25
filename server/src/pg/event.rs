@@ -2,6 +2,7 @@
 
 use super::catalog::TableMeta;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio_postgres::{
     error::{ErrorPosition, SqlState},
     types::{Kind, Type},
@@ -39,6 +40,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
         columns: Vec<ColumnInfo>,
+        #[serde(skip_serializing_if = "Styles::is_usual")]
+        styles: Styles,
     },
     /// Sent as a bare array.
     #[serde(skip)]
@@ -77,20 +80,194 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
     pub type_name: String,
+    /// Known only in a table tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
+    /// Why another session could misread its values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends: Option<Depends>,
+}
+
+/// What the session that reads a value decides about its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Depends {
+    /// Its `extra_float_digits` rounds floats.
+    Floats,
+    /// Its `search_path` leaves out the schema of an object.
+    Names,
+    /// Its `lc_monetary` chooses the currency and the separators.
+    Money,
+}
+
+/// What gives a column of a table its value when a new row has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Fill {
+    /// An expression. The column takes no other value.
+    Generated,
+    /// A sequence. An `INSERT` must insist on another value.
+    Identity,
+    /// A sequence, unless there is a value.
+    Sequence,
+}
+
+/// How a session writes dates and intervals, where not every Postgres would read them the same.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Styles {
+    /// Its `DateStyle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// Its `IntervalStyle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+}
+
+impl Styles {
+    pub fn new(date: &str, interval: &str) -> Styles {
+        // Dates in the style ISO are read the same, whatever the order of day and month.
+        Styles {
+            date: (!date.starts_with("ISO")).then(|| date.to_owned()),
+            interval: (interval != "postgres").then(|| interval.to_owned()),
+        }
+    }
+
+    pub fn is_usual(&self) -> bool {
+        *self == Styles::default()
+    }
+
+    /// Whoever runs a script has a style of their own, and would read 01/02/2026 as another day.
+    /// The rows are often read already, so only the user can have them written in another style.
+    pub fn fit_a_script(&self) -> Result<(), String> {
+        let change = match (&self.date, &self.interval) {
+            (None, None) => return Ok(()),
+            (Some(_), None) => "SET DateStyle = 'ISO';",
+            (None, Some(_)) => "SET IntervalStyle = 'postgres';",
+            (Some(_), Some(_)) => "SET DateStyle = 'ISO'; SET IntervalStyle = 'postgres';",
+        };
+        Err(format!(
+            "Another Postgres could misread the dates or intervals of this result, because of the \
+             DateStyle or IntervalStyle of its tab. Run {change} in a query tab, read the rows \
+             there again, and export them then."
+        ))
+    }
 }
 
 impl ColumnInfo {
-    pub fn new(name: &str, type_: &Type) -> Self {
+    pub fn new(name: &str, type_: &Type, parts: &TypeParts) -> Self {
         let type_name = match type_.kind() {
             Kind::Array(element) => format!("{}[]", element.name()),
             _ => type_.name().to_owned(),
         };
-        ColumnInfo { name: name.to_owned(), type_name }
+        let depends =
+            [Depends::Money, Depends::Names].into_iter().find(|on| on.is_in(type_, parts));
+        ColumnInfo { name: name.to_owned(), type_name, fill: None, depends }
+    }
+
+    /// Whoever runs a script has settings of their own. The rows are often read already, so only
+    /// the user can have them written in another way.
+    pub fn fit_a_script(&self) -> Result<(), String> {
+        let Some(depends) = self.depends else { return Ok(()) };
+        // Only the type itself and an array of it can be cast.
+        let (one, array) = match self.type_name.strip_suffix("[]") {
+            Some(one) => (one, "[]"),
+            None => (self.type_name.as_str(), ""),
+        };
+        let can_be_cast = one == "money" || NAMES.contains(&one);
+        let holds = match depends {
+            Depends::Floats => {
+                "numbers that Postgres has rounded, because extra_float_digits is below 1 in its tab"
+            }
+            Depends::Names => "names of objects, such as regclass, which can lack their schema",
+            Depends::Money => "money, which another Postgres could read as another amount",
+        };
+        let change = match depends {
+            Depends::Floats => {
+                "Run SET extra_float_digits = 1; in a query tab, and stay in that tab".into()
+            }
+            _ if !can_be_cast => {
+                "Select its parts one by one and cast them, or leave the column out".into()
+            }
+            Depends::Names => format!("Cast it in the query to ::oid{array} for the same database"),
+            // `COPY` into a column of money can misread a plain number too.
+            Depends::Money => format!(
+                "Cast it in the query to ::numeric{array}, and give the target column the type \
+                 numeric{array} too"
+            ),
+        };
+        let name = &self.name;
+        Err(format!(
+            "The column \"{name}\" has {holds}. {change}. Then read the rows again, and export them."
+        ))
+    }
+}
+
+/// What the types consist of that the client library cannot explain, by their ids.
+pub type TypeParts = HashMap<u32, Vec<Type>>;
+
+/// Adds the ids of the types in `type_` that the client library cannot explain.
+pub fn unexplained(type_: &Type, ids: &mut Vec<u32>) {
+    match type_.kind() {
+        Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
+            unexplained(of, ids);
+        }
+        Kind::Composite(fields) => fields.iter().for_each(|f| unexplained(f.type_(), ids)),
+        // Those of Postgres itself are known.
+        Kind::Simple if Type::from_oid(type_.oid()).is_none() => ids.push(type_.oid()),
+        _ => {}
+    }
+}
+
+/// The types that name an object in a schema.
+const NAMES: [&str; 9] = [
+    "regclass",
+    "regtype",
+    "regproc",
+    "regprocedure",
+    "regoper",
+    "regoperator",
+    "regcollation",
+    "regconfig",
+    "regdictionary",
+];
+
+impl Depends {
+    /// Looks into arrays, ranges, domains and composite types. It cannot look into a `record`, nor
+    /// into a type of an extension.
+    pub fn is_in(self, type_: &Type, parts: &TypeParts) -> bool {
+        let is_known = Type::from_oid(type_.oid()).is_some();
+        let own = match self {
+            Depends::Floats => matches!(
+                *type_,
+                Type::FLOAT4
+                    | Type::FLOAT8
+                    | Type::POINT
+                    | Type::LSEG
+                    | Type::PATH
+                    | Type::BOX
+                    | Type::POLYGON
+                    | Type::LINE
+                    | Type::CIRCLE
+            ),
+            // `regrole` and `regnamespace` have no schema.
+            Depends::Names => is_known && NAMES.contains(&type_.name()),
+            Depends::Money => *type_ == Type::MONEY,
+        };
+        own || match type_.kind() {
+            Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
+                self.is_in(of, parts)
+            }
+            Kind::Composite(fields) => fields.iter().any(|field| self.is_in(field.type_(), parts)),
+            Kind::Simple if !is_known => {
+                parts.get(&type_.oid()).is_some_and(|of| of.iter().any(|t| self.is_in(t, parts)))
+            }
+            _ => false,
+        }
     }
 }
 

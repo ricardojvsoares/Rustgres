@@ -47,6 +47,7 @@ fn registry(cursor_ms: u64, session_ms: u64) -> Registry {
     Registry::new(Limits {
         cursor_idle: Duration::from_millis(cursor_ms),
         session_idle: Duration::from_millis(session_ms),
+        ..Limits::default()
     })
 }
 

@@ -7,7 +7,16 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use rustgres::{AppState, config::Config, http::router, pg::imports::Imports, store::Store};
+use rustgres::{
+    AppState,
+    config::Config,
+    http::router,
+    pg::{
+        imports::Imports,
+        registry::{Limits, Registry},
+    },
+    store::Store,
+};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -77,6 +86,12 @@ impl App {
     /// An app that undoes idle imports sooner than usual.
     pub fn with_import_limit(idle: Duration) -> App {
         App::build(|_| {}, |state| state.imports = Arc::new(Imports::new(idle)))
+    }
+
+    /// An app that waits only so long for the download of an export.
+    pub fn with_export_limit(begin: Duration) -> App {
+        let limits = Limits { export_begin: begin, ..Limits::default() };
+        App::build(|_| {}, |state| state.sessions = Arc::new(Registry::new(limits)))
     }
 
     fn build(change: impl FnOnce(&mut Config), adjust: impl FnOnce(&mut AppState)) -> App {

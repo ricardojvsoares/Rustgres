@@ -258,6 +258,8 @@ it: `sudo chown 10001:10001 <folder>`.
   reach it from elsewhere, put an HTTPS proxy in front of it and set
   `RUSTGRES_SECURE_COOKIE=true`. If logging in then fails with "Requests from
   other sites are not allowed", make the proxy pass on the `Host` header.
+  With nginx, also set `proxy_http_version 1.1`. Most versions use HTTP/1.0
+  otherwise, where an export that fails midway looks like a whole file.
 - **The generated key is stored beside what it protects.** Saved database
   passwords are encrypted, but anyone who copies the whole volume can decrypt
   them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the

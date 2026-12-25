@@ -5,15 +5,18 @@
 use super::{
     connect::{Canceller, ConnConfig, Connected},
     edit::ApplyFail,
-    event::{Cell, ColumnInfo, End, Event, FailKind, LONG_VALUES, PgFail, Tx, char_position},
-    export::{Encoder, Format},
+    event::{
+        Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
+        TypeParts, char_position, unexplained,
+    },
+    export::Encoder,
+    exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
     refine::Refinement,
 };
 use crate::sql::{self, Kind, Statement};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
-    collections::HashMap,
     future::pending,
     pin::pin,
     sync::{
@@ -24,7 +27,7 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use tokio_postgres::{
-    Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
+    Client, Column, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
     types::Type,
 };
 
@@ -38,13 +41,35 @@ const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
+/// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
+const CANCEL_ARRIVES: Duration = Duration::from_millis(100);
 const CURSOR: &str = "rustgres_c";
+const DOWNLOAD_STOPPED: &str = "The download was stopped.";
 /// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
 const REFINE: &str = "rustgres_r";
 
 /// Volatile functions that change nothing. Their rows can be worked out as they are needed.
 const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
     timeofday,pg_sleep,pg_sleep_for,pg_sleep_until}'";
+
+/// All types that a type consists of. Before Postgres 14 there is no `rngmultitypid`, and a query
+/// that names it would fail the user's transaction.
+const PARTS: &str = "WITH RECURSIVE part(id) AS (
+    SELECT $1::pg_catalog.oid
+    UNION
+    SELECT next.id FROM part CROSS JOIN LATERAL (
+        SELECT typelem FROM pg_catalog.pg_type WHERE oid = part.id AND typelem <> 0
+        UNION ALL
+        SELECT typbasetype FROM pg_catalog.pg_type WHERE oid = part.id AND typbasetype <> 0
+        UNION ALL
+        SELECT atttypid FROM pg_catalog.pg_type t
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = t.typrelid
+            WHERE t.oid = part.id AND attnum > 0 AND NOT attisdropped
+        UNION ALL
+        SELECT rngsubtype FROM pg_catalog.pg_range r WHERE rngtypid = part.id
+            OR pg_catalog.to_jsonb(r) ->> 'rngmultitypid' = part.id::text
+    ) next(id)
+) SELECT id FROM part";
 
 /// `DEALLOCATE ALL`, sparing the statements the client library prepared for itself.
 const DEALLOCATE_ALL: &str = "DO $$ DECLARE s text; BEGIN
@@ -85,11 +110,13 @@ impl Default for Options {
 enum Stopped {
     ByUser,
     AfterMs(u64),
+    /// The browser does not wait for the file any more.
+    HungUp,
 }
 
 type Out = mpsc::Sender<Event>;
 /// Parts of an exported file.
-pub type Parts = mpsc::Sender<std::io::Result<Vec<u8>>>;
+pub type Parts = mpsc::Sender<Vec<u8>>;
 
 /// Why work stopped early.
 enum Stop {
@@ -108,11 +135,15 @@ pub struct Session {
     client: Client,
     canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
+    styles: Arc<SyncMutex<Styles>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
     /// Tells a cancel from a timeout, which Postgres reports alike.
     stopped: watch::Sender<Option<Stopped>>,
-    /// Exports that are running, or whose end nobody has asked for.
+    /// Held while a cancel is on its way to Postgres.
+    cancelling: Mutex<()>,
+    /// Whether Postgres has done what an export asked for, so that there is nothing to stop.
+    postgres_done: AtomicBool,
     exports: Exports,
     state: Mutex<State>,
 }
@@ -122,6 +153,10 @@ struct State {
     notices: mpsc::Receiver<Event>,
     /// How many of the last columns the running query adds for Rustgres's own use.
     hidden: usize,
+    /// What fills its other columns, in their order. Empty when that is not known.
+    fills: Vec<Option<Fill>>,
+    /// Asked for once, as the client library does with the types that it can explain.
+    parts: TypeParts,
     options: Options,
 }
 
@@ -141,6 +176,8 @@ struct Cursor {
     holder: Holder,
     /// What an export contains. Rows may have further columns, which it leaves out.
     columns: Vec<ColumnInfo>,
+    /// Which of its columns have floats.
+    floats: Vec<bool>,
 }
 
 /// What keeps a cursor open.
@@ -154,30 +191,26 @@ enum Holder {
     Complete,
 }
 
-/// How an export ended.
-#[derive(Debug, Clone, Serialize)]
-pub struct Exported {
-    pub rows: u64,
-    pub error: Option<String>,
-}
-
-type Exports = SyncMutex<HashMap<String, watch::Sender<Option<Exported>>>>;
-
 impl Session {
     pub async fn open(config: &ConnConfig) -> Result<Session, PgFail> {
-        let Connected { client, canceller, notices, lost } = config.connect().await?;
+        let Connected { client, canceller, notices, lost, styles } = config.connect().await?;
         Ok(Session {
             client,
             canceller,
             lost,
+            styles,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
-            exports: Exports::default(),
+            cancelling: Mutex::default(),
+            postgres_done: AtomicBool::new(false),
+            exports: Exports::new(BEGIN_WITHIN),
             state: Mutex::new(State {
                 cursor: None,
                 notices,
                 hidden: 0,
+                fills: Vec::new(),
+                parts: TypeParts::default(),
                 options: Options::default(),
             }),
         })
@@ -192,6 +225,11 @@ impl Session {
         self.reopened.store(reopened, Ordering::Relaxed);
     }
 
+    /// Sets how long a download has to begin.
+    pub fn begin_exports_within(&mut self, limit: Duration) {
+        self.exports = Exports::new(limit);
+    }
+
     /// Why the connection ended, if that ended a transaction and nobody has been told.
     pub fn lost_transaction(&self) -> Option<PgFail> {
         let tx = *self.tx.lock().unwrap_or_else(PoisonError::into_inner);
@@ -201,6 +239,10 @@ impl Session {
         let reason = self.lost.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let unknown = || PgFail::new(FailKind::Connection, "The connection was lost.");
         Some(PgFail { kind: FailKind::Connection, ..reason.unwrap_or_else(unknown) })
+    }
+
+    fn styles(&self) -> Styles {
+        self.styles.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -220,15 +262,24 @@ impl Session {
 
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, options: Options, out: Out) {
-        self.run_all(&sql::split(script), 0, options, out).await;
+        let state = &mut *self.start().await;
+        self.work(state, &sql::split(script), options, &out).await;
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
     /// Runs one query as it is. Text that holds several statements is refused, not split.
-    /// The last `hidden` columns are for Rustgres's own use, so exports leave them out.
-    pub async fn browse(&self, query: String, hidden: usize, out: Out) {
+    /// The last `hidden` columns are for Rustgres's own use, so exports leave them out. `fills`
+    /// tells what fills the others.
+    pub async fn browse(&self, query: String, hidden: usize, fills: Vec<Option<Fill>>, out: Out) {
         let end = query.encode_utf16().count();
         let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
-        self.run_all(&[statement], hidden, Options::default(), out).await;
+        let state = &mut *self.start().await;
+        state.hidden = hidden;
+        state.fills = fills;
+        self.work(state, &[statement], Options::default(), &out).await;
+        state.hidden = 0;
+        state.fills.clear();
+        let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
 
     /// Runs one query again, sorted and filtered. Refuses anything that may change data.
@@ -256,7 +307,7 @@ impl Session {
         if guard && self.exec(&format!("SAVEPOINT {REFINE}")).await.is_err() {
             self.set_tx(Tx::Failed);
         }
-        self.work(state, &[query], 0, options, out).await;
+        self.work(state, &[query], options, out).await;
         if !guard || self.is_lost() {
             return;
         }
@@ -313,21 +364,7 @@ impl Session {
         Ok(query)
     }
 
-    async fn run_all(&self, statements: &[Statement], hidden: usize, options: Options, out: Out) {
-        let state = &mut *self.start().await;
-        self.work(state, statements, hidden, options, &out).await;
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
-    }
-
-    async fn work(
-        &self,
-        state: &mut State,
-        statements: &[Statement],
-        hidden: usize,
-        options: Options,
-        out: &Out,
-    ) {
-        state.hidden = hidden;
+    async fn work(&self, state: &mut State, statements: &[Statement], options: Options, out: &Out) {
         state.options = options;
         if self.reopened.swap(false, Ordering::Relaxed) {
             let message = "The connection had closed and was reopened. Temporary tables and \
@@ -358,6 +395,7 @@ impl Session {
     async fn start(&self) -> MutexGuard<'_, State> {
         let state = self.state.lock().await;
         self.set_stopped(None);
+        self.postgres_done.store(false, Ordering::SeqCst);
         state
     }
 
@@ -408,7 +446,7 @@ impl Session {
         // A request that arrives between two steps of the work has no effect, so repeat it.
         loop {
             let ask = async {
-                let _ = self.canceller.cancel().await;
+                let _ = self.ask_to_stop().await;
                 tokio::time::sleep(CANCEL_AGAIN).await;
             };
             tokio::select! {
@@ -529,8 +567,12 @@ impl Session {
             self.exec(&guard).await.map_err(|e| self.fail(e))?;
         }
 
-        // Both requests are sent at once, so the second costs no further round trip.
-        let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, use_cursor));
+        // The requests are sent at once, so that they cost one round trip.
+        let (rounded, prepared, plan) = tokio::join!(
+            self.rounds_floats(),
+            self.client.prepare(text),
+            self.plan(text, use_cursor)
+        );
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
@@ -547,8 +589,21 @@ impl Session {
             }
             return Err(rejected("Query parameters such as $1 are not supported.").into());
         }
-        let columns: Vec<ColumnInfo> =
-            prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
+        if let Err(e) = self.learn_parts(state, prepared.columns()).await {
+            return Err(self.failed_statement(use_cursor && owns_tx, e).await.into());
+        }
+        let parts = &state.parts;
+        let mut columns: Vec<ColumnInfo> = prepared
+            .columns()
+            .iter()
+            .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
+            .collect();
+        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+            column.fill = *fill;
+        }
+        let floats: Vec<bool> =
+            prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
+        tell_rounded(&mut columns, &floats, rounded);
 
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
@@ -587,8 +642,13 @@ impl Session {
                 (Holder::User, Some(all))
             }
         };
-        state.cursor =
-            Some(Cursor { result_id, last_used: Instant::now(), holder, columns: exported });
+        state.cursor = Some(Cursor {
+            result_id,
+            last_used: Instant::now(),
+            holder,
+            columns: exported,
+            floats,
+        });
         if let Some(run_all) = run_all {
             let result = tokio::select! {
                 result = self.exec(&run_all) => result,
@@ -599,7 +659,8 @@ impl Session {
                 return Err(self.failed_fetch(state, self.fail(e)).await.into());
             }
         }
-        send(out, Event::Columns { index, result_id, limit, columns }).await?;
+        let styles = self.styles();
+        send(out, Event::Columns { index, result_id, limit, columns, styles }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
             Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
@@ -617,6 +678,33 @@ impl Session {
             self.close_cursor(state).await?;
         }
         Ok((page.rows, end))
+    }
+
+    /// Asks what the types consist of that the client library cannot explain, such as a multirange
+    /// of the user. Most results have none, and then this asks nothing.
+    async fn learn_parts(
+        &self,
+        state: &mut State,
+        columns: &[Column],
+    ) -> Result<(), tokio_postgres::Error> {
+        let mut ids = Vec::new();
+        columns.iter().for_each(|column| unexplained(column.type_(), &mut ids));
+        ids.retain(|id| !state.parts.contains_key(id));
+        for id in ids {
+            let rows = self.client.query_typed(PARTS, &[(&id, Type::OID)]).await?;
+            let types = rows.iter().filter_map(|row| Type::from_oid(row.try_get(0).ok()?));
+            state.parts.insert(id, types.collect());
+        }
+        Ok(())
+    }
+
+    /// Whether the session sends floats with fewer digits than they have. Postgres does not report
+    /// a change of this by itself.
+    async fn rounds_floats(&self) -> bool {
+        // It fails only in a failed transaction, where nothing can be read either.
+        let rows = self.client.query_typed("SHOW extra_float_digits", &[]).await;
+        let digits = rows.ok().and_then(|rows| rows.first()?.try_get::<_, String>(0).ok());
+        digits.and_then(|digits| digits.parse::<i32>().ok()).is_some_and(|digits| digits < 1)
     }
 
     /// The query's plan. It names every function, also those inside views.
@@ -749,9 +837,10 @@ impl Session {
                 Some(Err(e)) => return Err(self.fail(e).into()),
                 Some(Ok(SimpleQueryMessage::RowDescription(_))) => {
                     if let Some((index, columns)) = columns {
-                        let columns = columns.to_vec();
-                        send(out, Event::Columns { index, result_id: None, limit: None, columns })
-                            .await?;
+                        let (columns, styles) = (columns.to_vec(), self.styles());
+                        let event =
+                            Event::Columns { index, result_id: None, limit: None, columns, styles };
+                        send(out, event).await?;
                     }
                 }
                 Some(Ok(SimpleQueryMessage::Row(row))) => {
@@ -900,85 +989,153 @@ impl Session {
         Ok(counts.last().unwrap_or(0))
     }
 
-    /// Writes a whole open result to `out`, from its first row. The result stays open.
-    ///
-    /// `Ok` is sent for each part. An error ends the file early, so that nobody takes it for whole.
-    pub async fn export(&self, result_id: u64, format: Format, key: String, out: Parts) {
+    /// Checks the user's choices and the result before a download, and returns the key for it.
+    /// The result stays open for longer than the download may take to begin.
+    pub async fn prepare_export(&self, order: Order) -> Result<String, PgFail> {
         let state = &mut *self.start().await;
-        let mut rows = 0;
-        let error = match self.write_rows(state, result_id, format, &mut rows, &out).await {
-            Ok(()) => None,
-            Err(Stop::Closed) => Some("The download was stopped.".into()),
-            Err(Stop::Fail(fail)) => {
-                let fail = self.failed_page(state, fail).await;
-                let _ = out.send(Err(std::io::Error::other(fail.message.clone()))).await;
-                Some(fail.message)
-            }
-        };
+        self.use_cursor(state, order.result_id)?;
+        // The query itself may have changed the setting.
+        if let Some(cursor) = state.cursor.as_mut().filter(|cursor| cursor.floats.contains(&true)) {
+            tell_rounded(&mut cursor.columns, &cursor.floats, self.rounds_floats().await);
+        }
+        let columns = &self.use_cursor(state, order.result_id)?.columns;
+        Encoder::new(&order.choices, columns, &self.styles()).map_err(|e| rejected(&e))?;
+        // Only Postgres knows whether the connection still works.
+        if let Err(e) = self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await {
+            return Err(self.failed_page(state, self.fail(e)).await);
+        }
         state.touch();
-        self.export_slot(key).send_replace(Some(Exported { rows, error }));
+        self.exports.add(order).map_err(|e| rejected(&e.to_string()))
     }
 
+    /// Takes a prepared export for its download.
+    pub fn begin_export(&self, key: &str) -> Result<Download, NotBegun> {
+        self.exports.begin(key)
+    }
+
+    /// The page of 0.2 sends everything with the download, and chooses the key.
+    pub fn begin_unprepared(&self, key: &str, order: Order) -> Result<Download, NotBegun> {
+        self.exports.begin_unprepared(key, order)
+    }
+
+    /// Writes a whole open result to `out`, from its first row. The result stays open.
+    ///
+    /// `out` closes at the end in any case. Only `Download::ending` tells whether the file is whole.
+    pub async fn export(&self, download: Download, out: Parts) {
+        let Download { order, ending, stops } = download;
+        let state = &mut *self.start().await;
+        let mut rows = 0;
+        // A cancel would fail the user's transaction, and a lost network is no wish to lose it.
+        let spare = state.cursor.as_ref().is_some_and(|cursor| cursor.holder == Holder::User);
+        // The user may have stopped it while it waited for its turn.
+        let ended = if out.is_closed() {
+            // Nobody waited for its turn, so there is nothing to stop.
+            Err(Stop::Closed)
+        } else if self.exports.stops() == stops {
+            let work = self.write_rows(state, &order, &mut rows, &out);
+            let hung_up = async {
+                if spare {
+                    pending::<()>().await;
+                }
+                out.closed().await;
+                Stopped::HungUp
+            };
+            self.stop_when(hung_up, work).await
+        } else {
+            Ok(false)
+        };
+        let stopped = self.stopped.borrow().is_some();
+        if stopped && !matches!(ended, Err(Stop::Fail(_))) {
+            // The export did not wait for Postgres, which must not stop the tab's next statement.
+            drop(self.cancelling.lock().await);
+            tokio::time::sleep(CANCEL_ARRIVES).await;
+        }
+        let error = match ended {
+            Ok(true) => None,
+            Ok(false) => Some("The export was cancelled.".into()),
+            Err(Stop::Closed) => Some(DOWNLOAD_STOPPED.into()),
+            Err(Stop::Fail(fail)) => Some(self.failed_page(state, fail).await.message),
+        };
+        state.touch();
+        ending.send_replace(Some(Exported { rows, error }));
+    }
+
+    /// Returns false when the user cancelled it between two statements, which harmed nothing.
     async fn write_rows(
         &self,
         state: &mut State,
-        result_id: u64,
-        format: Format,
+        order: &Order,
         rows: &mut u64,
         out: &Parts,
-    ) -> Result<(), Stop> {
-        let columns = self.use_cursor(state, result_id)?.columns.clone();
-        let send = async |part: Vec<u8>| out.send(Ok(part)).await.map_err(|_| Stop::Closed);
-        let mut encoder = Encoder::new(format, &columns);
+    ) -> Result<bool, Stop> {
+        let columns = self.use_cursor(state, order.result_id)?.columns.clone();
+        let encoder = Encoder::new(&order.choices, &columns, &self.styles());
+        let mut encoder = encoder.map_err(|message| rejected(&message))?;
         let mut part = encoder.head();
         self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
         let fetch = format!("FETCH {EXPORT_BATCH} FROM {CURSOR}");
         loop {
+            // In this order, because a cancel looks at `postgres_done` after it has said so.
+            self.postgres_done.store(false, Ordering::SeqCst);
+            if self.is_cancelled() {
+                return Ok(false);
+            }
+            if out.is_closed() {
+                return Err(Stop::Closed);
+            }
             let before = *rows;
             let stream = self.client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
             let mut stream = pin!(stream);
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    message = stream.next() => message,
-                    () = out.closed() => return Err(Stop::Closed),
-                };
-                match message {
-                    None => break,
-                    Some(Err(e)) => return Err(self.fail(e).into()),
-                    Some(Ok(SimpleQueryMessage::Row(row))) => {
+            let mut wanted = true;
+            while let Some(message) = stream.next().await {
+                // Postgres finishes a `FETCH` before it sends the first of its rows.
+                self.postgres_done.store(true, Ordering::SeqCst);
+                match message.map_err(|e| self.fail(e))? {
+                    // After a cancel, the rest is thrown away, so that the statement ends.
+                    SimpleQueryMessage::Row(row) if wanted => {
                         *rows += 1;
                         let value = |i| row.try_get(i).map_err(PgFail::from);
                         let values: Vec<Option<&str>> =
                             (0..columns.len()).map(value).collect::<Result<_, _>>()?;
                         part.extend(encoder.row(&values));
                         if part.len() >= EXPORT_PART {
-                            send(std::mem::take(&mut part)).await?;
+                            wanted = self.deliver(std::mem::take(&mut part), out).await?;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    _ => {}
                 }
             }
-            self.use_cursor(state, result_id)?;
+            if !wanted {
+                return Ok(false);
+            }
+            self.use_cursor(state, order.result_id)?;
             if *rows - before < EXPORT_BATCH {
                 break;
             }
         }
         part.extend(encoder.tail());
-        send(part).await
+        self.deliver(part, out).await
     }
 
-    fn export_slot(&self, key: String) -> watch::Sender<Option<Exported>> {
-        let mut exports = self.exports.lock().unwrap_or_else(PoisonError::into_inner);
-        exports.entry(key).or_default().clone()
+    /// Hands over a part of the file. Returns false when the user cancelled before the browser
+    /// took it, because a download can stand still for as long as the browser likes.
+    async fn deliver(&self, part: Vec<u8>, out: &Parts) -> Result<bool, Stop> {
+        // A row can have many megabytes, so a wide part waits only when no other does.
+        let slots = if part.len() > 2 * EXPORT_PART { out.max_capacity() } else { 1 };
+        let mut free = tokio::select! {
+            biased;
+            () = self.cancelled() => return Ok(false),
+            free = out.reserve_many(slots) => free.map_err(|_| Stop::Closed)?,
+        };
+        if let Some(slot) = free.next() {
+            slot.send(part);
+        }
+        Ok(true)
     }
 
-    /// Waits for an export to end. The call may come before the export begins.
-    pub async fn export_end(&self, key: &str) -> Option<Exported> {
-        let mut end = self.export_slot(key.to_owned()).subscribe();
-        let ended = end.wait_for(Option::is_some).await.ok()?.clone();
-        self.exports.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
-        ended
+    /// Waits for an export to end.
+    pub async fn export_end(&self, key: &str) -> Result<Exported, NotBegun> {
+        self.exports.end(key).await
     }
 
     /// The full value of one cell. Rows and columns count from 0.
@@ -1098,13 +1255,24 @@ impl Session {
         Ok(())
     }
 
-    /// Stops the running statement, if there is one.
+    /// Stops the running statement, if there is one, and all exports.
     pub async fn cancel(&self) -> Result<(), PgFail> {
+        self.exports.give_up("The export was cancelled.");
+        let _cancelling = self.cancelling.lock().await;
         // Postgres would apply a late request to whichever statement runs next.
         if !self.is_busy() {
             return Ok(());
         }
         self.set_stopped(Some(Stopped::ByUser));
+        self.ask_to_stop().await
+    }
+
+    /// Asks Postgres to stop, unless it has nothing left to do. Without a request, none can arrive
+    /// too late and stop the next statement.
+    async fn ask_to_stop(&self) -> Result<(), PgFail> {
+        if self.postgres_done.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.canceller.cancel().await
     }
 
@@ -1122,10 +1290,7 @@ impl Session {
                 cursor.last_used = Instant::now();
                 Ok(cursor)
             }
-            _ => Err(PgFail::new(
-                FailKind::Expired,
-                "This result is closed. Run the query again to load more rows.",
-            )),
+            _ => Err(expired()),
         }
     }
 
@@ -1162,9 +1327,22 @@ impl Session {
                 let seconds = ms as f64 / 1000.0;
                 fail.message = format!("Stopped after {seconds} s, the time limit in Settings.");
             }
+            Some(Stopped::HungUp) => {
+                fail.kind = FailKind::Cancelled;
+                fail.message = DOWNLOAD_STOPPED.into();
+            }
             None => {}
         }
         fail
+    }
+}
+
+/// Notes at the columns with floats whether Postgres rounds them.
+fn tell_rounded(columns: &mut [ColumnInfo], floats: &[bool], rounded: bool) {
+    for (column, _) in columns.iter_mut().zip(floats).filter(|(_, floats)| **floats) {
+        if matches!(column.depends, None | Some(Depends::Floats)) {
+            column.depends = rounded.then_some(Depends::Floats);
+        }
     }
 }
 
@@ -1177,6 +1355,12 @@ fn opens_transaction(statement: &Statement) -> bool {
 /// Ends the savepoint that guards the user's transaction, and undoes what came after it.
 fn undo_savepoint() -> String {
     format!("ROLLBACK TO SAVEPOINT {CURSOR}; RELEASE SAVEPOINT {CURSOR}")
+}
+
+/// What is said when a result is asked for that is not open any more.
+pub fn expired() -> PgFail {
+    let message = "This result is closed. Run the query again to load more rows.";
+    PgFail::new(FailKind::Expired, message)
 }
 
 fn rejected(message: &str) -> PgFail {

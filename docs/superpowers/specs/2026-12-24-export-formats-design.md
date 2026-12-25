@@ -38,6 +38,7 @@ lack. Enter exports. The palette gets "Export…" and keeps "Export CSV" and
 - Files are UTF-8 without a byte order mark. CSV and JSON stay as they are, byte
   for byte, except for the formula option.
 - Repeated names get a number in JSONL, `INSERT` and `COPY`, as in JSON today.
+  In a script the name is cut so that it fits the 63 bytes of Postgres with it.
   The others keep them. A column without a name is `?column?`, as in Postgres.
 - A result without columns can be exported only as CSV, JSON or JSONL.
 - Values are the texts that Postgres gives the tab, so its settings count, such
@@ -71,16 +72,44 @@ COMMIT;
 - Numbers and booleans stand as they are. Everything else is a quoted text, also
   arrays, `jsonb`, `bytea`, `NaN`, the infinities and `-0`. In an `INSERT`,
   Postgres reads it as the type of the column, so no type names are needed.
+- So a column of type `text` in the target gets the text that Postgres makes of
+  the number: `1e+25` becomes `10000000000000000000000000`. `COPY` keeps the text.
 - One `INSERT` holds up to 500 rows or about 1 MB, whichever comes first. That
   is few statements, and an error still points near its row.
 - In a table tab, generated columns are left out. Identity columns keep their
   values, with `OVERRIDING SYSTEM VALUE` where `INSERT` needs it. Sequences are
   not moved, and the panel says so. For a query, Rustgres cannot know which
   columns are generated.
-- A script sets `DateStyle` and `IntervalStyle` when the tab had changed them.
-  `money` is read back only under the same `lc_monetary`.
-- `COPY … FROM stdin;` is followed by the rows and `\.`. Backslash, tab, LF and
-  CR in a value become `\\`, `\t`, `\n` and `\r`.
+- A script is refused when the `DateStyle` of the tab is not ISO or its
+  `IntervalStyle` is not `postgres`, because another Postgres could read
+  `01/02/2026` as another day. The message says what to run. Rustgres does not
+  switch the setting itself: the browser often holds the rows already, and the
+  session belongs to the user.
+- A script is also refused when a column that it writes has values that another
+  session could misread: `money`, whose text depends on `lc_monetary`, so that
+  another Postgres can read an amount a hundred times too large; names of
+  objects such as `regclass`, which lack their schema when `search_path` has it
+  (`regrole` and `regnamespace` have none); and floats while
+  `extra_float_digits` is below 1, which rounds them. The message names the
+  column and a way out. Rustgres looks into arrays, ranges, multiranges, domains
+  and composite types, but not into a `record` or a type of an extension, such as
+  `cube`.
+- `extra_float_digits` is read before the rows, and once more when an open result
+  is exported. A query that changes it later is not noticed.
+- What a type consists of is remembered for each connection, so a composite type
+  that was changed is noticed only after connecting again.
+- The columns decide, so a result without rows is refused too.
+- `COPY … FROM stdin;` is followed by the rows and `\.`. Control characters,
+  backslash, `;`, a backtick, and `:` before anything but a digit become `\xNN`.
+  So does the first character of a row, unless it is a digit. When a script is
+  pasted into an interactive `psql` and `COPY` fails, `psql` reads the rows as
+  commands, and `\t` is one that can run a program. After `\x09`, which it does
+  not know, it skips the rest of the line.
+- Control characters above ASCII, such as U+0085, are written as their bytes in
+  UTF-8. A script that has one fails in a database in another encoding.
+- `INSERT` and names have control characters as escapes too, because terminals
+  act on them.
+- The panel recommends `psql -f`: a terminal can cut a long pasted line.
 - No names stand in comments, because a line break in a name could end one.
 
 ### XLSX
