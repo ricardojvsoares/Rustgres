@@ -9,7 +9,7 @@
     width: number;
     height: number;
     /** `value` is `undefined` when nothing changed. */
-    done: (value: string | undefined, move: "down" | "right" | "left" | "stay") => void;
+    done: (value: string | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") => void;
   }
   let { value, typed, left, top, width, height, done }: Props = $props();
 
@@ -27,12 +27,12 @@
     else area.setSelectionRange(text.length, text.length);
   });
 
-  function finish(keep: boolean, move: Parameters<Props["done"]>[1]) {
+  function finish(keep: boolean, to: Parameters<Props["done"]>[1]) {
     if (closed) return;
     closed = true;
     // An untouched NULL stays NULL. A text that was typed and erased is empty.
     const result = value?.includes("\r\n") ? text.replace(/\r?\n/g, "\r\n") : text;
-    done(keep && touched && result !== value ? result : undefined, move);
+    done(keep && touched && result !== value ? result : undefined, to);
   }
 
   function keys(event: KeyboardEvent) {
@@ -61,7 +61,7 @@
   style:width="{large ? Math.max(width, 420) : Math.max(width, 120)}px"
   oninput={() => (touched = true)}
   onkeydown={keys}
-  onblur={() => finish(true, "stay")}
+  onblur={() => finish(true, "elsewhere")}
   onpointerdown={(event) => event.stopPropagation()}
 ></textarea>
 

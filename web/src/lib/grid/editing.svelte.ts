@@ -43,7 +43,7 @@ export class Editing {
   }
 
   /** Closes the editor. */
-  done(value: string | undefined, to: "down" | "right" | "left" | "stay") {
+  done(value: string | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
     this.open = null;
@@ -51,7 +51,7 @@ export class Editing {
     if (to === "down" && row + 1 < cells.total && row >= cells.lead) selection.move(row + 1, column, false);
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
-    if (to !== "stay") view.box.focus();
+    if (to !== "elsewhere") view.box.focus();
     // Keep the focus where a click moved it, but do not lose it with the editor.
     else if (document.activeElement === document.body) view.box.focus();
   }
