@@ -298,10 +298,42 @@ late("after another try the focus is where it would have been", async ({ workspa
   await menuItem(page, "Edit data").click();
   await button(page, "Try again").press("Enter");
   await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await expect(button(page, "Try again")).toBeFocused();
   download.arrive();
-  await button(page, "Try again").press("Enter");
+  await page.keyboard.press("Enter");
   await expect(cell(page, "note 1")).toBeVisible();
   await expect(grid(page)).toBeFocused();
+});
+
+late("a click on nothing in particular leaves the focus to the grid", async ({ workspace: page, backend, download }) => {
+  await backend.sql(ORDERS);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "orders").click({ button: "right" });
+  await menuItem(page, "Edit data").click();
+  await page.getByText("Loading…").click();
+  await expect(page.locator("body")).toBeFocused();
+  download.arrive();
+  await expect(cell(page, "note 1")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+});
+
+late("a palette that is open offers what needs the grid once that is there, and nothing moves", async ({ workspace: page, context, download }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await run(page, MANY);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("co");
+  const options = page.getByRole("dialog").getByRole("option");
+  const copy = options.filter({ hasText: "Copy selected cells" });
+  await expect(copy).toHaveAttribute("aria-disabled", "true");
+  await page.keyboard.press("ArrowDown");
+  const chosen = page.getByRole("dialog").getByRole("option", { selected: true });
+  const [titles, before] = [await options.allTextContents(), await chosen.textContent()];
+  download.arrive();
+  await expect(copy).toHaveAttribute("aria-disabled", "false");
+  expect(await options.allTextContents()).toEqual(titles);
+  await expect(chosen).toHaveText(before!);
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("1");
 });
 
 late("another try for the rows of a query leads back to the editor", async ({ workspace: page, download }) => {
@@ -320,7 +352,9 @@ late("another try for the rows of a query leads back to the editor", async ({ wo
 test("the grid is downloaded once the workspace is open, and not before", async ({ page, backend }) => {
   const asked: string[] = [];
   page.on("request", (request) => request.url().includes("/assets/Grid-") && asked.push(request.url()));
-  await page.clock.install();
+  // Time stands still except where it is moved, however long the rest takes.
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(1_000);
   await page.goto("/");
   await expect(page.getByLabel("Password")).toBeVisible();
   await page.clock.runFor(60_000);
@@ -330,6 +364,7 @@ test("the grid is downloaded once the workspace is open, and not before", async 
   await backend.connect();
   await page.reload();
   await expect(editor(page)).toBeVisible();
+  await page.clock.runFor(1_900);
   // Leaving the workspace puts it off.
   await command(page, "Manage connections");
   await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
@@ -338,8 +373,13 @@ test("the grid is downloaded once the workspace is open, and not before", async 
   const arrived = page.waitForResponse((r) => /Grid-.*\.js/.test(r.url()));
   await button(page, "Open shop").click();
   await expect(editor(page)).toBeVisible();
-  await page.clock.runFor(60_000);
+  await page.clock.runFor(1_900);
+  expect(asked).toEqual([]);
+  await page.clock.runFor(200);
   await (await arrived).finished();
+  await page.clock.resume();
+  // The import and the styles come after the fetch.
+  await expect.poll(() => styled(page, "Grid")).toBe(true);
   asked.length = 0;
   await run(page, "select 'here' as a");
   await expect(cell(page, "here")).toBeVisible();
@@ -347,15 +387,36 @@ test("the grid is downloaded once the workspace is open, and not before", async 
 });
 
 late("nothing is said when the grid cannot be downloaded early", async ({ workspace: page, download }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  const imported: string[] = [];
+  page.on("request", (request) => /Grid-.*\.js/.test(request.url()) && request.resourceType() !== "fetch" && imported.push(request.url()));
   const failed = page.waitForEvent("requestfailed", (request) => /Grid-.*\.js/.test(request.url()));
   download.fail();
   await failed;
+  // What the page does about it is done once it answers again.
   await expect(editor(page)).toBeVisible();
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve)));
   await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+  // Some browsers would never try such an import again.
+  expect(imported).toEqual([]);
   download.arrive();
   await run(page, "select 'here' as a");
   await expect(cell(page, "here")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a grid that Rustgres no longer has is not imported", async ({ workspace: page }) => {
+  await page.route(GRID, (route) => route.fulfill({ status: 404 }));
+  const imported: string[] = [];
+  page.on("request", (request) => request.url().includes("/assets/Grid-") && request.resourceType() !== "fetch" && imported.push(request.url()));
+  await run(page, "select 'here' as a");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  expect(imported).toEqual([]);
+  await page.unroute(GRID);
+  await button(page, "Try again").click();
+  await expect(cell(page, "here")).toBeVisible();
 });
 
 /** Answers late, so that the page is drawn while it waits. */
