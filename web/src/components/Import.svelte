@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { ApiFail, errorText } from "../lib/api";
   import { report } from "../lib/app.svelte";
   import { catalog } from "../lib/catalog.svelte";
@@ -30,17 +30,24 @@
     ["replace", "Delete them all first"],
   ];
 
+  /** The entry of the list of tables that stands for none of them. */
+  const NEW = "new";
+
   const uid = $props.id();
   let input: HTMLInputElement;
   let box: HTMLElement;
   let encoding = $state<HTMLSelectElement>();
   let otherDelimiter = $state(false);
+  let tableList = $state<HTMLSelectElement>();
+  let tableName = $state<HTMLInputElement>();
+  let preview = $state<ImportPreview>();
 
   const step = $derived(screen.step);
   const csv = $derived(screen.csv);
   const known = $derived(DELIMITERS.some(([value]) => value === csv.delimiter));
   const other = $derived(otherDelimiter || !known);
-  const place = $derived(screen.object ? `${screen.object.schema}.${screen.object.name}` : "");
+  const { place, creating } = $derived(screen);
+  const into = $derived(creating ? `the new table ${place}` : place);
   const schemas = $derived([...new Set([screen.schema, ...catalog.schemas.map((schema) => schema.name)])]);
   /** A view is no target, but it may be what the screen was opened with. */
   const tables = $derived.by(() => {
@@ -62,8 +69,14 @@
   $effect(() => {
     const now = shown();
     if (now === before) return;
+    const [wrong] = before === "end" && now === "choose" ? untrack(() => screen.misfitting) : [];
     before = now;
-    void tick().then(focusFirst);
+    void tick().then(() => (wrong !== undefined && preview ? preview.reach(wrong) : focusFirst()));
+  });
+
+  // A name that nobody typed is there to be replaced, also when it comes from a file that was dropped.
+  $effect(() => {
+    if (screen.tableName && !screen.isNamed && document.activeElement === tableName) tableName?.select();
   });
 
   /** The first one that can be used now. */
@@ -93,10 +106,17 @@
     event.currentTarget.value = "";
   }
 
+  async function chooseTable(value: string) {
+    screen.setTable(tables.find((table) => String(table.oid) === value), value === NEW);
+    await tick();
+    tableName?.focus();
+    tableName?.select();
+  }
+
   const share = (now: Now) => (screen.file!.size ? Math.floor((now.read / screen.file!.size) * 100) : 0);
 
   function heading(end: End) {
-    if (end.kind === "saved") return `${place} has the rows of the file`;
+    if (end.kind === "saved") return end.outcome.created ? `${place} was created` : `${place} has the rows of the file`;
     if (end.kind === "cancelled") return "The import was cancelled";
     return end.kind === "failed" ? "Nothing was imported" : "The rows may have been saved or not";
   }
@@ -136,7 +156,7 @@
     </header>
     <div class="scroll">
       <p>
-        {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {place}.
+        {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {into}.
         {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first. {screen.sideEffects}</strong>{/if}
         {#if screen.matches}Rows with the same <span class="names">{screen.keyColumns.join(", ")}</span> are {screen.existing === "update" ? "updated" : "left as they are"}.{/if}
         {#if screen.skipInvalid}Invalid rows are skipped and listed.{/if}
@@ -152,7 +172,7 @@
     <div class="scroll">
       <div class="progress">
         <h2>{cancelling ? "Cancelling…" : now.saving ? "Postgres is checking and writing the rows…" : "Sending the file…"}</h2>
-        <p class="muted">{screen.file!.name} into {place}</p>
+        <p class="muted">{screen.file!.name} into {into}</p>
         <!-- Two elements, because Svelte makes a missing value 0. -->
         {#if now.saving}<progress aria-label="Import"></progress>{:else}<progress aria-label="Import" max="100" value={share(now)}></progress>{/if}
         <p class="numeric">
@@ -167,9 +187,11 @@
           {#if now.stuck}<button class="primary" onclick={() => { screen.retry(); focusFirst(); }}>Try again</button>{/if}
           <button data-first disabled={cancelling} onclick={() => report(screen.cancel())}>Cancel <kbd data-keys="Esc"></kbd></button>
         </div>
-        <p class="muted">You can work in other tabs meanwhile. The rows appear in the table all at once, at the end.</p>
+        <p class="muted">You can work in other tabs meanwhile. {creating ? "The table appears with all its rows at once, at the end." : "The rows appear in the table all at once, at the end."}</p>
         <!-- Nobody can see from here whether it does so now, and there is no limit to how long. -->
-        {#if now.saving}<p class="muted">Postgres waits when somebody else is changing the same rows{screen.existing === "replace" ? ", or a table that refers to them" : ""}.</p>{/if}
+        {#if now.saving}
+          <p class="muted">Postgres waits when somebody else is {creating ? "creating something with the same name" : `changing the same rows${screen.existing === "replace" ? ", or a table that refers to them" : ""}`}.</p>
+        {/if}
       </div>
     </div>
   {:else}
@@ -275,16 +297,41 @@
             </select>
           </label>
           <label>Table
-            <select value={String(screen.object?.oid ?? "")} onchange={(event) => screen.setTable(tables.find((table) => String(table.oid) === event.currentTarget.value))}>
-              <option value="" disabled>{tables.length ? "Choose a table" : screen.tables ? "No tables" : "Reading…"}</option>
+            <select bind:this={tableList} value={creating ? NEW : String(screen.object?.oid ?? "")} onchange={(event) => void chooseTable(event.currentTarget.value)}>
+              <option value="" disabled>{tables.length || screen.tables ? "Choose a table" : "Reading…"}</option>
+              <option value={NEW}>New table…</option>
               {#each tables as table (table.oid)}<option value={String(table.oid)}>{table.name}</option>{/each}
             </select>
           </label>
+          {#if creating}
+            <label class="wide">Name of the new table
+              <input
+                bind:this={tableName}
+                value={screen.tableName}
+                spellcheck="false"
+                autocomplete="off"
+                aria-describedby="{uid}-unchecked"
+                oninput={(event) => screen.setName(event.currentTarget.value)}
+              />
+            </label>
+          {/if}
         </div>
+        {#if screen.tablesProblem}
+          <p class="warning unlisted" role="alert"><Icon name="alert" />
+            <span>
+              The list of tables cannot be read. {screen.tablesProblem}
+              <button class="small" onclick={() => { void screen.loadTables(); tableList!.focus(); }}>Read it again</button>
+            </span>
+          </p>
+        {/if}
         {#if screen.targetProblem || screen.reason}
           <p class="error" role="alert"><Icon name="ban" />{screen.targetProblem ?? screen.reason}</p>
         {:else}
-          <div role="radiogroup" aria-labelledby="{uid}-existing" class="existing">
+          {#if creating}
+            <div id="{uid}-unchecked" class="reason" aria-live="polite">
+              {#if screen.unchecked}<p class="warning"><Icon name="alert" /><span>{screen.unchecked}</span></p>{/if}
+            </div>
+          {:else}<div role="radiogroup" aria-labelledby="{uid}-existing" class="existing">
             <span id="{uid}-existing" class="title">Rows that are there already</span>
             {#each EXISTING as [value, label] (value)}
               {const byKey = $derived(value === "update" || value === "leave")}
@@ -302,7 +349,7 @@
             {#if screen.target && !screen.target.keys.length}
               <p class="muted">This table has no primary key or unique constraint that rows can be matched by.</p>
             {/if}
-          </div>
+          </div>{/if}
           <label class="choice">
             <input type="checkbox" bind:checked={screen.skipInvalid} />Skip invalid rows, and list them at the end
           </label>
@@ -329,6 +376,19 @@
           {/if}
           {@render leftOver()}
           {#if screen.unchecked}<p class="muted">{screen.unchecked}</p>{/if}
+        {:else if creating && !screen.reason}
+          {@render notImported()}
+          {#if screen.misfitting.length && !screen.skipInvalid}
+            <p class="warning"><Icon name="alert" />
+              <span>The last import stopped at values that do not fit the type of
+                {#each screen.misfitting.slice(0, 12) as name (name)}<button class="small" onclick={() => preview!.reach(name)}>{name}</button>{" "}{/each}
+                {#if screen.misfitting.length > 12}and {screen.misfitting.length - 12} more{/if}
+              </span>
+            </p>
+          {/if}
+          {#if screen.preview.rows.length}
+            <p class="muted">Types are suggested from the first {screen.preview.rows.length === 1 ? "row" : `${screen.preview.rows.length} rows`}.</p>
+          {/if}
         {/if}
         {#if screen.misfits.length}
           <details>
@@ -340,7 +400,7 @@
           </details>
         {/if}
       </div>
-      <div class="preview"><ImportPreview {screen} /></div>
+      <div class="preview"><ImportPreview bind:this={preview} {screen} /></div>
     {:else if screen.file}
       <p class="muted">Reading…</p>
     {:else}
@@ -359,7 +419,9 @@
     {:else}
       <button class={{ primary: end.kind !== "unknown" }} onclick={() => screen.back()}>Back to the choices</button>
     {/if}
-    {#if end.kind === "saved" || end.kind === "unknown"}<button class="primary" onclick={() => screen.openTable()}><Icon name="table" />Open table</button>{/if}
+    {#if end.kind === "saved" || end.kind === "unknown"}
+      <button class="primary" onclick={() => report(creating ? screen.look() : screen.openTable())}><Icon name="table" />{creating ? "Look for the table" : "Open table"}</button>
+    {/if}
   </header>
   <div class="scroll page">
     {#if end.kind === "saved"}
@@ -377,11 +439,17 @@
         </p>
       {/if}
     {:else if end.kind === "cancelled"}
-      <p>Nothing was written to {place}.</p>
+      <p>{creating ? `The table ${place} was not created.` : `Nothing was written to ${place}.`}</p>
     {:else}
       <Failure {tab} text={errorText(end.error)} error={postgres(end.error)} />
-      {#if end.kind === "failed" && problems && !repeated && !screen.skipInvalid}<p class="muted">Correct the file, or go back and choose to skip invalid rows.</p>{/if}
-      {#if end.kind === "unknown"}<p>Look into the table before you import the file again. Otherwise its rows could be there twice.</p>{/if}
+      {#if end.kind === "failed" && problems && !repeated && !screen.skipInvalid}<p class="muted">
+        {#if screen.misfitting.length}Go back to choose another type for <span class="names">{names(screen.misfitting)}</span>, or to skip invalid rows.
+        {:else}Correct the file, or go back and choose to skip invalid rows.{/if}
+      </p>{/if}
+      {#if end.kind === "unknown" && creating}
+        <p>Look whether the table exists and has the rows of the file. The import creates it together with its rows.</p>
+        <p role="status">{#if screen.absent}There is no table {place} at the moment. If it stays like that, import the file again.{/if}</p>
+      {:else if end.kind === "unknown"}<p>Look into the table before you import the file again. Otherwise its rows could be there twice.</p>{/if}
     {/if}
     {#if problems?.rows}
       {#if problems.rows > problems.first.length}
@@ -420,6 +488,7 @@
   .pair label { flex: 1; }
   .one { flex: none; width: 44px !important; text-align: center; font-family: var(--mono); }
   .existing { display: grid; gap: 2px; margin: 14px 0 10px; }
+  .reason, .unlisted { margin: 8px 0 10px; }
   .title { margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
   .key { max-width: 320px; margin: 2px 0 8px 23px; }
   p:has(> :global(svg)) { display: flex; gap: 8px; }

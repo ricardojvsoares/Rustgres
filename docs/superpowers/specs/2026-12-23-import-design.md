@@ -23,9 +23,19 @@ menu of a table or schema, from the command palette, or when a file is dropped
 on a table tab. Everything is visible at once:
 
 - the file, its format, encoding and options;
-- the target, and what happens to rows that are there already;
-- which column of the file goes to which column of the table, or nowhere;
+- the target, which can be a new table, and what happens to rows that are there
+  already;
+- which column of the file goes to which column of the table, or nowhere. For a
+  new table, the name and type of each column;
 - the first 100 rows, with a warning on each cell that does not fit.
+
+A new table is called like the file until the user types a name. Names and types
+that the user chose stay when the file is read again, and for another file whose
+columns have the same names. Without a row of names in the file they belong to
+that file only, because its columns get numbers instead. After an import that
+failed they stay too, and the screen leads to the columns whose values did not fit.
+After an end that nobody knows, it can look for the table by its name, but never
+in another database.
 
 "Import" first shows the SQL. Replacing the contents of a table also asks for a
 confirmation that names the table.
@@ -93,9 +103,9 @@ therefore text. A JSON string is never taken for a number or a boolean.
 |---|---|
 | `GET /api/connections/{id}/imports/target` | Describes a table: its columns, the keys that rows can be matched by, and why nothing can be imported |
 | `POST /api/connections/{id}/imports/preview` | Reads the first part of a file. Returns names, suggested types, rows, and warnings when the target is chosen |
-| `POST /api/connections/{id}/imports` | Checks the target, the columns and the strategy. Returns an id, the SQL, and which other tables change when all rows are replaced |
+| `POST /api/connections/{id}/imports` | Checks the target, which can be a new table, the columns and the strategy. Returns an id, the SQL, and which other tables change when all rows are replaced |
 | `PUT /api/imports/{import}/chunks/{n}` | Takes the next part. Returns how many rows were read |
-| `POST /api/imports/{import}/finish` | Takes the number of parts, so that a lost one is noticed. Writes to the table. Returns the counts and the invalid rows |
+| `POST /api/imports/{import}/finish` | Takes the number of parts, so that a lost one is noticed. Writes to the table. Returns the counts, the invalid rows and the table that it created |
 | `DELETE /api/imports/{import}` | Cancels, and undoes everything |
 
 An import has its own connection, so tabs stay usable, and one transaction:
@@ -165,6 +175,43 @@ request that names none of them appends.
   there on Postgres 15 and 19. When one trigger can skip new rows, another one
   changed rows, and some were skipped, nobody can tell how many of the others are
   new. The number of updated rows then includes them.
+
+**A new table** gets the chosen columns with the types that were suggested, or with
+other ones of the nine. All allow NULL, and there is no key and no default:
+
+- It is created after the check, right before the `INSERT`, in the same
+  transaction. From then on whoever wants the same name waits. An upload can take
+  long, so the name is not taken before. The SQL that is shown has both statements.
+- Refused at the beginning: a name that a table, view, sequence, index or type of
+  the schema has; a schema that belongs to Postgres or in which the role may not
+  create tables; a name that is empty or longer than 63 bytes, which Postgres would
+  cut, or that the encoding of the database cannot store; and one that every table
+  has already, such as `ctid`.
+- When somebody else takes the name while the file is sent, nothing is written. It
+  is never `CREATE TABLE IF NOT EXISTS`, which would add to the table of somebody
+  else.
+- The types come from the first 100 rows. For numbers, dates and times a later value
+  must be written in a way that would have led to the same type, or to one that fits
+  into it, such as a whole number in a `numeric` or a date in a `timestamp`. The same
+  code decides both, so a suggestion never refuses the rows that it comes from.
+  Anything else is an invalid row, also when Postgres could read it. What it makes of
+  `1/2/2024` depends on `DateStyle`, of `0x1F` on the version, and of `today` on the
+  day. Of others it drops a part: zeros at the start or a plus sign, the time of day
+  for `date`, the zone for `timestamp`, and more than six decimals of a second. These
+  are fine, because they always mean the same: spaces around the value, `infinity`,
+  `NaN` for `numeric`, `BC` after a date or time, and more decimals that are zeros.
+- `boolean`, `uuid`, `jsonb` and `text` take what Postgres takes. A name that appears
+  twice inside a JSON value is therefore lost in `jsonb`.
+- In a table that exists somebody chose the type, so there the import does what an
+  `INSERT` does.
+- A file without valid rows leaves an empty table.
+- Default privileges, a default tablespace and event triggers work as for any
+  `CREATE TABLE`. What they forbid is known only at the end. When an event trigger
+  changes one of the chosen columns, nothing is written. The same when the role may not
+  insert into its own new table. On the temporary table of an import it gives itself
+  the rights back.
+- The preview gives its warnings without creating the table. When the name cannot be
+  used, the reason comes with them.
 
 The preview sends its rows the same way and undoes that. It marks the values that
 the import would refuse, and the numbers that would be rounded in the other rows.

@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, menuItem, treeItem } from "./helpers";
-import { field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target } from "./importing";
+import { edit, field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text not null, note text default 'none')";
 
@@ -44,7 +44,7 @@ test("the target is open from a schema and from the palette", async ({ workspace
   await treeItem(page, "sales").click({ button: "right" });
   await menuItem(page, "Import a file…").click();
   await expect(field(page, "Schema")).toHaveValue("sales");
-  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "orders"]);
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "New table…", "orders"]);
   await give(page, "a.csv", "id\n1\n");
   await expect(line(page, 1)).toContainText("1");
   await expect(screen(page)).toContainText("Choose a table first.");
@@ -324,16 +324,6 @@ test("a file with very many columns stays usable", async ({ workspace: page, bac
   expect(await backend.sql("select sum(c999), count(*) from wide")).toEqual([["119880", "120"]]);
 });
 
-/** Points the connection of the page to something else, or changes it in another way. */
-async function edit(page: Page, change: () => Promise<unknown>) {
-  await page.keyboard.press("Control+k");
-  await page.keyboard.type("edit connection");
-  await page.keyboard.press("Enter");
-  await change();
-  await page.getByRole("button", { name: /^Save/ }).click();
-  await expect(screen(page)).toBeVisible();
-}
-
 test("a table of the old schema cannot be chosen for the new one", async ({ workspace: page, backend }) => {
   await start(page, backend, `${PEOPLE}; create table pets(id int); create schema sales; create table sales.people(id int, name text)`);
   await give(page, "people.csv", "id,name\n1,x\n");
@@ -344,15 +334,15 @@ test("a table of the old schema cannot be chosen for the new one", async ({ work
   });
   await field(page, "Schema").selectOption("sales");
   const options = field(page, "Table").locator("option");
-  await expect(options).toHaveText(["Reading…"]);
+  await expect(options).toHaveText(["Reading…", "New table…"]);
   // The list of the first schema is asked for later, but arrives first. Then the second one is chosen again.
   await field(page, "Schema").selectOption("public");
-  await expect(options).toHaveText(["Choose a table", "people", "pets"]);
+  await expect(options).toHaveText(["Choose a table", "New table…", "people", "pets"]);
   open();
   await page.waitForTimeout(300);
-  await expect(options).toHaveText(["Choose a table", "people", "pets"]);
+  await expect(options).toHaveText(["Choose a table", "New table…", "people", "pets"]);
   await field(page, "Schema").selectOption("sales");
-  await expect(options).toHaveText(["Choose a table", "people"]);
+  await expect(options).toHaveText(["Choose a table", "New table…", "people"]);
   await expect(reviewButton(page)).toBeDisabled();
   await field(page, "Table").selectOption("people");
   await reviewButton(page).click();
@@ -385,12 +375,12 @@ test("a late answer about the old connection changes nothing", async ({ workspac
   await edit(page, () => page.getByLabel("Read-only").uncheck());
   await expect(target(page, "fresh")).toHaveValue("fresh");
   const tables = field(page, "Table").locator("option");
-  await expect(tables).toHaveText(["Choose a table", "people"]);
+  await expect(tables).toHaveText(["Choose a table", "New table…", "people"]);
   open();
   await page.waitForTimeout(500);
   await expect(target(page, "fresh")).toHaveValue("fresh");
   await expect(target(page, "old")).toHaveValue("");
-  await expect(tables).toHaveText(["Choose a table", "people"]);
+  await expect(tables).toHaveText(["Choose a table", "New table…", "people"]);
 });
 
 test("another database behind the connection has its own tables", async ({ workspace: page, backend }) => {
@@ -398,7 +388,7 @@ test("another database behind the connection has its own tables", async ({ works
   await give(page, "people.csv", "id,name\n1,x\n");
   await expect(target(page, "id")).toHaveValue("id");
   await edit(page, () => page.getByLabel("Database").fill("postgres"));
-  await expect(field(page, "Table").locator("option")).toHaveText(["No tables"]);
+  await expect(field(page, "Table").locator("option")).toHaveText(["Choose a table", "New table…"]);
   await expect(screen(page)).toContainText("Choose a table first.");
   await expect(target(page, "id")).toHaveCount(0);
 });

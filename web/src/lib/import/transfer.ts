@@ -1,4 +1,5 @@
 import { ApiFail } from "../api";
+import type { CatalogObject } from "../catalog.svelte";
 import type { Part } from "./decode";
 
 export interface Problem {
@@ -23,6 +24,8 @@ export interface Outcome {
   deleted: number;
   invalid: Problems;
   unexpected: { name: string; rows: number }[];
+  /** The table, when the import made it. */
+  created?: CatalogObject;
 }
 
 /** The requests of one import. */
