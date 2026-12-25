@@ -139,9 +139,10 @@ impl Encoder {
         }
         let heads: Vec<Vec<u8>> = match &writer {
             Writer::Delimited(how) => columns.iter().map(|c| how.text(&c.name)).collect(),
-            Writer::Json { .. } | Writer::Jsonl => {
-                unique(columns).iter().map(|name| [json(name), b":".to_vec()].concat()).collect()
-            }
+            Writer::Json { .. } | Writer::Jsonl => unique(columns, usize::MAX)
+                .iter()
+                .map(|name| [json(name), b":".to_vec()].concat())
+                .collect(),
             Writer::Markdown => columns.iter().map(|c| markdown(&c.name)).collect(),
             Writer::Script(_) => Vec::new(),
         };
@@ -319,18 +320,24 @@ fn markdown(text: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Numbers repeated names, because a JSON object or a table can hold each name only once.
-fn unique(columns: &[ColumnInfo]) -> Vec<String> {
+/// Numbers repeated names, because a JSON object or a table can hold each name only once. Cuts a
+/// name so that it has at most `limit` bytes with its number.
+fn unique(columns: &[ColumnInfo], limit: usize) -> Vec<String> {
     let given: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
     let mut used = HashSet::new();
+    let numbered = |name: &str, n: usize| {
+        let number = format!("_{n}");
+        let end = name.floor_char_boundary(limit.saturating_sub(number.len()));
+        format!("{}{number}", &name[..end])
+    };
     let name = |column: &ColumnInfo| {
         let mut name = column.name.clone();
         let mut n = 2;
         while !used.insert(name.clone()) {
-            name = format!("{}_{n}", column.name);
+            name = numbered(&column.name, n);
             while given.contains(name.as_str()) {
                 n += 1;
-                name = format!("{}_{n}", column.name);
+                name = numbered(&column.name, n);
             }
             n += 1;
         }

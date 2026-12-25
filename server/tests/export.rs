@@ -110,6 +110,27 @@ fn json_names_are_unique() {
 }
 
 #[test]
+fn repeated_names_of_a_script_fit_postgres() {
+    let (long, wide) = ("x".repeat(63), "é".repeat(31));
+    let twice = |name: &str| columns(&[(name, "int4"), (name, "int4"), (name, "int4")]);
+    for (name, kept) in [(&long, "x".repeat(61)), (&wide, "é".repeat(30))] {
+        for format in [Format::Insert, Format::Copy] {
+            let row: &[Option<&str>] = &[Some("1"), Some("2"), Some("3")];
+            let script = write(&into(format, "s", "t"), &twice(name), &Styles::default(), &[row]);
+            let names = format!("(\"{name}\", \"{kept}_2\", \"{kept}_3\")").replace('"', "");
+            assert!(script.replace('"', "").contains(&names), "{script}");
+        }
+    }
+    // The cut name of one column can be the whole name of another.
+    let taken = format!("{}_2", "x".repeat(61));
+    let list = columns(&[(&long, "int4"), (&long, "int4"), (&taken, "int4")]);
+    let row: &[Option<&str>] = &[Some("1"), Some("2"), Some("3")];
+    let script = write(&into(Format::Insert, "s", "t"), &list, &Styles::default(), &[row]);
+    let names = format!("({long}, {}_3, {taken})", "x".repeat(61));
+    assert!(script.replace('"', "").contains(&names), "{script}");
+}
+
+#[test]
 fn csv_without_columns_has_a_line_for_each_row() {
     assert_eq!(encode(Format::Csv, &[], &[&[], &[]]), "\r\n\r\n\r\n");
 }

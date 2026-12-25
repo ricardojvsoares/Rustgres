@@ -47,7 +47,7 @@ impl Script {
         let table = target(table)?;
         let mut names = Vec::new();
         let mut places = Vec::new();
-        for ((place, column), name) in columns.iter().enumerate().zip(unique(columns)) {
+        for ((place, column), name) in columns.iter().enumerate().zip(unique(columns, MAX_NAME)) {
             if name.contains('\0') {
                 return Err("The name of a column holds a zero character.".into());
             }
