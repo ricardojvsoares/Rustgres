@@ -86,7 +86,8 @@ COMMIT;
   switch the setting itself: the browser often holds the rows already, and the
   session belongs to the user.
 - A script is also refused when a column that it writes has values that another
-  session could misread: `money`, whose text depends on `lc_monetary`; names of
+  session could misread: `money`, whose text depends on `lc_monetary`, so that
+  another Postgres can read an amount a hundred times too large; names of
   objects such as `regclass`, which lack their schema when `search_path` has it
   (`regrole` and `regnamespace` have none); and floats while
   `extra_float_digits` is below 1, which rounds them. The message names the
