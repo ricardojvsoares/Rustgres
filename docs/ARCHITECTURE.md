@@ -131,6 +131,9 @@ the interface `Importing`, and downloads the screen when it is opened.
   `load` in `lib/load.ts`, so that a failed download is explained.
   `scripts/budgets.mjs` fails when the first load, image or memory grows past
   its limit.
+- The image serves the licences of all libraries in it as `/licenses.txt`:
+  `server/tests/licenses.rs` collects those of the crates in a file, and
+  `web/licenses.ts` adds those of the packages and fonts when the interface is built.
 
 ## Tests
 
@@ -138,7 +141,7 @@ the interface `Importing`, and downloads the screen when it is opened.
 |---|---|---|
 | `server/src`, unit tests | SQL scanning, encoding | Nothing |
 | `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist` |
-| `web/src/**/*.test.ts` | Arithmetic and parsing | Nothing |
+| `web/**/*.test.ts` | Arithmetic and parsing | Nothing |
 | `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
 | `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |
 
