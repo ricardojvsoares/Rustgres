@@ -39,7 +39,7 @@ fn text(output: &Output) -> String {
 #[track_caller]
 fn assert_absent(text: &str, secrets: &[&str]) {
     for secret in secrets {
-        assert!(!text.contains(secret), "{secret} is in: {text}");
+        assert!(!text.contains(secret), "a secret is in: {text}");
     }
 }
 

@@ -143,7 +143,7 @@ mod tests {
         assert!(printed.contains("/visible"), "{printed}");
         // The key would be printed as a list of numbers.
         for secret in ["hidden", "15, 15", "15,\n", &hex] {
-            assert!(!printed.contains(secret), "{secret}: {printed}");
+            assert!(!printed.contains(secret), "{printed}");
         }
     }
 
