@@ -113,12 +113,14 @@ When the page uses the new routes, its author removes what is marked with "The p
 - `prepare_export` waits for the tab, checks the result with Postgres too, and starts its idle time again, which is longer than the 30 seconds. Another statement in the tab still closes it, and so does a schema change in another tab, which would have to wait otherwise. Then the download says so.
 - The download takes the export. A second one is refused and leaves the first alone.
 - The body of the download looks at how the export ended before it ends itself. So a file is whole only when the export says so, also after a panic.
-- A cancel ends an export that waits for the browser, and one that has not begun.
-- While an export waits for the browser, a cancel sends nothing to Postgres, which has finished the `FETCH`. So nothing can arrive late.
-- Otherwise the tab stays taken until the cancel has reached Postgres, or it would stop the next statement. Postgres does not say when it has acted on one, so the tab waits another 100 ms (`CANCEL_ARRIVES`). `Session::abandon` does not help here: it shows that the work has ended, and this work has ended already. When `Canceller` can wait until Postgres closes the connection of the request, that replaces the 100 ms.
+- A cancel ends all exports of the tab: the one that is written, also while it waits for the browser, those that wait for their turn, and those that have not begun.
+- When the browser hangs up while Postgres works, Postgres is asked to stop, as for a statement whose reader has gone. That closes the result and fails a transaction of the user, as a cancel does.
+- The tab remembers how its last 16 ended exports ended. A key that it does not know is answered at once.
+- Once the first row of a `FETCH` has arrived, a cancel sends nothing to Postgres, which has finished it. So nothing can arrive late.
+- Otherwise the tab stays taken until the cancel has reached Postgres, or it would stop the next statement. Postgres does not say when it has acted on one, so the tab waits another 100 ms (`CANCEL_ARRIVES`). `Session::abandon` does not help here: it shows that the work has ended, and this work has ended already. With `sslmode=disable` and a proxy that delays by 400 ms, 100 ms are not enough, and the next statement can be cancelled. When `Canceller` can wait until Postgres closes the connection of the request, that replaces the 100 ms.
 - Closing the tab ends all of them.
 
-- [x] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `what_closes_a_result_ends_its_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_cancelled_download_does_not_cancel_what_comes_next`, `a_browser_that_hangs_up_frees_the_tab`.
+- [x] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `what_closes_a_result_ends_its_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_cancelled_download_does_not_cancel_what_comes_next`, `a_browser_that_hangs_up_frees_the_tab`, `hanging_up_stops_postgres`, `one_stop_ends_every_export_of_a_tab`, `the_ends_of_exports_are_kept_for_a_while`, `a_failure_over_http_1_0_can_be_asked_for`.
 
 ## Task 5: memory and documents
 

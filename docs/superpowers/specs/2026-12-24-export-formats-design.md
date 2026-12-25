@@ -38,6 +38,7 @@ lack. Enter exports. The palette gets "Export…" and keeps "Export CSV" and
 - Files are UTF-8 without a byte order mark. CSV and JSON stay as they are, byte
   for byte, except for the formula option.
 - Repeated names get a number in JSONL, `INSERT` and `COPY`, as in JSON today.
+  In a script the name is cut so that it fits the 63 bytes of Postgres with it.
   The others keep them. A column without a name is `?column?`, as in Postgres.
 - A result without columns can be exported only as CSV, JSON or JSONL.
 - Values are the texts that Postgres gives the tab, so its settings count, such
@@ -71,6 +72,8 @@ COMMIT;
 - Numbers and booleans stand as they are. Everything else is a quoted text, also
   arrays, `jsonb`, `bytea`, `NaN`, the infinities and `-0`. In an `INSERT`,
   Postgres reads it as the type of the column, so no type names are needed.
+- So a column of type `text` in the target gets the text that Postgres makes of
+  the number: `1e+25` becomes `10000000000000000000000000`. `COPY` keeps the text.
 - One `INSERT` holds up to 500 rows or about 1 MB, whichever comes first. That
   is few statements, and an error still points near its row.
 - In a table tab, generated columns are left out. Identity columns keep their
