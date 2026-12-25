@@ -1,6 +1,7 @@
 mod common;
 
 use common::{
+    TestDb,
     app::{App, connected, form, running, until},
     both,
 };
@@ -11,6 +12,7 @@ use rustgres::pg::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
 
 fn columns(list: &[(&str, &str)]) -> Vec<ColumnInfo> {
     let column = |(name, type_name): &(&str, &str)| ColumnInfo {
@@ -750,7 +752,12 @@ async fn what_closes_a_result_ends_its_prepared_export() {
 async fn a_stalled_download_can_be_cancelled() {
     both(|db| async move {
         let (app, id) = connected(&db).await;
-        let result = open(&app, &id, LONG).await;
+        // Each `FETCH` is more than the sockets hold, so Postgres waits in the middle of one.
+        let wide = "select repeat('x', case when g > 600 then 200000 end)
+                    from generate_series(1, 5000) g";
+        let result = open(&app, &id, wide).await;
+        let stalled = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'active' AND wait_event = 'ClientWrite' AND query LIKE 'FETCH 2000%')";
         let run = async |script: &str| {
             let body = json!({ "connectionId": id, "script": script });
             app.post("/api/tabs/t/run", body).await.ok().lines().ok()
@@ -761,7 +768,7 @@ async fn a_stalled_download_can_be_cancelled() {
                 false => result.clone(),
                 true => {
                     run("begin; create table kept(a int)").await;
-                    open(&app, &id, LONG).await
+                    open(&app, &id, wide).await
                 }
             };
             let (path, end) =
@@ -769,15 +776,18 @@ async fn a_stalled_download_can_be_cancelled() {
             // The browser takes the start of the file and then nothing more.
             let response = app.start("GET", &path, None, &[]).await;
             assert_eq!(response.status(), 200);
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            until(&db.client().await, stalled).await;
             let stopped = async {
                 app.post("/api/tabs/t/cancel", json!({})).await.ok();
                 app.get(&end).await.ok().json()
             };
             let limit = Duration::from_secs(10);
             let end = tokio::time::timeout(limit, stopped).await.expect("the tab hangs");
-            assert!(end["error"].as_str().unwrap().contains("cancelled"), "{end}");
+            assert_eq!(end["error"], "The export was cancelled.");
             assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+            // Postgres had finished the `FETCH` before it sent any of it, so this harmed nothing.
+            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=0")).await;
+            assert_eq!(page.ok().lines().ok().rows().len(), 500);
             if own {
                 // The cancel reached a statement, so the transaction failed, as it does in psql.
                 let out = run("rollback").await;
@@ -814,6 +824,60 @@ async fn a_cancel_between_two_statements_harms_nothing() {
         let body = json!({ "connectionId": id, "script": "commit" });
         assert_eq!(app.post("/api/tabs/t/run", body).await.lines().ok().one("tx")["state"], "auto");
         db.client().await.batch_execute("table kept").await.unwrap();
+    })
+    .await;
+}
+
+/// Passes connections on to the database, each a little late. Returns its port.
+async fn slow_to_connect(db: &TestDb) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = (db.config.host.clone(), db.config.port);
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let mut far = TcpStream::connect(server).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    port
+}
+
+/// Postgres applies a cancel to whatever runs when it arrives.
+#[tokio::test]
+async fn a_cancelled_download_does_not_cancel_what_comes_next() {
+    both(|db| async move {
+        let app = App::new().login().await;
+        let mut far = form(&db);
+        far["host"] = json!("127.0.0.1");
+        far["port"] = json!(slow_to_connect(&db).await);
+        let id = app.post("/api/connections", far).await.ok().json()["id"].clone();
+        let id = id.as_str().unwrap();
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines()
+        };
+        let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
+        for _ in 0..4 {
+            run("begin").await.ok();
+            let result =
+                open(&app, id, "select repeat('x', 300) from generate_series(1, 5000)").await;
+            let (path, _) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+            let _response = app.start("GET", &path, None, &[]).await;
+            until(&db.client().await, idle).await;
+            // This waits for the export.
+            let cancel = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                app.post("/api/tabs/t/cancel", json!({})).await.ok()
+            };
+            let (next, _) = tokio::join!(run("select pg_sleep(0.3)"), cancel);
+            assert_eq!(next.ok().one("tx")["state"], "open");
+            run("rollback").await.ok();
+        }
     })
     .await;
 }

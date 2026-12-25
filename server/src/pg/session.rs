@@ -42,6 +42,8 @@ const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
+/// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
+const CANCEL_ARRIVES: Duration = Duration::from_millis(100);
 const CURSOR: &str = "rustgres_c";
 /// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
 const REFINE: &str = "rustgres_r";
@@ -118,6 +120,8 @@ pub struct Session {
     reopened: AtomicBool,
     /// Tells a cancel from a timeout, which Postgres reports alike.
     stopped: watch::Sender<Option<Stopped>>,
+    /// Held while a cancel is on its way to Postgres.
+    cancelling: Mutex<()>,
     exports: Exports,
     state: Mutex<State>,
 }
@@ -173,6 +177,7 @@ impl Session {
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
+            cancelling: Mutex::default(),
             exports: Exports::new(BEGIN_WITHIN),
             state: Mutex::new(State {
                 cursor: None,
@@ -935,7 +940,13 @@ impl Session {
         let mut rows = 0;
         let work = self.write_rows(state, &order, &mut rows, &out);
         // Only the user can stop it.
-        let error = match self.stop_when(pending(), work).await {
+        let ended = self.stop_when(pending(), work).await;
+        if self.is_cancelled() && !matches!(ended, Err(Stop::Fail(_))) {
+            // The export did not wait for Postgres, which must not stop the tab's next statement.
+            drop(self.cancelling.lock().await);
+            tokio::time::sleep(CANCEL_ARRIVES).await;
+        }
+        let error = match ended {
             Ok(true) => None,
             Ok(false) => Some("The export was cancelled.".into()),
             Err(Stop::Closed) => Some("The download was stopped.".into()),
@@ -976,7 +987,7 @@ impl Session {
                 match message {
                     None => break,
                     Some(Err(e)) => return Err(self.fail(e).into()),
-                    // After a cancel, the end of the statement shows whether that reached Postgres.
+                    // After a cancel, the rest is thrown away, so that the statement ends.
                     Some(Ok(SimpleQueryMessage::Row(row))) if wanted => {
                         *rows += 1;
                         let value = |i| row.try_get(i).map_err(PgFail::from);
@@ -1137,6 +1148,7 @@ impl Session {
     /// Stops the running statement, if there is one, and exports that have not begun.
     pub async fn cancel(&self) -> Result<(), PgFail> {
         self.exports.give_up("The export was cancelled.");
+        let _cancelling = self.cancelling.lock().await;
         // Postgres would apply a late request to whichever statement runs next.
         if !self.is_busy() {
             return Ok(());
