@@ -1,6 +1,7 @@
 import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
 import { ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
+import { newId } from "./ids";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
@@ -191,7 +192,7 @@ export class Table {
   }
 
   add() {
-    this.inserts = [...this.inserts, { id: crypto.randomUUID(), values: {} }];
+    this.inserts = [...this.inserts, { id: newId(), values: {} }];
   }
 
   /** Stages the deletion of some rows, which must be loaded. */
