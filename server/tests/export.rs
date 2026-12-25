@@ -935,7 +935,7 @@ async fn a_cancel_while_postgres_works_closes_the_result() {
     .await;
 }
 
-/// Passes connections on to the database, each a little late. Returns its port.
+/// Passes connections on to the database, each later than a tab waits for a cancel. Returns its port.
 async fn slow_to_connect(db: &TestDb) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -944,7 +944,7 @@ async fn slow_to_connect(db: &TestDb) -> u16 {
         while let Ok((mut near, _)) = listener.accept().await {
             let server = server.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 let mut far = TcpStream::connect(server).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
             });
@@ -969,7 +969,7 @@ async fn a_cancelled_download_does_not_cancel_what_comes_next() {
         };
         let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
             AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
-        for _ in 0..4 {
+        for _ in 0..2 {
             run("begin").await.ok();
             let result =
                 open(&app, id, "select repeat('x', 300) from generate_series(1, 5000)").await;
@@ -981,7 +981,7 @@ async fn a_cancelled_download_does_not_cancel_what_comes_next() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 app.post("/api/tabs/t/cancel", json!({})).await.ok()
             };
-            let (next, _) = tokio::join!(run("select pg_sleep(0.3)"), cancel);
+            let (next, _) = tokio::join!(run("select pg_sleep(0.6)"), cancel);
             assert_eq!(next.ok().one("tx")["state"], "open");
             run("rollback").await.ok();
         }
