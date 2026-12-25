@@ -6,8 +6,20 @@
   /** Whether the grid was downloaded. What needs it cannot be used before. */
   export const gridIsHere = () => !!Grid;
 
+  /** Known only in a build. */
+  const file = document.querySelector<HTMLMetaElement>("meta[name=grid]")?.content;
+
   export async function downloadGrid() {
-    Grid = (await load(() => import("./Grid.svelte"))).default;
+    const part = await load(async () => {
+      // Some browsers remember an import that failed until the page is reloaded, but never a fetch.
+      if (file) {
+        const reply = await fetch(file);
+        if (!reply.ok) throw new Error(reply.statusText);
+        await reply.arrayBuffer();
+      }
+      return import("./Grid.svelte");
+    });
+    Grid = part.default;
   }
 </script>
 
