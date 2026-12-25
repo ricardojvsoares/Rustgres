@@ -7,7 +7,7 @@ use super::{
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
-        char_position,
+        TypeParts, char_position, unexplained,
     },
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::sync::{Mutex, MutexGuard, mpsc, watch};
 use tokio_postgres::{
-    Client, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
+    Client, Column, Row, SimpleQueryMessage, SimpleQueryRow, SimpleQueryStream, error::SqlState,
     types::Type,
 };
 
@@ -51,6 +51,25 @@ const REFINE: &str = "rustgres_r";
 /// Volatile functions that change nothing. Their rows can be worked out as they are needed.
 const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
     timeofday,pg_sleep,pg_sleep_for,pg_sleep_until}'";
+
+/// All types that a type consists of. Before Postgres 14 there is no `rngmultitypid`, and a query
+/// that names it would fail the user's transaction.
+const PARTS: &str = "WITH RECURSIVE part(id) AS (
+    SELECT $1::pg_catalog.oid
+    UNION
+    SELECT next.id FROM part CROSS JOIN LATERAL (
+        SELECT typelem FROM pg_catalog.pg_type WHERE oid = part.id AND typelem <> 0
+        UNION ALL
+        SELECT typbasetype FROM pg_catalog.pg_type WHERE oid = part.id AND typbasetype <> 0
+        UNION ALL
+        SELECT atttypid FROM pg_catalog.pg_type t
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = t.typrelid
+            WHERE t.oid = part.id AND attnum > 0 AND NOT attisdropped
+        UNION ALL
+        SELECT rngsubtype FROM pg_catalog.pg_range r WHERE rngtypid = part.id
+            OR pg_catalog.to_jsonb(r) ->> 'rngmultitypid' = part.id::text
+    ) next(id)
+) SELECT id FROM part";
 
 /// `DEALLOCATE ALL`, sparing the statements the client library prepared for itself.
 const DEALLOCATE_ALL: &str = "DO $$ DECLARE s text; BEGIN
@@ -136,6 +155,8 @@ struct State {
     hidden: usize,
     /// What fills its other columns, in their order. Empty when that is not known.
     fills: Vec<Option<Fill>>,
+    /// Asked for once, as the client library does with the types that it can explain.
+    parts: TypeParts,
     options: Options,
 }
 
@@ -189,6 +210,7 @@ impl Session {
                 notices,
                 hidden: 0,
                 fills: Vec::new(),
+                parts: TypeParts::default(),
                 options: Options::default(),
             }),
         })
@@ -567,13 +589,20 @@ impl Session {
             }
             return Err(rejected("Query parameters such as $1 are not supported.").into());
         }
-        let mut columns: Vec<ColumnInfo> =
-            prepared.columns().iter().map(|c| ColumnInfo::new(c.name(), c.type_())).collect();
+        if let Err(e) = self.learn_parts(state, prepared.columns()).await {
+            return Err(self.failed_statement(use_cursor && owns_tx, e).await.into());
+        }
+        let parts = &state.parts;
+        let mut columns: Vec<ColumnInfo> = prepared
+            .columns()
+            .iter()
+            .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
+            .collect();
         for (column, fill) in columns.iter_mut().zip(&state.fills) {
             column.fill = *fill;
         }
         let floats: Vec<bool> =
-            prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_())).collect();
+            prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
         tell_rounded(&mut columns, &floats, rounded);
 
         let mut side_effects = false;
@@ -649,6 +678,24 @@ impl Session {
             self.close_cursor(state).await?;
         }
         Ok((page.rows, end))
+    }
+
+    /// Asks what the types consist of that the client library cannot explain, such as a multirange
+    /// of the user. Most results have none, and then this asks nothing.
+    async fn learn_parts(
+        &self,
+        state: &mut State,
+        columns: &[Column],
+    ) -> Result<(), tokio_postgres::Error> {
+        let mut ids = Vec::new();
+        columns.iter().for_each(|column| unexplained(column.type_(), &mut ids));
+        ids.retain(|id| !state.parts.contains_key(id));
+        for id in ids {
+            let rows = self.client.query_typed(PARTS, &[(&id, Type::OID)]).await?;
+            let types = rows.iter().filter_map(|row| Type::from_oid(row.try_get(0).ok()?));
+            state.parts.insert(id, types.collect());
+        }
+        Ok(())
     }
 
     /// Whether the session sends floats with fewer digits than they have. Postgres does not report

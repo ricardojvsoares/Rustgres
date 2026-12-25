@@ -2,6 +2,7 @@
 
 use super::catalog::TableMeta;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio_postgres::{
     error::{ErrorPosition, SqlState},
     types::{Kind, Type},
@@ -158,12 +159,13 @@ impl Styles {
 }
 
 impl ColumnInfo {
-    pub fn new(name: &str, type_: &Type) -> Self {
+    pub fn new(name: &str, type_: &Type, parts: &TypeParts) -> Self {
         let type_name = match type_.kind() {
             Kind::Array(element) => format!("{}[]", element.name()),
             _ => type_.name().to_owned(),
         };
-        let depends = [Depends::Money, Depends::Names].into_iter().find(|on| on.is_in(type_));
+        let depends =
+            [Depends::Money, Depends::Names].into_iter().find(|on| on.is_in(type_, parts));
         ColumnInfo { name: name.to_owned(), type_name, fill: None, depends }
     }
 
@@ -205,6 +207,22 @@ impl ColumnInfo {
     }
 }
 
+/// What the types consist of that the client library cannot explain, by their ids.
+pub type TypeParts = HashMap<u32, Vec<Type>>;
+
+/// Adds the ids of the types in `type_` that the client library cannot explain.
+pub fn unexplained(type_: &Type, ids: &mut Vec<u32>) {
+    match type_.kind() {
+        Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
+            unexplained(of, ids);
+        }
+        Kind::Composite(fields) => fields.iter().for_each(|f| unexplained(f.type_(), ids)),
+        // Those of Postgres itself are known.
+        Kind::Simple if Type::from_oid(type_.oid()).is_none() => ids.push(type_.oid()),
+        _ => {}
+    }
+}
+
 /// The types that name an object in a schema.
 const NAMES: [&str; 9] = [
     "regclass",
@@ -221,7 +239,7 @@ const NAMES: [&str; 9] = [
 impl Depends {
     /// Looks into arrays, ranges, domains and composite types. It cannot look into a `record`, nor
     /// into a type of an extension.
-    pub fn is_in(self, type_: &Type) -> bool {
+    pub fn is_in(self, type_: &Type, parts: &TypeParts) -> bool {
         let is_known = Type::from_oid(type_.oid()).is_some();
         let own = match self {
             Depends::Floats => matches!(
@@ -242,9 +260,12 @@ impl Depends {
         };
         own || match type_.kind() {
             Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
-                self.is_in(of)
+                self.is_in(of, parts)
             }
-            Kind::Composite(fields) => fields.iter().any(|field| self.is_in(field.type_())),
+            Kind::Composite(fields) => fields.iter().any(|field| self.is_in(field.type_(), parts)),
+            Kind::Simple if !is_known => {
+                parts.get(&type_.oid()).is_some_and(|of| of.iter().any(|t| self.is_in(t, parts)))
+            }
             _ => false,
         }
     }

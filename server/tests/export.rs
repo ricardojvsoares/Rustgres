@@ -581,9 +581,11 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
         let client = db.client().await;
         client
             .batch_execute(
-                "create type fr as range (subtype = float8);
-                 create type mr as range (subtype = money);
+                "create type fr as range (subtype = float8, multirange_type_name = fmr);
+                 create type mr as range (subtype = money, multirange_type_name = mmr);
+                 create type deep as (a int, m mmr[]);
                  create type harmless as enum ('x');
+                 create type hr as range (subtype = numeric, multirange_type_name = hmr);
                  create domain price as money;
                  create type part as (a int, f float4[]);
                  create type named as (a int, r regclass);
@@ -624,6 +626,10 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
             ("row(row(1, null)::part, 1::money)::whole", "money", "Select its parts one by one"),
             ("row(1, 'pg_class')::named", "names", "Select its parts one by one"),
             ("mr(1::money, 2::money)", "money", "Select its parts one by one"),
+            // The client library knows nothing about multiranges of a user.
+            ("mmr(mr(1::money, 2::money))", "money", "Select its parts one by one"),
+            ("array[mmr(mr(1::money, 2::money))]", "money", "Select its parts one by one"),
+            ("row(1, array[mmr(mr(1::money, 2::money))])::deep", "money", "Select its parts"),
         ];
         for name in [
             "'pg_class'::regclass",
@@ -660,12 +666,14 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
             "point(1, 2)",
             "box(point(1, 2), point(3, 4))",
             "fr(1, 2)",
+            "fmr(fr(1, 2))",
+            "array[fmr(fr(1, 2))]",
             "row(1, array[1.5])::part",
         ];
         let harmless =
             "1 as a, 1.5::numeric as b, 'postgres'::regrole as c, 'public'::regnamespace as d,
                         now() as e, int4range(1, 2) as f,
-                        'x'::harmless as g, int4multirange(int4range(1, 2)) as i";
+                        'x'::harmless as g, hmr(hr(1, 2)) as h, int4multirange(int4range(1, 2)) as i";
         for rows in [1, 501] {
             for digits in ["1", "0", "-3", "3"] {
                 read(&format!("set extra_float_digits = {digits}")).await;
