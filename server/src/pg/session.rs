@@ -44,6 +44,7 @@ const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 /// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
 const CANCEL_ARRIVES: Duration = Duration::from_millis(100);
 const CURSOR: &str = "rustgres_c";
+const DOWNLOAD_STOPPED: &str = "The download was stopped.";
 /// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
 const REFINE: &str = "rustgres_r";
 
@@ -90,6 +91,8 @@ impl Default for Options {
 enum Stopped {
     ByUser,
     AfterMs(u64),
+    /// The browser does not wait for the file any more.
+    HungUp,
 }
 
 type Out = mpsc::Sender<Event>;
@@ -120,8 +123,8 @@ pub struct Session {
     stopped: watch::Sender<Option<Stopped>>,
     /// Held while a cancel is on its way to Postgres.
     cancelling: Mutex<()>,
-    /// Whether an export waits for the browser, and not for Postgres.
-    delivering: AtomicBool,
+    /// Whether Postgres has done what an export asked for, so that there is nothing to stop.
+    postgres_done: AtomicBool,
     exports: Exports,
     state: Mutex<State>,
 }
@@ -177,7 +180,7 @@ impl Session {
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
             cancelling: Mutex::default(),
-            delivering: AtomicBool::new(false),
+            postgres_done: AtomicBool::new(false),
             exports: Exports::new(BEGIN_WITHIN),
             state: Mutex::new(State {
                 cursor: None,
@@ -368,6 +371,7 @@ impl Session {
     async fn start(&self) -> MutexGuard<'_, State> {
         let state = self.state.lock().await;
         self.set_stopped(None);
+        self.postgres_done.store(false, Ordering::SeqCst);
         state
     }
 
@@ -418,7 +422,7 @@ impl Session {
         // A request that arrives between two steps of the work has no effect, so repeat it.
         loop {
             let ask = async {
-                let _ = self.canceller.cancel().await;
+                let _ = self.ask_to_stop().await;
                 tokio::time::sleep(CANCEL_AGAIN).await;
             };
             tokio::select! {
@@ -947,9 +951,13 @@ impl Session {
         let state = &mut *self.start().await;
         let mut rows = 0;
         let work = self.write_rows(state, &order, &mut rows, &out);
-        // Only the user can stop it.
-        let ended = self.stop_when(pending(), work).await;
-        if self.is_cancelled() && !matches!(ended, Err(Stop::Fail(_))) {
+        let hung_up = async {
+            out.closed().await;
+            Stopped::HungUp
+        };
+        let ended = self.stop_when(hung_up, work).await;
+        let stopped = self.stopped.borrow().is_some();
+        if stopped && !matches!(ended, Err(Stop::Fail(_))) {
             // The export did not wait for Postgres, which must not stop the tab's next statement.
             drop(self.cancelling.lock().await);
             tokio::time::sleep(CANCEL_ARRIVES).await;
@@ -957,7 +965,7 @@ impl Session {
         let error = match ended {
             Ok(true) => None,
             Ok(false) => Some("The export was cancelled.".into()),
-            Err(Stop::Closed) => Some("The download was stopped.".into()),
+            Err(Stop::Closed) => Some(DOWNLOAD_STOPPED.into()),
             Err(Stop::Fail(fail)) => Some(self.failed_page(state, fail).await.message),
         };
         state.touch();
@@ -979,24 +987,24 @@ impl Session {
         self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
         let fetch = format!("FETCH {EXPORT_BATCH} FROM {CURSOR}");
         loop {
+            // In this order, because a cancel looks at `postgres_done` after it has said so.
+            self.postgres_done.store(false, Ordering::SeqCst);
             if self.is_cancelled() {
                 return Ok(false);
+            }
+            if out.is_closed() {
+                return Err(Stop::Closed);
             }
             let before = *rows;
             let stream = self.client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
             let mut stream = pin!(stream);
             let mut wanted = true;
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    message = stream.next() => message,
-                    () = out.closed() => return Err(Stop::Closed),
-                };
-                match message {
-                    None => break,
-                    Some(Err(e)) => return Err(self.fail(e).into()),
+            while let Some(message) = stream.next().await {
+                // Postgres finishes a `FETCH` before it sends the first of its rows.
+                self.postgres_done.store(true, Ordering::SeqCst);
+                match message.map_err(|e| self.fail(e))? {
                     // After a cancel, the rest is thrown away, so that the statement ends.
-                    Some(Ok(SimpleQueryMessage::Row(row))) if wanted => {
+                    SimpleQueryMessage::Row(row) if wanted => {
                         *rows += 1;
                         let value = |i| row.try_get(i).map_err(PgFail::from);
                         let values: Vec<Option<&str>> =
@@ -1006,7 +1014,7 @@ impl Session {
                             wanted = self.deliver(std::mem::take(&mut part), out).await?;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    _ => {}
                 }
             }
             if !wanted {
@@ -1024,14 +1032,11 @@ impl Session {
     /// Hands over a part of the file. Returns false when the user cancelled before the browser
     /// took it, because a download can stand still for as long as the browser likes.
     async fn deliver(&self, part: Vec<u8>, out: &Parts) -> Result<bool, Stop> {
-        self.delivering.store(true, Ordering::SeqCst);
-        let delivered = tokio::select! {
+        tokio::select! {
             biased;
-            sent = out.send(part) => sent.map(|()| true).map_err(|_| Stop::Closed),
             () = self.cancelled() => Ok(false),
-        };
-        self.delivering.store(false, Ordering::SeqCst);
-        delivered
+            sent = out.send(part) => sent.map(|()| true).map_err(|_| Stop::Closed),
+        }
     }
 
     /// Waits for an export to end.
@@ -1165,9 +1170,13 @@ impl Session {
             return Ok(());
         }
         self.set_stopped(Some(Stopped::ByUser));
-        // Postgres is done with the rows that wait for the browser. Without a request, none can
-        // arrive too late.
-        if self.delivering.load(Ordering::SeqCst) {
+        self.ask_to_stop().await
+    }
+
+    /// Asks Postgres to stop, unless it has nothing left to do. Without a request, none can arrive
+    /// too late and stop the next statement.
+    async fn ask_to_stop(&self) -> Result<(), PgFail> {
+        if self.postgres_done.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.canceller.cancel().await
@@ -1223,6 +1232,10 @@ impl Session {
             Some(Stopped::AfterMs(ms)) => {
                 let seconds = ms as f64 / 1000.0;
                 fail.message = format!("Stopped after {seconds} s, the time limit in Settings.");
+            }
+            Some(Stopped::HungUp) => {
+                fail.kind = FailKind::Cancelled;
+                fail.message = DOWNLOAD_STOPPED.into();
             }
             None => {}
         }

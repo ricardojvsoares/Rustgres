@@ -815,6 +815,60 @@ async fn what_closes_a_result_ends_its_prepared_export() {
     .await;
 }
 
+/// The first `FETCH` of an export of this takes 15 s. Opening it is quick.
+const SLOW: &str = "select g, pg_sleep(case when g > 600 then 0.01 end)
+                    from generate_series(1, 2100) g";
+
+#[tokio::test]
+async fn hanging_up_stops_postgres() {
+    both(|db| async move {
+        let app = App::new().login().await;
+        let mut far = form(&db);
+        far["host"] = json!("127.0.0.1");
+        far["port"] = json!(slow_to_connect(&db).await);
+        let id = app.post("/api/connections", far).await.ok().json()["id"].clone();
+        let id = id.as_str().unwrap();
+        for old in [false, true] {
+            let result = open(&app, id, SLOW).await;
+            let (path, end) = match old {
+                false => prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await,
+                true => (
+                    format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x"),
+                    "/api/tabs/t/exports/k".into(),
+                ),
+            };
+            let waiting = tokio::spawn({
+                let app = app.clone();
+                async move { app.get(&path).await.status }
+            });
+            until(&db.client().await, &running("FETCH 2000")).await;
+            waiting.abort();
+            let next = async {
+                let end = app.get(&end).await.ok().json();
+                assert_eq!(end["error"], "The download was stopped.");
+                let body = json!({ "connectionId": id, "script": "select pg_sleep(0.6)" });
+                app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+            };
+            let limit = Duration::from_secs(6);
+            tokio::time::timeout(limit, next).await.expect("Postgres works on for nobody");
+        }
+
+        // While the rows arrive there is nothing to stop, and the result stays open.
+        let result = open(&app, id, LONG).await;
+        for _ in 0..3 {
+            let (path, end) =
+                prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+            let mut body = app.start("GET", &path, None, &[]).await.into_body();
+            body.frame().await.unwrap().unwrap();
+            drop(body);
+            app.get(&end).await.ok();
+            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=99999")).await;
+            assert_eq!(page.ok().lines().ok().rows().len(), 1);
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_stalled_download_can_be_cancelled() {
     both(|db| async move {
