@@ -26,7 +26,7 @@
   {#if canGoToEnd}
     <button class="quiet" disabled={!gridIsHere()} onclick={() => report(result.grid?.goToEnd() ?? Promise.resolve())}>Go to end</button>
   {/if}
-  <button class="icon" aria-label="Previous page" title="Previous page" disabled={at.page <= 1 || !gridIsHere()} onclick={() => result.grid?.goTo((at.page - 2) * size)}>
+  <button class="icon" aria-label="Previous page" title="Previous page" disabled={at.page <= 1} onclick={() => result.grid?.goTo((at.page - 2) * size)}>
     <span class="back"><Icon name="chevron" /></span>
   </button>
   <span class="numeric">Page {number(at.page)}{at.pages === undefined ? "" : ` of ${number(at.pages)}`}</span>

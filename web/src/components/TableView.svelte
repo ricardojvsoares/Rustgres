@@ -68,7 +68,7 @@
         <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
         <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
         {#if table.count}
-          <button disabled={!gridIsHere()} onclick={() => tool?.undo()}>Undo change</button>
+          <button onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
         {/if}
       {:else if table.reason}
