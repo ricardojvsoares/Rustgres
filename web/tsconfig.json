@@ -12,7 +12,8 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
   "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
   "include": ["src", "e2e", "*.ts"]
