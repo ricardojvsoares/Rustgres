@@ -13,6 +13,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 /// The connection given in `DATABASE_URL`.
 const ENV_ID: &str = "env";
@@ -205,22 +206,28 @@ async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
 
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
     refuse_env(&id)?;
-    app.catalogs.close(&id);
-    let connection = id.clone();
-    let tabs = app
-        .with_store(move |store| {
-            let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
-            let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
-            store.delete_connection(&id)?;
-            Ok(tabs)
-        })
-        .await?;
-    for tab in tabs {
-        app.sessions.close(&tab).await;
-    }
-    let imports = app.imports.clone();
-    to_the_end(async move { imports.close(&connection).await }).await?;
-    Ok(StatusCode::NO_CONTENT)
+    to_the_end(async move {
+        app.catalogs.close(&id);
+        let connection = id.clone();
+        let tabs = app
+            .with_store(move |store| {
+                let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
+                let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
+                store.delete_connection(&id)?;
+                Ok(tabs)
+            })
+            .await?;
+        // Together, because each may wait for a server that does not answer.
+        let mut closing = JoinSet::new();
+        for tab in tabs {
+            let sessions = app.sessions.clone();
+            closing.spawn(async move { sessions.close(&tab).await });
+        }
+        closing.spawn(async move { app.imports.close(&connection).await });
+        closing.join_all().await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?
 }
 
 pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {

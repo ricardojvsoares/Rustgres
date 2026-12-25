@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{running, until},
+    app::{App, form, running, until},
     both,
     importing::{begin, same},
     run,
@@ -18,6 +18,7 @@ use rustgres::{
     },
     store::SslMode,
 };
+use serde_json::json;
 use std::{
     sync::{
         Arc, Mutex,
@@ -215,6 +216,55 @@ async fn a_statement_without_a_reader_is_asked_again() {
             });
         }
         stopping.join_all().await;
+    })
+    .await;
+}
+
+/// A saved connection with three tabs that run a statement each. Their browser stays.
+async fn three_busy_tabs(between: &Between) -> (App, String) {
+    let app = App::new().login().await;
+    let mut form = form(&between.db);
+    // Only with TLS does a request to stop wait for an answer.
+    form["sslMode"] = json!("prefer");
+    let saved = app.post("/api/connections", form).await.ok().json();
+    let id = saved["id"].as_str().unwrap().to_owned();
+    for n in 0..3 {
+        let tab =
+            json!({ "connectionId": id, "title": "t", "sql": "", "position": n, "revision": 0 });
+        app.put(&format!("/api/tabs/t{n}"), tab).await.ok();
+        let run = json!({ "connectionId": id, "script": "select pg_sleep(60)" });
+        let path = format!("/api/tabs/t{n}/run");
+        let app = app.clone();
+        tokio::spawn(async move { app.post(&path, run).await });
+    }
+    until(&between.db.client().await, &sleeping(3)).await;
+    (app, id)
+}
+
+/// Each tab waits for the server, but not for the other tabs.
+#[tokio::test]
+async fn the_tabs_of_a_deleted_connection_are_stopped_together() {
+    both(|db| async move {
+        let between = Between::new(db, SslMode::Prefer).await;
+        let (app, id) = three_busy_tabs(&between).await;
+        between.be_silent(usize::MAX);
+        let deleted = timeout(LATE, app.delete(&format!("/api/connections/{id}"))).await;
+        assert_eq!(deleted.expect("it must end").status, 204);
+    })
+    .await;
+}
+
+/// The request is dropped right after it began, as when the browser is closed.
+#[tokio::test]
+async fn a_connection_is_deleted_to_the_end() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Prefer).await;
+        let (app, id) = three_busy_tabs(&between).await;
+        let path = format!("/api/connections/{id}");
+        let delete = app.delete(&path);
+        assert!(timeout(Duration::ZERO, delete).await.is_err(), "it was too fast");
+        until(&db.client().await, &sleeping(0)).await;
+        assert_eq!(app.get("/api/connections").await.ok().json(), json!([]));
     })
     .await;
 }

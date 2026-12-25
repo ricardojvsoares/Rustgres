@@ -79,3 +79,4 @@ In step 2 the `Canceller` gets a second case, which opens a channel and gives it
 - [x] An address is refused when it is not clear what an `@` in it belongs to, for `DATABASE_URL` and for an address that is pasted. `postgres://ana:pa@SECRET@db/shop` gave the host `SECRET@db`, which was shown, stored as plain text and looked up. The message says which characters to write as codes. An `@` in the value of a known option is fine.
 - [x] An unknown argument of the program is not repeated, because it can be an address.
 - [x] A statement whose reader has gone is asked to stop again until it ends, as for every other stop. One lost request left the tab blocked.
+- [x] Deleting a connection stops its tabs together and not one after another, 10 seconds each. It goes on when the browser has left.
