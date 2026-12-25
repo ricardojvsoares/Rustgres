@@ -289,13 +289,24 @@ fn json(text: &str) -> Vec<u8> {
 }
 
 /// Whether the text is a number in JSON and in SQL. NaN and the infinities are not.
+///
+/// Every number of an export comes here, so it looks at each byte once.
 fn is_number(text: &str) -> bool {
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let text = text.strip_prefix('-').unwrap_or(text);
-    let (text, exponent) = text.split_once('e').unwrap_or((text, "0"));
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
-    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-    digits(whole) && digits(fraction) && digits(exponent)
+    fn after_digits(bytes: &[u8]) -> Option<&[u8]> {
+        let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        (digits > 0).then(|| &bytes[digits..])
+    }
+    let end = || {
+        let mut rest = after_digits(text.strip_prefix('-').unwrap_or(text).as_bytes())?;
+        if let [b'.', fraction @ ..] = rest {
+            rest = after_digits(fraction)?;
+        }
+        if let [b'e', b'+' | b'-', exponent @ ..] | [b'e', exponent @ ..] = rest {
+            rest = after_digits(exponent)?;
+        }
+        Some(rest)
+    };
+    end().is_some_and(<[u8]>::is_empty)
 }
 
 /// Always true for whole values. The browser may hold only the start of a long one.
