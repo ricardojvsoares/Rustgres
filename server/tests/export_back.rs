@@ -151,7 +151,8 @@ async fn same(client: &Client, expected: &str, found: &str, about: &str) {
     let names = client
         .query(
             "select quote_ident(attname) from pg_attribute
-             where attrelid = $1::text::regclass and attnum > 0 order by attnum",
+             where attrelid = $1::text::regclass and attnum > 0 and not attisdropped
+             order by attnum",
             &[&expected],
         )
         .await
@@ -199,21 +200,6 @@ async fn every_type_is_read_back() {
             }
             let read = open_table(&app, &id, "public", "source").await;
             assert_eq!(read.one("done")["open"], more);
-            for format in ["insert", "copy"] {
-                let script =
-                    export(&app, "table", &read, json!({ "format": format, "table": table })).await;
-                for how in ["-f {}", "-v ON_ERROR_STOP=1 < {}", "-c '\\i {}'"] {
-                    assert_eq!(psql(&db, &script, how).await, (0, String::new()), "{format}");
-                    same(&client, "source", "target", format).await;
-                    client.batch_execute("truncate target").await.unwrap();
-                }
-                if format == "insert" {
-                    let script = String::from_utf8(script).unwrap();
-                    run(&app, &id, "script", &script).await.ok();
-                    same(&client, "source", "target", "insert in Rustgres").await;
-                    client.batch_execute("truncate target").await.unwrap();
-                }
-            }
             let columns = read.one("columns")["columns"].as_array().unwrap();
             let names = columns.iter().filter(|column| column["fill"] != "generated");
             let names = names.map(|column| column["name"].as_str().unwrap());
@@ -230,6 +216,30 @@ async fn every_type_is_read_back() {
                 };
                 same(&client, expected, "plain", from).await;
                 client.batch_execute("truncate plain").await.unwrap();
+            }
+            if !more {
+                // The file is right only where `lc_monetary` is the same.
+                let choices = json!({ "format": "insert", "table": table });
+                let refused = try_export(&app, "table", &read, choices).await;
+                assert!(refused.json()["error"]["message"].as_str().unwrap().contains("money"));
+                let drop = "alter table source drop m; alter table target drop m";
+                client.batch_execute(drop).await.unwrap();
+            }
+            let read = open_table(&app, &id, "public", "source").await;
+            for format in ["insert", "copy"] {
+                let script =
+                    export(&app, "table", &read, json!({ "format": format, "table": table })).await;
+                for how in ["-f {}", "-v ON_ERROR_STOP=1 < {}", "-c '\\i {}'"] {
+                    assert_eq!(psql(&db, &script, how).await, (0, String::new()), "{format}");
+                    same(&client, "source", "target", format).await;
+                    client.batch_execute("truncate target").await.unwrap();
+                }
+                if format == "insert" {
+                    let script = String::from_utf8(script).unwrap();
+                    run(&app, &id, "script", &script).await.ok();
+                    same(&client, "source", "target", "insert in Rustgres").await;
+                    client.batch_execute("truncate target").await.unwrap();
+                }
             }
         }
     })
