@@ -1,11 +1,12 @@
 import { untrack } from "svelte";
 import { api, ApiFail, errorText, request, wordless, type Cell, type Connection } from "../api";
-import { app, ask, report } from "../app.svelte";
-import type { CatalogObject } from "../catalog.svelte";
+import { app, ask } from "../app.svelte";
+import { catalog, type CatalogObject } from "../catalog.svelte";
 import type { Importing, Tab, View } from "../tab.svelte";
 import { tabs } from "../tabs.svelte";
+import { drafted, nameFrom, type Draft, type Kind } from "./create";
 import { guessEncoding, guessFormat, markedEncoding, parts, start, Unreadable, type Encoding, type FileType } from "./decode";
-import { choose, inOrder, leftOver, match, type Chosen, type TargetColumn } from "./match";
+import { choose, inOrder, leftOver, match, type Chosen, type Mapping, type TargetColumn } from "./match";
 import { Transfer, type End, type Now, type Outcome, type Problem } from "./transfer";
 import { sideEffects, type Affected, type Existing } from "./words";
 
@@ -41,13 +42,20 @@ export interface Warning {
 export type Misfit = Problem & Pick<Warning, "kind">;
 
 interface Answer {
-  columns: { name: string; kind: string }[];
+  columns: { name: string; kind: Kind }[];
   rows: { row: number; line: number; values: Cell[] | null; error: string | null }[];
   broken: { line: number; message: string } | null;
   delimiter: string | null;
   warnings: Warning[];
-  /** Why there are no warnings, or not all of them. */
+  /** Why there are no warnings, or not all of them. Also why a new table cannot be created. */
   reason: string | null;
+}
+
+/** Where a column of the file goes. Only a new column needs a type. */
+interface Sent {
+  from: string;
+  to: string;
+  kind?: Kind;
 }
 
 interface Target {
@@ -84,6 +92,8 @@ export class ImportState implements Importing {
   private chosenBefore = false;
   /** The ending of the last file. */
   private ending?: string;
+  /** Its whole name. */
+  private lastName?: string;
 
   schema = $state("");
   object = $state.raw<CatalogObject>();
@@ -95,14 +105,31 @@ export class ImportState implements Importing {
   /** The database that `object` is in. */
   private database: string;
   targetProblem = $state<string>();
+  /** Why the list of tables is missing. A table that is chosen already, or a new one, does not need it. */
+  tablesProblem = $state<string>();
   existing = $state<Existing>("keep");
   key = $state<string>();
   skipInvalid = $state(false);
   /** Where the columns go, for each table that was looked at. */
   private chosen = $state.raw<ReadonlyMap<number, Chosen>>(new Map());
 
-  /** `target` and `strategy` are what the values were checked for. `read` is how much of the file was, unless it was all of it. */
-  preview = $state.raw<Answer & { how: string; sent: ReadonlyMap<string, string>; target?: Target; strategy?: Strategy; read?: number }>();
+  /** Whether the import makes a new table. There is no `object` then. */
+  creating = $state(false);
+  /** The name of the new table, once the user typed one. */
+  private typed = $state<string>();
+  private drafts = $state.raw<ReadonlyMap<string, Draft>>(new Map());
+  /** The same while the first row holds no names. Those that the columns get instead mean something only in one file. */
+  private unnamed = $state.raw<ReadonlyMap<string, Draft>>(new Map());
+  /** The types that stopped the last import, for columns of the file. */
+  private wrong = $state.raw<ReadonlyMap<string, Kind>>(new Map());
+  /** Whether the new table was looked for after an end that nobody knows, and was not there. */
+  absent = $state(false);
+
+  /**
+   * `target`, `table`, `sent` and `strategy` are what the values were checked for. `read` is how
+   * much of the file was, unless it was all of it.
+   */
+  preview = $state.raw<Answer & { how: string; sent: Sent[]; target?: Target; table?: string; strategy?: Strategy; read?: number }>();
   loading = $state(false);
   /** Why the file cannot be read. */
   problem = $state.raw<{ message: string; suggestion?: Encoding }>();
@@ -171,6 +198,8 @@ export class ImportState implements Importing {
     if (file) {
       if (this.ending !== ending(file)) this.decided.clear();
       this.ending = ending(file);
+      if (this.lastName !== file.name) this.unnamed = new Map();
+      this.lastName = file.name;
     }
     this.chosenBefore = true;
     this.file = file;
@@ -179,6 +208,7 @@ export class ImportState implements Importing {
     this.preview = undefined;
     this.problem = undefined;
     this.refused = undefined;
+    this.wrong = new Map();
     this.refresh();
   }
 
@@ -225,8 +255,8 @@ export class ImportState implements Importing {
         if (!current()) return;
         if (!opened.text) throw new Unreadable("The file is empty, so there is nothing to import.");
         // The names are known only when the file was read in this way before.
-        const sent = this.preview?.how === how ? this.mapping : new Map<string, string>();
-        const { target, strategy } = this;
+        const sent = this.preview?.how === how ? this.columns : [];
+        const { target, newTable: table, strategy } = this;
         const answer = await this.ask(opened, sent).catch((e) => {
           // A proxy may take less than the server.
           if (current() && this.size && e instanceof ApiFail && e.status === 413) return null;
@@ -245,10 +275,10 @@ export class ImportState implements Importing {
           this.size++;
           continue;
         }
-        this.preview = { ...answer, how, sent, target, strategy, read: opened.last ? undefined : opened.read };
+        this.preview = { ...answer, how, sent, target, table, strategy, read: opened.last ? undefined : opened.read };
         this.problem = undefined;
         // Once more with the names, for the warnings.
-        if (JSON.stringify([...sent]) === JSON.stringify([...this.mapping])) break;
+        if (JSON.stringify(sent) === JSON.stringify(this.columns)) break;
       }
     } catch (e) {
       if (!current()) return;
@@ -278,11 +308,9 @@ export class ImportState implements Importing {
   }
 
   /** Returns null when the text is too long for one request. */
-  private async ask({ text, last }: { text: string; last: boolean }, sent: ReadonlyMap<string, string>): Promise<Answer | null> {
-    const { object, target } = this;
-    const into = object && target && !this.reason && sent.size
-      ? { schema: object.schema, table: object.name, columns: [...sent].map(([from, to]) => ({ from, to })), existing: this.strategy }
-      : undefined;
+  private async ask({ text, last }: { text: string; last: boolean }, columns: Sent[]): Promise<Answer | null> {
+    const known = this.creating || (this.object && this.target);
+    const into = known && !this.reason && columns.length ? { ...this.destination, columns, existing: this.strategy } : undefined;
     const body = { format: this.format, text, last, into };
     // As JSON, some characters take six bytes. The server may hang up on too many without a word.
     if (this.size && new Blob([JSON.stringify(body)]).size > MOST) return null;
@@ -298,20 +326,81 @@ export class ImportState implements Importing {
 
   setSchema(schema: string) {
     this.schema = schema;
-    this.setTable(undefined);
+    this.setTable(undefined, this.creating);
     void this.loadTables();
   }
 
-  setTable(object: CatalogObject | undefined) {
+  /** Chooses a table, a new one, or none. */
+  setTable(object: CatalogObject | undefined, creating = false) {
+    this.aim(object, creating);
+    void this.loadTarget();
+  }
+
+  private aim(object: CatalogObject | undefined, creating = false) {
     this.object = object;
+    this.creating = creating;
     // Another menu may look for the screen of this table.
     this.view.schema = this.schema;
     this.view.object = object;
-    this.tab.title = object ? `Import into ${object.name}` : "Import";
+    // The name would change while it is typed.
+    this.tab.title = object ? `Import into ${object.name}` : creating ? "Import into a new table" : "Import";
     this.existing = "keep";
     this.key = undefined;
     this.refused = undefined;
-    void this.loadTarget();
+  }
+
+  get tableName() {
+    return this.typed ?? (this.file ? nameFrom(this.file.name) : "");
+  }
+
+  /** Whether the user typed the name of the new table. */
+  get isNamed() {
+    return this.typed !== undefined;
+  }
+
+  setName(name: string) {
+    this.typed = name;
+    this.drafting();
+  }
+
+  /** Changes what becomes of a column of the file in a new table. */
+  setDraft(from: string, change: Draft) {
+    const drafts = new Map(this.decisions).set(from, { ...this.decisions.get(from), ...change });
+    if (this.hasNames) this.drafts = drafts;
+    else this.unnamed = drafts;
+    this.drafting(change.name !== undefined);
+  }
+
+  private get hasNames() {
+    return this.type !== "csv" || this.csv.header;
+  }
+
+  private get decisions() {
+    return this.hasNames ? this.drafts : this.unnamed;
+  }
+
+  private drafting(typing = true) {
+    // It was about another name or type.
+    this.refused = undefined;
+    this.refresh(typing);
+  }
+
+  /** Which table is to be created. Absent when it is there already. */
+  private get newTable() {
+    return this.creating ? JSON.stringify([this.schema, this.tableName]) : undefined;
+  }
+
+  /** The table, as the server wants to hear it. */
+  private get destination() {
+    if (this.creating) return { schema: this.schema, table: this.tableName, create: true };
+    return { schema: this.object!.schema, table: this.object!.name };
+  }
+
+  /** The full name of the table, whether it exists or not. */
+  get place() {
+    if (!this.creating && !this.object) return "";
+    const { schema, table } = this.destination;
+    return `${schema}.${table}`;
   }
 
   private get connection() {
@@ -328,21 +417,23 @@ export class ImportState implements Importing {
     if (this.database === this.where) void this.loadTarget();
     else {
       this.database = this.where;
-      this.setTable(undefined);
+      // What a new table will be has nothing to do with what is there.
+      this.setTable(undefined, this.creating);
     }
     void this.loadTables();
   }
 
   /** Only the newest list counts, and none is shown before it is there. */
-  private async loadTables() {
+  async loadTables() {
     const { schema } = this;
     const turn = ++this.lists;
     this.tables = undefined;
+    this.tablesProblem = undefined;
     try {
       const all = await api<CatalogObject[]>("GET", `${this.path}/catalog/objects?${new URLSearchParams({ schema })}`);
       if (turn === this.lists) this.tables = all.filter((object) => object.kind === "table");
     } catch (e) {
-      if (turn === this.lists) [this.tables, this.targetProblem] = [[], errorText(e)];
+      if (turn === this.lists) [this.tables, this.tablesProblem] = [[], errorText(e)];
     }
   }
 
@@ -351,6 +442,7 @@ export class ImportState implements Importing {
     const turn = ++this.targets;
     this.target = undefined;
     this.targetProblem = undefined;
+    if (this.creating) return this.refresh();
     if (!object) return;
     try {
       const query = new URLSearchParams({ schema: object.schema, table: object.name });
@@ -387,7 +479,13 @@ export class ImportState implements Importing {
   }
 
   names = $derived(this.preview?.columns.map((column) => column.name) ?? []);
-  mapping = $derived(match(this.names, this.target?.columns ?? [], this.choices));
+  /** The columns of the file as those of a new table. */
+  drafted = $derived(new Map(drafted(this.preview?.columns ?? [], this.decisions).map((column) => [column.from, column])));
+  private columns = $derived.by((): Sent[] => {
+    if (this.creating) return [...this.drafted.values()].filter(({ out }) => !out).map(({ from, to, kind }) => ({ from, to, kind }));
+    return [...match(this.names, this.target?.columns ?? [], this.choices)].map(([from, to]) => ({ from, to }));
+  });
+  mapping: Mapping = $derived(new Map(this.columns.map(({ from, to }) => [from, to])));
   rest = $derived(leftOver(this.names, this.target?.columns ?? [], this.mapping));
 
   private get choices(): Chosen {
@@ -412,19 +510,22 @@ export class ImportState implements Importing {
     // Only when rows are updated, a JSON object has to name every column.
     const updates = (strategy?: Strategy) => strategy?.rows === "match" && strategy.update;
     if (this.preview?.target !== this.target || updates(this.preview?.strategy) !== updates(this.strategy)) return [];
-    const sent = this.preview?.sent;
-    return (this.preview?.warnings ?? []).filter(({ column }) => sent?.get(column) === this.mapping.get(column));
+    // The name of a new column says nothing about its values, and the type of an old one is its own.
+    const judged = (columns: Sent[]) => new Map(columns.map(({ from, to, kind }) => [from, kind ?? to]));
+    const [sent, now] = [judged(this.preview?.sent ?? []), judged(this.columns)];
+    return (this.preview?.warnings ?? []).filter(({ column }) => sent.get(column) === now.get(column));
   });
 
-  /** Why the values were not checked, or not all of them. */
+  /** Why the values were not checked, or not all of them. For a new table also why it cannot be created. */
   unchecked = $derived.by(() => {
-    const { reason, target, strategy, sent, warnings } = this.preview ?? {};
-    if (!reason || target !== this.target || JSON.stringify(strategy) !== JSON.stringify(this.strategy)) return null;
+    const { reason, target, table, strategy, sent, warnings } = this.preview ?? {};
+    if (!reason || target !== this.target || table !== this.newTable || JSON.stringify(strategy) !== JSON.stringify(this.strategy)) return null;
     // It may be about a column that was not chosen then.
-    if (JSON.stringify([...sent!]) !== JSON.stringify([...this.mapping])) return null;
+    if (JSON.stringify(sent) !== JSON.stringify(this.columns)) return null;
     // A column without a value is said by itself, and so is what the review was refused for.
-    if (this.rest.required.length || (this.refused && errorText(this.refused) === reason)) return null;
-    return warnings!.length ? reason : `Values were not checked: ${reason}`;
+    if (this.rest.required.length || (this.refused && errorText(this.refused) === reason) || this.blocked === reason) return null;
+    // The values for a new table are checked even when it cannot be created, and the answer does not tell.
+    return warnings!.length || table ? reason : `Values were not checked: ${reason}`;
   });
 
   /** Whether the server left warnings out, so that nobody knows how many there are. */
@@ -475,10 +576,11 @@ export class ImportState implements Importing {
   /** What must be done before the import can be reviewed. */
   get blocked(): string | null {
     if (!this.file) return "Choose a file first.";
-    if (this.object?.schema !== this.schema) return "Choose a table first.";
+    if (!this.creating && this.object?.schema !== this.schema) return "Choose a table first.";
     if (this.reason || this.targetProblem || this.problem || (this.isCurrent && this.preview!.broken)) return "This cannot be imported.";
-    if (!this.target || !this.isCurrent) return "Reading…";
-    if (!this.mapping.size) return "Choose where at least one column goes.";
+    if (!(this.creating || this.target) || !this.isCurrent) return "Reading…";
+    if (this.creating && !this.tableName) return "The new table needs a name.";
+    if (!this.mapping.size) return this.creating ? "Choose at least one column." : "Choose where at least one column goes.";
     const { required } = this.rest;
     if (required.length) return required.length === 1 ? `${required[0]} needs a value.` : `${required.length} columns need a value.`;
     return this.mismatch;
@@ -489,14 +591,13 @@ export class ImportState implements Importing {
   /** Has the server prepare the import and write the SQL. */
   async review() {
     if (this.blocked) return;
-    const { schema, name: table } = this.object!;
     const step: Step = { name: "review" };
     this.step = step;
     this.refused = undefined;
     try {
       const begun = await api<{ id: string; sql: string; affects: Affected[] }>("POST", `${this.path}/imports`, {
-        schema, table, format: this.format, seen: this.names, existing: this.strategy, skipInvalid: this.skipInvalid,
-        columns: [...this.mapping].map(([from, to]) => ({ from, to })),
+        ...this.destination, format: this.format, columns: this.columns, seen: this.names, existing: this.strategy,
+        skipInvalid: this.skipInvalid,
       });
       await this.readConnection().catch((e) => {
         this.undo(begun.id).catch(() => {});
@@ -514,7 +615,7 @@ export class ImportState implements Importing {
   /**
    * Another window may have changed the connection since it was read here, and the question names its
    * database. The server undoes an import whose connection changes after it has begun, so what is
-   * read now is what the import goes by.
+   * read now is what the import goes by. After the import it tells whether its table is still in reach.
    */
   private async readConnection() {
     const { connectionId } = this.tab;
@@ -597,8 +698,64 @@ export class ImportState implements Importing {
     this.id = id;
     this.step = { name: "run", cancelling: false, now: { saving: false, read: 0, rows: 0, waiting: false, stuck: false } };
     const end = await this.transfer.run();
+    const { creating } = this;
+    if (creating) this.learn(end);
     this.step = { name: "end", end };
-    if (end.kind === "saved" || end.kind === "unknown") this.outdate(end.kind);
+    if (end.kind !== "saved" && end.kind !== "unknown") return;
+    if (creating) this.showNew();
+    else this.outdate(end.kind);
+  }
+
+  /** Remembers what the end says about the new table. */
+  private learn(end: End) {
+    this.absent = false;
+    this.wrong = new Map();
+    if (end.kind === "saved") {
+      // From now on it is a table like any other, and the next new one is not this one.
+      this.aim(end.outcome.created);
+      this.typed = undefined;
+      this.drafts = this.unnamed = new Map();
+    } else if (end.kind === "failed") {
+      const failed = new Set(problemsOf(end.error)?.first.map(({ column }) => column));
+      // The server shortens a long name.
+      const is = (name: string) => failed.has(name) || [...failed].some((column) => column?.endsWith("…") && name.startsWith(column.slice(0, -1)));
+      this.wrong = new Map(this.columns.filter(({ from }) => is(from)).map(({ from, kind }) => [from, kind!]));
+    }
+  }
+
+  /** Columns whose type stopped the last import, as long as it is still chosen. */
+  get misfitting() {
+    return this.columns.filter(({ from, kind }) => kind && this.wrong.get(from) === kind).map(({ from }) => from);
+  }
+
+  /** Has the explorer read the schema of the new table again. Another connection has another explorer. */
+  private showNew() {
+    if (app.connectionId === this.tab.connectionId) void catalog.refreshSchema(this.schema);
+  }
+
+  /**
+   * Refuses to look for the table of the import in another database, where the same name or number
+   * means another table. Returns whether the user still waits here.
+   */
+  private async canReach() {
+    await this.readConnection();
+    if (!this.connection) throw new Error("The connection was deleted.");
+    if (this.database !== this.where) throw new Error("The connection goes to another database now, and the import went to the one before.");
+    return tabs.active === this.tab;
+  }
+
+  /** Opens the new table, if it is there. After an end that nobody knows, only the user can tell when to look. */
+  async look() {
+    this.absent = false;
+    if (!(await this.canReach())) return;
+    const query = new URLSearchParams({ schema: this.schema });
+    const all = await api<CatalogObject[]>("GET", `${this.path}/catalog/objects?${query}`);
+    // The user may be somewhere else by now.
+    if (tabs.active !== this.tab) return;
+    const found = all.find((object) => object.kind === "table" && object.name === this.tableName);
+    this.showNew();
+    if (found) tabs.openObject(found);
+    else this.absent = true;
   }
 
   /** Tells the tabs that show the table. Their staged changes are for the user to decide on. */
@@ -627,14 +784,16 @@ export class ImportState implements Importing {
 
   /** The table that rows go into, for a sentence about it. */
   get into() {
-    return this.object?.name ?? "";
+    return this.creating ? `the new table ${this.tableName}` : (this.object?.name ?? "");
   }
 
   async mayLeave(action: string) {
     if (!this.busy) return true;
     const sure = await ask({
-      title: `Stop the import into ${this.object!.name}?`,
-      text: `${action} stops it, and nothing is written to the table. Only when Postgres has saved the rows already, they stay.`,
+      title: `Stop the import into ${this.into}?`,
+      text: this.creating
+        ? `${action} stops it, and the table is not created. Only when Postgres has saved it already, it stays.`
+        : `${action} stops it, and nothing is written to the table. Only when Postgres has saved the rows already, they stay.`,
       confirm: "Stop the import",
     });
     // It may have ended behind the question, and its screen is about to go.
@@ -645,7 +804,11 @@ export class ImportState implements Importing {
   /** Says how an import ended that has no screen any more. When it was stopped, that is what was asked for. */
   private say(end: End) {
     if (end.kind === "saved") app.notice = `It was too late to stop the import into ${this.into}. Its rows were saved.`;
-    if (end.kind === "unknown") app.notice = `Nobody can tell whether the rows of the import into ${this.into} were saved. Look before you import them again.`;
+    if (end.kind === "unknown") {
+      app.notice = this.creating
+        ? `Nobody can tell whether ${this.into} was created. Look before you import the file again.`
+        : `Nobody can tell whether the rows of the import into ${this.into} were saved. Look before you import them again.`;
+    }
   }
 
   async leave(closing = false) {
@@ -668,9 +831,10 @@ export class ImportState implements Importing {
     await Promise.race([stopped, new Promise((done) => setTimeout(done, LEAVE_WITHIN))]);
   }
 
-  openTable() {
+  async openTable() {
+    if (!(await this.canReach())) return;
     const { table } = tabs.openObject(this.object!);
-    if (table?.outdated && !table.count) report(table.reload());
+    if (table?.outdated && !table.count) await table.reload();
   }
 }
 

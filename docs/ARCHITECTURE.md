@@ -58,7 +58,9 @@ piece at a time. At the end the table is compared with what the import began wit
 and from then on nobody can change its columns. `pg/import/check.rs` checks every
 value against its column's type. Only then `pg/import/existing.rs` takes the lock
 of a writer, or a stronger one to replace all rows, looks at the table once more,
-and moves the rows with one `INSERT … SELECT` and `json_to_record`. An import that
+and moves the rows with one `INSERT … SELECT` and `json_to_record`. A new table is
+created by `pg/import/create.rs` between the check and the `INSERT`, and not
+earlier, because others who want its name then have to wait. An import that
 fails, is cancelled or is dropped halfway loses its connection, so Postgres undoes
 all of it. A preview goes the same way and always ends like that.
 
@@ -97,7 +99,8 @@ it through `GridTools`, which the result holds while its grid is on screen.
 pressed meanwhile.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
-columns with those of the table, and sends the parts one after the other.
+columns with those of the table or drafts a new one, and sends the parts one after
+the other.
 `transfer.ts` repeats only what the server recognises as repeated, and when nobody
 can know whether the rows were saved, it says so. `ImportState` belongs to the tab,
 so an import goes on while another tab is shown. The rest of the page knows only
