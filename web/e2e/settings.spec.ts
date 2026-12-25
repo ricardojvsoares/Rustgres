@@ -170,3 +170,15 @@ test("the defaults come back, and shortcuts are listed", async ({ workspace: pag
   const list = page.getByRole("dialog", { name: "Settings" });
   for (const keys of ["Ctrl+Enter", "Ctrl+Shift+F", "Ctrl+S", "Alt+J", "Ctrl+,"]) await expect(list).toContainText(keys);
 });
+
+test("the licences of what Rustgres contains open with the keyboard", async ({ workspace: page }) => {
+  await page.keyboard.press("Control+,");
+  await page.getByRole("dialog", { name: "Settings" }).getByRole("button", { name: "Reset panels" }).focus();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "Licences" })).toBeFocused();
+  const opened = page.waitForEvent("popup");
+  await page.keyboard.press("Enter");
+  const text = (await opened).locator("body");
+  await expect(text).toContainText("tokio ");
+  await expect(text).toContainText("svelte ");
+});
