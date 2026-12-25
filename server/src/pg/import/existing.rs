@@ -1,6 +1,9 @@
 //! What happens to the rows that are in the table already, and the statements that write.
 
-use super::{CHANGED, Import, ImportFail, Layout, Problems, Rows, Target, insert_sql, unsuitable};
+use super::{
+    CHANGED, Import, ImportFail, Layout, Problems, Rows, Target, create::Create, insert_sql,
+    unsuitable,
+};
 use crate::pg::{
     catalog::TableMeta,
     edit::{self, quote},
@@ -401,6 +404,7 @@ fn check_match(key: &[String], update: bool, chosen: &[&str], state: &State) -> 
 }
 
 /// The statements that write to the table.
+#[derive(Default)]
 pub(super) struct Plan {
     existing: Existing,
     table: u32,
@@ -408,6 +412,8 @@ pub(super) struct Plan {
     only: bool,
     /// The user was told about these. Empty unless the table is replaced.
     pub(super) affects: Vec<Affected>,
+    /// Makes the table, when it is a new one.
+    pub(super) create: Option<Create>,
     lock: String,
     delete: String,
     /// Tells whether a row was not deleted.
@@ -438,7 +444,7 @@ impl Plan {
             true => format!("ONLY {}", edit::target(meta)),
             false => edit::target(meta),
         };
-        let insert = insert_sql(meta, targets);
+        let insert = insert_sql(&edit::target(meta), targets);
         let insert = match &existing {
             Existing::Keep | Existing::Replace => insert,
             Existing::Match { key, update } => matching(&insert, key, *update, targets),
@@ -448,6 +454,7 @@ impl Plan {
             table: meta.oid,
             only: state.has_heirs,
             affects,
+            create: None,
             lock: format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"),
             delete: format!("DELETE FROM {table}"),
             left: format!("SELECT EXISTS (SELECT FROM {table})"),
@@ -455,9 +462,17 @@ impl Plan {
         }
     }
 
-    /// Everything that `write` does to the table.
+    /// The plan for a table that has to be created.
+    pub(super) fn create(create: Create, insert: String) -> Plan {
+        Plan { create: Some(create), insert, ..Plan::default() }
+    }
+
+    /// Everything that happens to the table.
     pub(super) fn sql(&self) -> String {
         let Plan { lock, delete, insert, .. } = self;
+        if let Some(create) = &self.create {
+            return format!("{};\n{insert}", create.sql);
+        }
         match self.existing {
             Existing::Keep | Existing::Match { .. } => insert.clone(),
             Existing::Replace => format!("{lock};\n{delete};\n{insert}"),
@@ -683,7 +698,8 @@ impl Import {
                 (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
             let message = format!("The same key is in line {first}.");
             let column = names.join(", ");
-            problems.add(number.unsigned_abs(), line.unsigned_abs(), Some(&column), &message);
+            let mistake = (Some(&*column), message);
+            problems.add(number.unsigned_abs(), line.unsigned_abs(), &[mistake], MAX_PROBLEMS);
         }
         match found.first() {
             Some(row) => {

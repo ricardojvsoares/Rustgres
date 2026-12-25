@@ -22,7 +22,8 @@ Postgres servers
 Handlers in `http/` check the request and pass it on. They hold no SQL.
 
 **Connections to Postgres.** `ConnConfig::connect` in `pg/connect.rs` is the only
-place that opens one.
+place that opens one. With it comes a `Canceller`, the only way to stop what the
+connection is running. Both give up after 10 seconds without an answer.
 
 - Each tab has its own, a `Session` in `pg/session.rs`. `pg/registry.rs` finds it
   by tab, and closes it 10 minutes after the browser's last sign of life, unless
@@ -65,7 +66,9 @@ piece at a time. At the end the table is compared with what the import began wit
 and from then on nobody can change its columns. `pg/import/check.rs` checks every
 value against its column's type. Only then `pg/import/existing.rs` takes the lock
 of a writer, or a stronger one to replace all rows, looks at the table once more,
-and moves the rows with one `INSERT … SELECT` and `json_to_record`. An import that
+and moves the rows with one `INSERT … SELECT` and `json_to_record`. A new table is
+created by `pg/import/create.rs` between the check and the `INSERT`, and not
+earlier, because others who want its name then have to wait. An import that
 fails, is cancelled or is dropped halfway loses its connection, so Postgres undoes
 all of it. A preview goes the same way and always ends like that.
 
@@ -94,7 +97,8 @@ what Postgres said, as received.
   markup. `Grid.svelte` draws only the visible cells.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
-columns with those of the table, and sends the parts one after the other.
+columns with those of the table or drafts a new one, and sends the parts one after
+the other.
 `transfer.ts` repeats only what the server recognises as repeated, and when nobody
 can know whether the rows were saved, it says so. `ImportState` belongs to the tab,
 so an import goes on while another tab is shown. The rest of the page knows only
@@ -122,6 +126,12 @@ the interface `Importing`, and downloads the screen when it is opened.
   are. In a script, a number stands without quotes only when `is_number` says so.
   `tests/export_back.rs` runs the scripts with the real `psql`.
 - A saved password goes only to the host and port it was saved for.
+- Every field that holds a password, a key, or a text with one in it, is a
+  `Secret` from `secret.rs`. It prints as stars, so keep `derive(Debug)` on the
+  type around it. Never put what `expose` returns, or a part of an address that
+  could not be read, into a message.
+- Stop a statement with the `Canceller`, never with the cancel token of the
+  library. That one can only connect directly, and an SSH tunnel will need more.
 - State that outlives a component must not be created in its scope, because every
   `$derived` in it stops with the component and keeps its last value. Give it a
   scope with `$effect.root`, as `ImportState.open` does.

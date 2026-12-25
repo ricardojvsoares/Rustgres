@@ -157,7 +157,7 @@ pub async fn schema(client: &Client, name: &str) -> Result<Option<SchemaDetails>
     }))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Object {
     pub oid: u32,
     pub schema: String,

@@ -125,9 +125,10 @@ it. Nothing changes before you choose **Apply**.
 **Import a file** in the menu of a table or schema adds the rows of a CSV, JSON
 or JSONL file to a table. You can also drop a file on an open table. Match the
 columns, and choose what happens to rows that are there already: keep them,
-update or keep those with the same key, or delete them all first. Values that do
-not fit are marked before you import. You see the SQL first, and if anything
-fails, nothing changes.
+update or keep those with the same key, or delete them all first. Choose **New
+table…** to create the table from the file, with names and types that you can
+change. Values that do not fit are marked before you import. You see the SQL
+first, and if anything fails, nothing changes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/import-dark.png">
@@ -215,7 +216,7 @@ On a Mac, use `Cmd` instead of `Ctrl`. The full list is under **Settings**,
 |---|---|---|
 | `RUSTGRES_PASSWORD` | none, required | The password to log in with |
 | `RUSTGRES_PASSWORD_FILE` | | A file that holds the password, instead of the variable above |
-| `DATABASE_URL` | | A connection that is always in the list |
+| `DATABASE_URL` | | A connection that is always in the list. In a password, write `@` as `%40`, `/` as `%2F` and `?` as `%3F` |
 | `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved database passwords. Create one with `openssl rand -hex 32` |
 | `RUSTGRES_SECURE_COOKIE` | `false` | Set to `true` behind HTTPS |
 | `RUSTGRES_PORT` | `8432` | The port inside the container |

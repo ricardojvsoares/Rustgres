@@ -1,4 +1,4 @@
-use crate::{AppState, config::Config, error::ApiError, store::Cipher};
+use crate::{AppState, config::Config, error::ApiError, secret::Secret, store::Cipher};
 use axum::{
     Json,
     extract::{Request, State},
@@ -61,7 +61,7 @@ struct Tokens {
 impl Auth {
     pub fn new(config: &Config, cipher: Cipher) -> Auth {
         Auth {
-            password: hash(&config.password),
+            password: hash(config.password.expose()),
             secure_cookie: config.secure_cookie,
             cipher,
             state: Mutex::default(),
@@ -161,7 +161,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 #[derive(Deserialize)]
 pub struct Login {
-    password: String,
+    password: Secret,
 }
 
 pub async fn login(
@@ -169,7 +169,7 @@ pub async fn login(
     headers: HeaderMap,
     Json(body): Json<Login>,
 ) -> Response {
-    let tokens = match app.auth.login(&body.password, &headers) {
+    let tokens = match app.auth.login(body.password.expose(), &headers) {
         Ok(tokens) => tokens,
         Err(response) => return response,
     };

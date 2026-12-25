@@ -3,6 +3,7 @@ use crate::{
     AppState,
     error::ApiError,
     pg::connect::ConnConfig,
+    secret::Secret,
     store::{SavedConnection, SslMode},
 };
 use axum::{
@@ -10,8 +11,9 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 
 /// The connection given in `DATABASE_URL`.
 const ENV_ID: &str = "env";
@@ -30,13 +32,19 @@ pub struct Form {
     database: String,
     user: String,
     /// `None` means the saved password.
-    password: Option<String>,
+    #[serde(serialize_with = "reveal")]
+    password: Option<Secret>,
     ssl_mode: SslMode,
     ca_cert: Option<String>,
     read_only: bool,
     color: Option<String>,
     #[serde(default)]
     default_schema: Option<String>,
+}
+
+/// Sends a password back to the user, who has just pasted it as part of an address.
+fn reveal<S: Serializer>(password: &Option<Secret>, to: S) -> std::result::Result<S::Ok, S::Error> {
+    password.as_ref().map(Secret::expose).serialize(to)
 }
 
 impl Form {
@@ -92,7 +100,7 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
         let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
         let c = saved.ok_or_else(|| ApiError::not_found("The connection"))?;
         Ok(ConnConfig {
-            password: store.connection_password(&id)?,
+            password: store.connection_password(&id)?.map(Secret::from),
             host: c.host,
             port: c.port,
             database: c.database,
@@ -117,7 +125,7 @@ fn check_same_server(saved: &ConnConfig, form: &Form) -> Result<()> {
 
 /// `main` has already checked that the address is valid.
 fn env_connection(app: &AppState) -> Option<ConnConfig> {
-    ConnConfig::from_url(app.config.database_url.as_deref()?).ok()
+    ConnConfig::from_url(app.config.database_url.as_ref()?.expose()).ok()
 }
 
 fn refuse_env(id: &str) -> Result<()> {
@@ -153,7 +161,8 @@ pub async fn list(State(app): State<AppState>) -> Result<Json<Vec<SavedConnectio
 async fn save(app: &AppState, id: String, form: Form) -> Result<Json<SavedConnection>> {
     app.with_store(move |store| {
         let password = form.password.clone();
-        store.save_connection(&form.into_saved(id.clone()), password.as_deref())?;
+        let password = password.as_ref().map(|password| password.expose().as_str());
+        store.save_connection(&form.into_saved(id.clone()), password)?;
         let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
         saved.map(Json).ok_or_else(|| ApiError::not_found("The connection"))
     })
@@ -197,22 +206,28 @@ async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
 
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
     refuse_env(&id)?;
-    app.catalogs.close(&id);
-    let connection = id.clone();
-    let tabs = app
-        .with_store(move |store| {
-            let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
-            let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
-            store.delete_connection(&id)?;
-            Ok(tabs)
-        })
-        .await?;
-    for tab in tabs {
-        app.sessions.close(&tab).await;
-    }
-    let imports = app.imports.clone();
-    to_the_end(async move { imports.close(&connection).await }).await?;
-    Ok(StatusCode::NO_CONTENT)
+    to_the_end(async move {
+        app.catalogs.close(&id);
+        let connection = id.clone();
+        let tabs = app
+            .with_store(move |store| {
+                let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
+                let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
+                store.delete_connection(&id)?;
+                Ok(tabs)
+            })
+            .await?;
+        // Together, because each may wait for a server that does not answer.
+        let mut closing = JoinSet::new();
+        for tab in tabs {
+            let sessions = app.sessions.clone();
+            closing.spawn(async move { sessions.close(&tab).await });
+        }
+        closing.spawn(async move { app.imports.close(&connection).await });
+        closing.join_all().await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?
 }
 
 pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {
@@ -230,7 +245,7 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
         port: form.port,
         database: form.database,
         user: form.user,
-        password: password.filter(|p| !p.is_empty()),
+        password: password.filter(|p| !p.expose().is_empty()),
         ssl_mode: form.ssl_mode,
         ca_cert: form.ca_cert,
         read_only: form.read_only,
@@ -245,11 +260,12 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
 
 #[derive(Deserialize)]
 pub struct Url {
-    url: String,
+    /// It may contain a password.
+    url: Secret,
 }
 
 pub async fn parse_url(Json(body): Json<Url>) -> Result<Json<Form>> {
-    let c = ConnConfig::from_url(&body.url).map_err(ApiError::invalid)?;
+    let c = ConnConfig::from_url(body.url.expose()).map_err(ApiError::invalid)?;
     Ok(Json(Form {
         id: None,
         name: String::new(),
@@ -264,4 +280,20 @@ pub async fn parse_url(Json(body): Json<Url>) -> Result<Json<Form>> {
         color: None,
         default_schema: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_form_does_not_print_its_password() {
+        let form = json!({ "name": "shop", "host": "db", "port": 5432, "database": "shop",
+            "user": "ana", "password": "hidden", "sslMode": "disable", "caCert": null,
+            "readOnly": false, "color": null });
+        let form: Form = serde_json::from_value(form).unwrap();
+        let printed = format!("{form:?} {form:#?}");
+        assert!(printed.contains("shop"), "{printed}");
+        assert!(!printed.contains("hidden"), "{printed}");
+    }
 }

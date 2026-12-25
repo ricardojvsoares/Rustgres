@@ -626,6 +626,8 @@ fn types_from_text() {
         (&["2000-02-29", "NULL", "9999-12-31"], Kind::Date),
         (&["2024-02-29", "2024-01-01T10:00", "2024-01-01 10:00:59.123456"], Kind::Timestamp),
         (&["2024-01-01T10:00", "2024-02-29"], Kind::Timestamp),
+        // Nothing is rounded when the decimals that Postgres does not keep are zeros.
+        (&["2024-01-01 10:00:00.1234560", "2024-01-01 10:00:00.000000000"], Kind::Timestamp),
         (
             &["2024-01-01T10:00:00Z", "2024-01-01 10:00:00+05:30", "2024-01-01 10:00:00-03"],
             Kind::Timestamptz,
@@ -640,6 +642,9 @@ fn types_from_text() {
     ];
     for (values, expected) in cases {
         assert_eq!(kind_of(values), *expected, "{values:?}");
+        // An import that uses the type keeps these values.
+        let mut values = values.iter().filter(|text| **text != "NULL");
+        assert_eq!(values.find(|text| expected.refuses(text).is_some()), None);
     }
 }
 
@@ -668,6 +673,9 @@ fn values_that_would_change_are_text() {
         &["2024-01-01T"],
         &["2024-01-01T10:00:00."],
         &["2024-01-01 10:00:00.1234567"],
+        &["2024-01-01 10:00:00.0000001Z"],
+        // Several types have this value.
+        &["infinity"],
         &["2024-01-01 10:00:00+16"],
         &["2024-01-01 10:00:00+05:"],
         &["2024-01-01 10:00:00+05:60"],
@@ -707,6 +715,9 @@ fn values_that_would_change_are_text() {
     for values in cases {
         assert_eq!(kind_of(values), Kind::Text, "{values:?}");
     }
+    // Postgres refuses a time that is much longer, even when these are zeros.
+    let long = format!("2024-01-01 10:00:00.{}", "0".repeat(200));
+    assert_eq!(kind_of(&[&long]), Kind::Text);
     assert_eq!(kind_of(&["1e131071", "1e-16383"]), Kind::Numeric);
 }
 

@@ -3,7 +3,7 @@ import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
 import { button, menuItem, run, treeItem } from "./helpers";
 import {
-  ended, field, give, importButton, openImport, reviewButton, screen, target,
+  ended, field, forget, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
 
 // Colours are measured once nothing fades in any more.
@@ -175,5 +175,41 @@ for (const theme of ["dark", "light"] as const) {
     await button(page, "Replace all rows").click();
     await expect(ended(page, "public.people has the rows of the file")).toBeVisible();
     await check(page, "import that ended well");
+  });
+
+  test(`a new table from a file has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {
+    test.setTimeout(60_000);
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await backend.sql("create table people(id int)");
+    await openImport(page, "people");
+    await field(page, "Table").selectOption("New table…");
+    const lines = Array.from({ length: 120 }, (_, i) => `${i},Ann,${i < 110 ? i : "x"},1`);
+    await give(page, "people.csv", ["id,name,price,color", ...lines].join("\n"));
+    await page.getByLabel("Type for name").selectOption("date");
+    await page.getByLabel("Type for color").selectOption("Leave out");
+    await expect(screen(page)).toContainText("has a table with the name people already");
+    await expect(screen(page)).toContainText("100 rows do not fit");
+    const ready = () => expect(page.getByRole("region", { name: "Preview" })).toHaveAttribute("aria-busy", "false");
+    await ready();
+    await check(page, "import into a new table");
+    await page.getByLabel("Type for name").selectOption("text");
+    await field(page, "Name of the new table").fill("persons");
+    await reviewButton(page).click();
+    await expect(importButton(page)).toBeEnabled();
+    await check(page, "review of a new table");
+    await importButton(page).click();
+    await expect(screen(page)).toContainText("Go back to choose another type for price");
+    await check(page, "import into a new table that failed");
+    await button(page, "Back to the choices").click();
+    await expect(screen(page)).toContainText("The last import stopped");
+    await ready();
+    await check(page, "import into a new table after it failed");
+    await field(page, "Skip invalid rows, and list them at the end").check();
+    await forget(page, false);
+    await reviewButton(page).click();
+    await importButton(page).click();
+    await button(page, "Look for the table").click();
+    await expect(screen(page)).toContainText("There is no table public.persons at the moment.");
+    await check(page, "look for a new table");
   });
 }
