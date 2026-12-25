@@ -582,8 +582,11 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
         client
             .batch_execute(
                 "create type fr as range (subtype = float8);
+                 create type mr as range (subtype = money);
+                 create type harmless as enum ('x');
                  create domain price as money;
                  create type part as (a int, f float4[]);
+                 create type named as (a int, r regclass);
                  create type whole as (p part, m price)",
             )
             .await
@@ -614,9 +617,13 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
             (message, told[0].get("depends").cloned())
         };
         let mut cases = vec![
-            ("1::money", "money", "::numeric"),
-            ("array[1::money]", "money", "::numeric"),
-            ("row(row(1, null)::part, 1::money)::whole", "money", "::numeric"),
+            // Even a number is misread by `COPY` into a column of money.
+            ("1::money", "money", "to ::numeric, and give the target column the type numeric too"),
+            ("array[1::money]", "money", "to ::numeric[], and give the target"),
+            // These cannot be cast.
+            ("row(row(1, null)::part, 1::money)::whole", "money", "Select its parts one by one"),
+            ("row(1, 'pg_class')::named", "names", "Select its parts one by one"),
+            ("mr(1::money, 2::money)", "money", "Select its parts one by one"),
         ];
         for name in [
             "'pg_class'::regclass",
@@ -630,7 +637,8 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
             "'\"C\"'::regcollation",
             "array['pg_class'::regclass]",
         ] {
-            cases.push((name, "names", "::oid"));
+            let way_out = if name.starts_with("array") { "to ::oid[] for" } else { "to ::oid for" };
+            cases.push((name, "names", way_out));
         }
         for (value, depends, way_out) in cases {
             for rows in [1, 501] {
@@ -656,7 +664,8 @@ async fn a_script_has_no_value_that_depends_on_the_session() {
         ];
         let harmless =
             "1 as a, 1.5::numeric as b, 'postgres'::regrole as c, 'public'::regnamespace as d,
-                        now() as e, int4range(1, 2) as f";
+                        now() as e, int4range(1, 2) as f,
+                        'x'::harmless as g, int4multirange(int4range(1, 2)) as i";
         for rows in [1, 501] {
             for digits in ["1", "0", "-3", "3"] {
                 read(&format!("set extra_float_digits = {digits}")).await;

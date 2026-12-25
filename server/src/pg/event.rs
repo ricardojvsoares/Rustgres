@@ -170,34 +170,59 @@ impl ColumnInfo {
     /// Whoever runs a script has settings of their own. The rows are often read already, so only
     /// the user can have them written in another way.
     pub fn fit_a_script(&self) -> Result<(), String> {
-        let (holds, change) = match self.depends {
-            None => return Ok(()),
-            Some(Depends::Floats) => (
-                "numbers that Postgres has rounded, because extra_float_digits is below 1 in its \
-                 tab",
-                "Run SET extra_float_digits = 1; in a query tab",
-            ),
-            Some(Depends::Names) => (
-                "names of objects, such as regclass, which can lack their schema",
-                "Cast it in the query, for example to ::oid for the same database",
-            ),
-            Some(Depends::Money) => (
-                "money, which another Postgres could read as another amount",
-                "Cast it in the query, for example to ::numeric",
+        let Some(depends) = self.depends else { return Ok(()) };
+        // Only the type itself and an array of it can be cast.
+        let (one, array) = match self.type_name.strip_suffix("[]") {
+            Some(one) => (one, "[]"),
+            None => (self.type_name.as_str(), ""),
+        };
+        let can_be_cast = one == "money" || NAMES.contains(&one);
+        let holds = match depends {
+            Depends::Floats => {
+                "numbers that Postgres has rounded, because extra_float_digits is below 1 in its tab"
+            }
+            Depends::Names => "names of objects, such as regclass, which can lack their schema",
+            Depends::Money => "money, which another Postgres could read as another amount",
+        };
+        let change = match depends {
+            Depends::Floats => {
+                "Run SET extra_float_digits = 1; in a query tab, and stay in that tab".into()
+            }
+            _ if !can_be_cast => {
+                "Select its parts one by one and cast them, or leave the column out".into()
+            }
+            Depends::Names => format!("Cast it in the query to ::oid{array} for the same database"),
+            // `COPY` into a column of money can misread a plain number too.
+            Depends::Money => format!(
+                "Cast it in the query to ::numeric{array}, and give the target column the type \
+                 numeric{array} too"
             ),
         };
         let name = &self.name;
         Err(format!(
-            "The column \"{name}\" has {holds}. {change}, read the rows there again, and export \
-             them then."
+            "The column \"{name}\" has {holds}. {change}. Then read the rows again, and export them."
         ))
     }
 }
+
+/// The types that name an object in a schema.
+const NAMES: [&str; 9] = [
+    "regclass",
+    "regtype",
+    "regproc",
+    "regprocedure",
+    "regoper",
+    "regoperator",
+    "regcollation",
+    "regconfig",
+    "regdictionary",
+];
 
 impl Depends {
     /// Looks into arrays, ranges, domains and composite types. It cannot look into a `record`, nor
     /// into a type of an extension.
     pub fn is_in(self, type_: &Type) -> bool {
+        let is_known = Type::from_oid(type_.oid()).is_some();
         let own = match self {
             Depends::Floats => matches!(
                 *type_,
@@ -212,18 +237,7 @@ impl Depends {
                     | Type::CIRCLE
             ),
             // `regrole` and `regnamespace` have no schema.
-            Depends::Names => matches!(
-                *type_,
-                Type::REGCLASS
-                    | Type::REGTYPE
-                    | Type::REGPROC
-                    | Type::REGPROCEDURE
-                    | Type::REGOPER
-                    | Type::REGOPERATOR
-                    | Type::REGCOLLATION
-                    | Type::REGCONFIG
-                    | Type::REGDICTIONARY
-            ),
+            Depends::Names => is_known && NAMES.contains(&type_.name()),
             Depends::Money => *type_ == Type::MONEY,
         };
         own || match type_.kind() {
