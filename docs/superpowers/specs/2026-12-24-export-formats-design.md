@@ -91,10 +91,14 @@ COMMIT;
   objects such as `regclass`, which lack their schema when `search_path` has it
   (`regrole` and `regnamespace` have none); and floats while
   `extra_float_digits` is below 1, which rounds them. The message names the
-  column and a way out. Rustgres looks into arrays, ranges, domains and composite
-  types, but not into a `record` or a type of an extension, such as `cube`.
-  A query that changes `extra_float_digits` by itself is noticed only when its
-  result is still open.
+  column and a way out. Rustgres looks into arrays, ranges, multiranges, domains
+  and composite types, but not into a `record` or a type of an extension, such as
+  `cube`.
+- `extra_float_digits` is read before the rows, and once more when an open result
+  is exported. A query that changes it later is not noticed.
+- What a type consists of is remembered for each connection, so a composite type
+  that was changed is noticed only after connecting again.
+- The columns decide, so a result without rows is refused too.
 - `COPY … FROM stdin;` is followed by the rows and `\.`. Control characters,
   backslash, `;`, a backtick, and `:` before anything but a digit become `\xNN`.
   So does the first character of a row, unless it is a digit. When a script is
