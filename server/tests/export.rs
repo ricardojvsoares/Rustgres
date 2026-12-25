@@ -799,26 +799,32 @@ async fn a_stalled_download_can_be_cancelled() {
     both(|db| async move {
         let (app, id) = connected(&db).await;
         // Each `FETCH` is more than the sockets hold, so Postgres waits in the middle of one.
-        let wide = "select repeat('x', case when g > 600 then 200000 end)
+        let wide = "select repeat('x', case when g > 600 then 20000 end)
                     from generate_series(1, 5000) g";
-        let result = open(&app, &id, wide).await;
         let stalled = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
             AND state = 'active' AND wait_event = 'ClientWrite' AND query LIKE 'FETCH 2000%')";
         let run = async |script: &str| {
             let body = json!({ "connectionId": id, "script": script });
             app.post("/api/tabs/t/run", body).await.ok().lines().ok()
         };
-        // Once in a transaction of Rustgres, and once in one of the user.
-        for own in [false, true] {
+        // In a transaction of Rustgres and in one of the user, by the new route and the old one.
+        for (own, old) in [(false, false), (true, false), (false, true), (true, true)] {
             let result = match own {
-                false => result.clone(),
+                false => open(&app, &id, wide).await,
                 true => {
                     run("begin; create table kept(a int)").await;
                     open(&app, &id, wide).await
                 }
             };
-            let (path, end) =
-                prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+            let body = json!({ "format": "csv", "name": "x" });
+            let (path, end) = match old {
+                false => prepared(&app, &result, body).await,
+                true => {
+                    let key = format!("old{own}");
+                    let path = format!("/api/tabs/t/results/{result}/export?format=csv");
+                    (format!("{path}&key={key}&name=x"), format!("/api/tabs/t/exports/{key}"))
+                }
+            };
             // The browser takes the start of the file and then nothing more.
             let response = app.start("GET", &path, None, &[]).await;
             assert_eq!(response.status(), 200);
@@ -830,14 +836,22 @@ async fn a_stalled_download_can_be_cancelled() {
             let limit = Duration::from_secs(10);
             let end = tokio::time::timeout(limit, stopped).await.expect("the tab hangs");
             assert_eq!(end["error"], "The export was cancelled.");
-            assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+            // The browser reads on now. It gets little, and an end that is none.
+            let (mut body, mut size) = (response.into_body(), 0);
+            let broken = loop {
+                match body.frame().await {
+                    Some(Ok(part)) => size += part.into_data().unwrap().len(),
+                    Some(Err(_)) => break true,
+                    None => break false,
+                }
+            };
+            assert!(broken, "the file looks whole");
+            assert!(size < 5_000_000, "{size} bytes of 88 million still came");
             // Postgres had finished the `FETCH` before it sent any of it, so this harmed nothing.
             let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=0")).await;
             assert_eq!(page.ok().lines().ok().rows().len(), 500);
             if own {
-                // The cancel reached a statement, so the transaction failed, as it does in psql.
-                let out = run("rollback").await;
-                assert_eq!(out.one("tx")["state"], "auto");
+                assert_eq!(run("rollback").await.one("tx")["state"], "auto");
                 assert_eq!(run("select to_regclass('kept')").await.rows()[0], &json!([null]));
             } else {
                 assert_eq!(run("select 1").await.rows()[0], &json!(["1"]));
