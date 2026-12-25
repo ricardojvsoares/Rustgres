@@ -1,5 +1,7 @@
 import type { Known } from "./completion";
 import { api, ApiFail, errorText } from "./api";
+import { preferences } from "./preferences.svelte";
+import { groupTables } from "./table-groups";
 
 export interface CatalogObject {
   oid: number;
@@ -18,7 +20,7 @@ export interface TreeRow {
   key: string;
   depth: number;
   label: string;
-  kind: "schema" | "group" | "object" | "message";
+  kind: "schema" | "group" | "prefix" | "object" | "message";
   /** `undefined` when there is nothing inside. */
   open?: boolean;
   object?: CatalogObject;
@@ -295,7 +297,20 @@ class Catalog {
       const open = this.open.has(key);
       const count = members.length.toLocaleString("en");
       rows.push({ key, depth: 1, label: group, kind: "group", schema, open, count });
-      if (open) for (const object of members) add(object, 2);
+      if (!open) continue;
+      if (group !== "Tables" || !preferences.groupTables) {
+        for (const object of members) add(object, 2);
+        continue;
+      }
+      for (const node of groupTables(members)) {
+        if (node.kind === "table") add(node.table, 2);
+        else {
+          const key = `p:${encodeURIComponent(JSON.stringify([schema, node.prefix]))}`;
+          const open = this.open.has(key);
+          rows.push({ key, depth: 2, label: node.prefix, kind: "prefix", schema, open, count: node.tables.length.toLocaleString("en") });
+          if (open) for (const table of node.tables) add(table, 3);
+        }
+      }
     }
   }
 

@@ -19,3 +19,9 @@ test("values that make no sense are ignored", () => {
   });
   expect(readPreferences(text)).toEqual(DEFAULTS);
 });
+
+test("table grouping is off unless a valid saved boolean enables it", () => {
+  expect(DEFAULTS.groupTables).toBe(false);
+  expect(readPreferences('{"groupTables":true}')).toEqual({ ...DEFAULTS, groupTables: true });
+  expect(readPreferences('{"groupTables":"true"}')).toEqual(DEFAULTS);
+});

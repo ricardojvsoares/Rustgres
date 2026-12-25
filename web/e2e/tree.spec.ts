@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { setting } from "./helpers";
 
 const item = (page: Page, name: string | RegExp) =>
   page.getByRole("treeitem", { name, exact: typeof name === "string" });
@@ -188,4 +189,48 @@ test("a slow, older refresh does not replace a newer one", async ({ workspace: p
   await replied;
   await page.waitForTimeout(1000);
   await expect(item(page, "fresh")).toBeVisible();
+});
+
+test("table prefix grouping is optional, flat, and scoped to each schema", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table products_product(id int); create table products_category(id int);
+    create table products_price_history(id int); create table orders_order(id int);
+    create table products_events(id int) partition by range(id);
+    create table products_events_2026 partition of products_events for values from (0) to (100);
+    create view products_view as select 1 id;
+    create schema sales; create table sales.products_only(id int)`);
+  await refresh(page);
+  await expect(item(page, "products_product")).toBeVisible();
+  await expect(item(page, "products")).toHaveCount(0);
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by prefix").check());
+  const products = item(page, "products");
+  await expect(products).toHaveAttribute("aria-expanded", "false");
+  await expect(item(page, "products_product")).toHaveCount(0);
+  await expect(item(page, "orders_order")).toBeVisible();
+  await expect(item(page, "orders")).toHaveCount(0);
+  await products.click();
+  const table = item(page, "products_price_history");
+  await expect(table).toContainText("products_price_history");
+  await expect(table).toHaveAttribute("title", "public.products_price_history");
+  await expect(item(page, "price")).toHaveCount(0);
+  await table.click();
+  await expect(page.getByRole("tab", { name: "products_price_history" })).toBeVisible();
+  const parent = item(page, "products_events");
+  await expect(parent).toHaveAttribute("aria-expanded", "false");
+  await parent.locator(".chevron").click();
+  await expect(item(page, "products_events_2026")).toHaveAttribute("aria-level", "5");
+  await item(page, "Views").click();
+  await expect(item(page, "products_view")).toBeVisible();
+  await item(page, "sales").click();
+  await expect(item(page, "products_only")).toBeVisible();
+  await expect(products).toHaveCount(1);
+  const search = page.waitForResponse((response) => response.url().includes("/catalog/search?"));
+  await page.getByRole("searchbox", { name: "Filter" }).fill("products_category");
+  await search;
+  await expect(item(page, /products_category/)).toContainText("public");
+  await page.getByRole("searchbox", { name: "Filter" }).press("Escape");
+  await page.reload();
+  await expect(item(page, "products")).toHaveAttribute("aria-expanded", "false");
+  await setting(page, "General", (dialog) => dialog.getByLabel("Group tables by prefix").uncheck());
+  await expect(item(page, "products_price_history")).toBeVisible();
+  await expect(item(page, "products")).toHaveCount(0);
 });
