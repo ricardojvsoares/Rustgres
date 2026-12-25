@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { PgFail } from "../lib/api";
   import { report } from "../lib/app.svelte";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
 
   let { text, error, tab }: { text: string; error?: PgFail | null; tab: Tab } = $props();

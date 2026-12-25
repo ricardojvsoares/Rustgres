@@ -1,14 +1,14 @@
 import type { Page } from "@playwright/test";
 import { expect, login, PASSWORD, test, type Backend } from "./fixtures";
+import { applied, textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
 const cell = (page: Page, name: string) => page.getByRole("gridcell", { name, exact: true });
 const button = (page: Page, name: string | RegExp) => page.getByRole("button", { name });
-const saved = (page: Page) => page.waitForResponse((r) => r.request().method() === "PUT" && r.url().includes("/api/tabs/") && r.ok());
 
 async function type(page: Page, text: string) {
-  const save = saved(page);
+  const save = textSaved(page, (sql) => sql === text);
   await editor(page).fill(text);
   await save;
 }
@@ -31,7 +31,7 @@ test("logging in again keeps unsaved SQL", async ({ workspace: page }) => {
   await page.context().clearCookies();
   await editor(page).fill("select 1, 'typed while logged out'");
   await expect(page.getByLabel("Password")).toBeVisible();
-  const save = saved(page);
+  const save = textSaved(page, (sql) => sql === "select 1, 'typed while logged out'");
   await logInAgain(page);
   await expect(editor(page)).toHaveText("select 1, 'typed while logged out'");
   await save;
@@ -43,7 +43,7 @@ test("a failed save is tried again", async ({ workspace: page }) => {
   await page.route("**/api/tabs/*", (route) => route.abort());
   await editor(page).fill("select 'kept'");
   await expect(page.getByRole("alert")).toBeVisible();
-  const save = saved(page);
+  const save = textSaved(page, (sql) => sql === "select 'kept'");
   await page.unroute("**/api/tabs/*");
   await save;
   await page.reload();
@@ -53,7 +53,7 @@ test("a failed save is tried again", async ({ workspace: page }) => {
 test("text is saved while typing goes on", async ({ workspace: page }) => {
   await type(page, "x");
   let typing = true;
-  const save = saved(page).then(() => typing);
+  const save = textSaved(page, (sql) => sql.startsWith("xy")).then(() => typing);
   await editor(page).pressSequentially("y".repeat(25), { delay: 200 });
   typing = false;
   expect(await save).toBe(true);
@@ -148,7 +148,7 @@ test("editing keeps line endings", async ({ workspace: page, backend }) => {
   await page.keyboard.press("Enter");
   await button(page, "Review 1 change").click();
   await button(page, "Apply").click();
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await applied(page);
   await expect.poll(() => backend.sql("select name from things where id = 1")).toEqual([["a\r\nb\r\ncX"]]);
   // Which line should end how is unknowable after editing mixed endings.
   await page.getByRole("gridcell").nth(3).dblclick();

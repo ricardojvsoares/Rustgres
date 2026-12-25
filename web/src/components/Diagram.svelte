@@ -13,7 +13,7 @@
     type Key, type Places, type Table,
   } from "../lib/diagram";
   import { readSetting, saveSoon } from "../lib/settings";
-  import type { Tab, View } from "../lib/tabs.svelte";
+  import type { Tab, View } from "../lib/tab.svelte";
   import DiagramTables from "./DiagramTables.svelte";
   import Empty from "./Empty.svelte";
   import Icon from "./Icon.svelte";

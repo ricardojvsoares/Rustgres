@@ -1,0 +1,88 @@
+import { api, type Cell } from "../api";
+import { app } from "../app.svelte";
+import { preferences } from "../preferences.svelte";
+import type { Result } from "../result.svelte";
+import type { Tab } from "../tab.svelte";
+import type { Table } from "../table.svelte";
+import { PAGE } from "./pages";
+import { displayText } from "./text";
+
+/**
+ * What a grid shows. Read it again after every wait, and never keep a part of it: when another tab or
+ * result is shown meanwhile, that is how an action notices.
+ */
+export interface Shown {
+  readonly tab: Tab;
+  readonly result: Result;
+  /** Set when the rows come from a table tab, which can sort and may edit them. */
+  readonly table?: Table;
+}
+
+/** What the cells hold. Rows are counted as on screen: new ones first, then those of the result. */
+export class Cells {
+  /** New rows come before the rows of the result. */
+  readonly lead = $derived.by(() => this.of.table?.inserts.length ?? 0);
+  readonly total = $derived.by(() => (this.of.result.total ?? this.of.result.known) + this.lead);
+  /** Until the end is known, one more page leaves room to scroll on. */
+  readonly tracked = $derived.by(() =>
+    this.of.result.total === undefined && this.of.result.canPage ? this.total + PAGE : this.total,
+  );
+  readonly editable = $derived.by(() => !!this.of.table?.editable);
+
+  constructor(private readonly of: Shown) {}
+
+  /** The value in the database. */
+  stored(row: number, column: number): Cell | undefined {
+    return row < this.lead ? undefined : this.of.result.row(row - this.lead)?.[column];
+  }
+
+  /** The staged value, or else the one in the database. */
+  current(row: number, column: number): Cell {
+    // A cell that is staged as NULL has a value: it is not one without a change.
+    const staged = this.of.table?.value(this.of.result, row, column);
+    return staged === undefined ? (this.stored(row, column) ?? null) : staged;
+  }
+
+  /** Whether the row is here: a new one, or one that is loaded. */
+  has(row: number): boolean {
+    return row < this.lead || !!this.of.result.row(row - this.lead);
+  }
+
+  /** The text that is shown for a value. */
+  text(cell: Cell, column: number): string {
+    return displayText(cell, this.of.result.columns[column]!.typeName, preferences);
+  }
+
+  async full(row: number, column: number): Promise<{ value: string | null; incomplete: boolean }> {
+    const { tab, result, table } = this.of;
+    const staged = table?.value(result, row, column);
+    if (staged !== undefined) return { value: staged, incomplete: false };
+    const cell = this.stored(row, column) ?? null;
+    if (cell === null || typeof cell === "string") return { value: cell, incomplete: false };
+    if (!result.canOpenCells) return { value: cell.short, incomplete: true };
+    const { value } = await api<{ value: string | null }>(
+      "GET",
+      `/tabs/${tab.id}/results/${result.resultId}/cell?row=${row - this.lead}&column=${column}`,
+    );
+    return { value, incomplete: false };
+  }
+
+  /** Loads some rows. When one of them cannot be had, says what that means and returns false. */
+  async load(top: number, bottom: number, otherwise: string): Promise<boolean> {
+    const before = this.lead;
+    const { result } = this.of;
+    if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before);
+    // Meanwhile the rows may have moved, or been loaded again.
+    if (this.lead !== before || this.of.tab.shown !== this.of.result) {
+      app.notice = `${otherwise}, because the rows changed meanwhile.`;
+      return false;
+    }
+    for (let row = Math.max(top, this.lead); row <= bottom; row++) {
+      if (!this.has(row)) {
+        app.notice = `${otherwise}, because some of the selected rows could not be loaded.`;
+        return false;
+      }
+    }
+    return true;
+  }
+}

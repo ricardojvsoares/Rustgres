@@ -1,6 +1,6 @@
 <script lang="ts" module>
   import type { EditorState } from "@codemirror/state";
-  import type { Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
 
   /** Each tab keeps its cursor and undo history, also while no editor is shown. */
   const states = new WeakMap<Tab, EditorState>();

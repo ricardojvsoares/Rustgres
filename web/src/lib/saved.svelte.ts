@@ -1,7 +1,8 @@
 import { api } from "./api";
 import { app, ask, selectConnection } from "./app.svelte";
 import { runAll } from "./run.svelte";
-import { tabs, type Tab } from "./tabs.svelte";
+import type { Tab } from "./tab.svelte";
+import { tabs } from "./tabs.svelte";
 
 export interface SavedQuery {
   id: number;

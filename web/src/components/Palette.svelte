@@ -33,9 +33,11 @@
   $effect(() => dialog.showModal());
 
   // svelte-ignore state_referenced_locally
-  const all = mode === "commands" ? commands().map((command): Item => ({
+  const all = mode === "commands" ? commands().map((command) => ({
     ...command,
-    disabled: !command.enabled(),
+    // Follows what happens meanwhile. The order stays, so that nothing moves under the cursor.
+    get disabled() { return !command.enabled(); },
+    last: !command.enabled(),
     choose: command.run,
   })) : [];
 
@@ -47,11 +49,11 @@
     return text.startsWith(first) ? 0 : text.includes(` ${first}`) ? 1 : 2;
   }
 
-  const items = $derived.by(() => {
+  const items: Item[] = $derived.by(() => {
     if (mode !== "commands") return loaded ?? [];
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     return all
-      .map((item) => ({ item, order: rank(item.title, words) + (item.disabled ? 10 : 0), found: rank(item.title, words) >= 0 }))
+      .map((item) => ({ item, order: rank(item.title, words) + (item.last ? 10 : 0), found: rank(item.title, words) >= 0 }))
       .filter(({ found }) => found)
       .sort((a, b) => a.order - b.order)
       .map(({ item }) => item);

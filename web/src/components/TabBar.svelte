@@ -3,7 +3,8 @@
   import { takesFiles } from "../lib/files";
   import type { IconName } from "../lib/icons";
   import { openMenu } from "../lib/menu.svelte";
-  import { tabs, type Tab } from "../lib/tabs.svelte";
+  import type { Tab } from "../lib/tab.svelte";
+  import { tabs } from "../lib/tabs.svelte";
   import Icon from "./Icon.svelte";
 
   const color = $derived(currentConnection()?.color ?? "");

@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
+import { textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
@@ -143,13 +144,15 @@ test("text typed just before leaving is saved", async ({ workspace: page }) => {
 });
 
 test("two windows never overwrite each other", async ({ workspace: page, context }) => {
+  const original = textSaved(page, (sql) => sql === "select 'original'");
   await write(page, "select 'original'");
-  await page.waitForTimeout(800);
+  await original;
   const other = await context.newPage();
   await other.goto("/");
   await expect(editor(other)).toHaveText("select 'original'");
+  const newer = textSaved(other, (sql) => sql === "select 'from the other window'");
   await write(other, "select 'from the other window'");
-  await other.waitForTimeout(800);
+  await newer;
   await write(page, "select 'from this window'");
   await expect(page.getByRole("tab", { name: "query1 (copy)" })).toBeVisible();
   await expect(page.getByText("changed in another window")).toBeVisible();
