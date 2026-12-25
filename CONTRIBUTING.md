@@ -54,6 +54,9 @@ needs a higher limit has to be worth it, so explain why.
 
 Every new dependency makes the image larger and adds code that has to be
 trusted. Add one only if writing the code yourself would be worse, and say why.
+Its licence text ships with Rustgres: after a change to `Cargo.lock`, the test
+`licenses` tells you how to rewrite the list. A licence that is not yet on the
+short list of accepted ones needs the maintainer's agreement first.
 
 ## Using AI tools
 
