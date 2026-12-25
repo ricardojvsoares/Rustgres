@@ -4,11 +4,12 @@
   import type { Result } from "../lib/result.svelte";
   import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
+  import { gridIsHere } from "./LazyGrid.svelte";
 
   let { tab, result }: { tab: Tab; result: Result } = $props();
 
   const busy = $derived(tab.running || tab.exporting);
-  const empty = $derived(!result.known);
+  const empty = $derived(!result.known || !gridIsHere());
 
   /** Reads the rows again. A query's result keeps its order and filters. */
   const refresh = () => report(tab.table ? tab.table.reload() : tab.refine(result, result.refinement));

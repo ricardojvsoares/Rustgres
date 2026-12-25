@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { expect, test, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, setting, treeItem } from "./helpers";
 
 /** Everything the page needs for its first screen is there by now, so this only stops what is loaded later. */
@@ -102,9 +102,53 @@ test("a view that cannot be loaded says so and can be tried again", async ({ wor
 
 const grid = (page: Page) => page.getByRole("grid");
 const pager = (page: Page) => page.getByRole("navigation", { name: "Pages" });
+const GRID = "**/assets/Grid-*";
+const MANY = "select g as n, 'row ' || g as label from generate_series(1, 3000) g";
 
-test("rows whose grid cannot be loaded say so, and are shown once Rustgres is back", async ({ workspace: page }) => {
-  await page.route(LATER, (route) => route.abort());
+/** Holds the grid back from the start, because the page asks for it soon after it was opened. */
+const late = test.extend<{ download: { arrive: () => void; fail: () => void } }>({
+  download: [
+    async ({ page }, use) => {
+      let decide = (_arrives: boolean) => {};
+      let decided = new Promise<boolean>((resolve) => (decide = resolve));
+      await page.route(GRID, async (route) => {
+        await ((await decided) ? route.continue() : route.abort()).catch(() => {});
+      });
+      const answer = (arrives: boolean) => () => {
+        decide(arrives);
+        decided = Promise.resolve(arrives);
+      };
+      await use({ arrive: answer(true), fail: answer(false) });
+    },
+    { auto: true },
+  ],
+});
+
+async function openTable(page: Page, backend: Backend, name: string, script: string) {
+  await backend.sql(script);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, name).click();
+  await expect(pager(page)).toBeVisible();
+}
+
+const ORDERS = "create table orders(id int primary key, note text); insert into orders select g, 'note ' || g from generate_series(1, 300) g";
+
+/** Whether the palette offers these. */
+async function offered(page: Page, names: string[]) {
+  const found: Record<string, boolean> = {};
+  for (const name of names) {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type(name);
+    const option = page.getByRole("option").filter({ has: page.getByText(name, { exact: true }) });
+    found[name] = (await option.getAttribute("aria-disabled")) !== "true";
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  }
+  return found;
+}
+
+late("rows whose grid cannot be loaded say so, and are shown once Rustgres is back", async ({ workspace: page, download }) => {
+  download.fail();
   await editor(page).fill("select 'here' as a");
   await page.keyboard.press("Control+Enter");
   await expect(page.getByRole("alert")).toContainText("could not be loaded");
@@ -115,27 +159,24 @@ test("rows whose grid cannot be loaded say so, and are shown once Rustgres is ba
   // The next run tries again by itself.
   await run(page, "select 'here' as a");
   await expect(page.getByRole("alert")).toContainText("could not be loaded");
-  await page.unroute(LATER);
+  download.arrive();
   await button(page, "Try again").click();
   await expect(cell(page, "here")).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   expect(await styled(page, "Grid")).toBe(true);
 });
 
-test("the first rows wait for the grid without moving anything, and the next ones need no download", async ({ workspace: page }) => {
-  const arrive = await hold(page);
-  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
+late("the first rows wait for the grid without moving anything, and the next ones need no download", async ({ workspace: page, download }) => {
+  await run(page, MANY);
   await expect(editor(page)).toBeFocused();
   await expect(grid(page)).toHaveCount(0);
   await expect(page.getByText("Loading…")).toBeVisible();
   await expect(pager(page)).toContainText("1–100 of 500+ rows");
   const place = await pager(page).boundingBox();
-  arrive();
+  download.arrive();
   await expect(cell(page, "row 1")).toBeVisible();
   expect(await pager(page).boundingBox()).toEqual(place);
   await expect(editor(page)).toBeFocused();
-  await button(page, "Next page").click();
-  await expect(cell(page, "row 101")).toBeInViewport();
 
   const asked: string[] = [];
   page.on("request", (request) => request.url().includes("/assets/") && asked.push(request.url()));
@@ -144,59 +185,107 @@ test("the first rows wait for the grid without moving anything, and the next one
   expect(asked).toEqual([]);
 });
 
-test("what is asked of a grid that is still on its way is done when it is there", async ({ workspace: page, backend }) => {
-  await backend.sql("create table orders(id int primary key, note text); insert into orders values (1, 'first')");
-  await button(page, "Refresh all schemas").click();
-  const arrive = await hold(page);
-  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
-  await button(page, "Next page").click();
-  arrive();
-  await expect(cell(page, "row 101")).toBeInViewport();
-  await expect(pager(page)).toContainText("101–200");
-
-  await page.reload();
-  const again = await hold(page);
-  await treeItem(page, "orders").click();
-  await button(page, "Add row").click();
-  await expect(grid(page)).toHaveCount(0);
-  again();
-  await expect(page.getByRole("rowheader", { name: "new" })).toBeVisible();
-  await expect(grid(page)).toBeFocused();
-});
-
-test("what was asked of a grid that could not be loaded is forgotten", async ({ workspace: page }) => {
-  let fail = () => {};
-  const held = new Promise<void>((resolve) => (fail = resolve));
-  await page.route(LATER, async (route) => {
-    await held;
-    await route.abort();
+late("a table can be changed as soon as its grid is there, and not before", async ({ workspace: page, backend, download }) => {
+  await openTable(page, backend, "orders", ORDERS);
+  const NEED = ["Add row", "Delete row", "Set NULL", "Copy cell", "Copy row", "Next page"];
+  for (const name of NEED) await expect(button(page, name), name).toBeDisabled();
+  for (const name of ["Refresh results", "Export CSV", "Export JSON"]) await expect(button(page, name), name).toBeEnabled();
+  await expect(page.getByRole("textbox", { name: "Filter rows" })).toBeEnabled();
+  expect(await offered(page, ["Add row", "Delete row", "Set NULL", "Copy selected rows", "Export CSV", "Export JSON", "Reload rows"])).toEqual({
+    "Add row": false, "Delete row": false, "Set NULL": false, "Copy selected rows": false,
+    "Export CSV": true, "Export JSON": true, "Reload rows": true,
   });
-  await run(page, "select g as n, 'row ' || g as label from generate_series(1, 2000) g");
-  await button(page, "Next page").click();
-  fail();
-  await expect(page.getByRole("alert")).toContainText("could not be loaded");
-  await button(page, "Next page").click();
-  await page.unroute(LATER);
-  await button(page, "Try again").click();
-  await expect(cell(page, "row 1")).toBeInViewport();
-  await expect(pager(page)).toContainText("1–100");
+  // Leaving the tab changes nothing about that.
+  await page.getByRole("tab", { name: "query1" }).click();
+  await page.getByRole("tab", { name: "orders" }).click();
+  for (const name of NEED) await expect(button(page, name), name).toBeDisabled();
+
+  download.arrive();
+  await button(page, "Delete row").click();
+  await button(page, "Add row").click();
+  await expect(page.getByRole("rowheader", { name: "deleted" })).toHaveCount(1);
+  await expect(page.getByRole("rowheader", { name: "new" })).toHaveCount(1);
+  await button(page, "Undo change").click();
+  await button(page, "Set NULL").click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  for (const name of NEED) await expect(button(page, name), name).toBeEnabled();
 });
 
-test("a table that is opened to be edited gets the focus when its grid is there", async ({ workspace: page, backend }) => {
-  await backend.sql("create table orders(id int primary key, note text); insert into orders values (1, 'first')");
+late("the pages of a result can be turned as soon as the grid is there, and not before", async ({ workspace: page, context, download }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await run(page, MANY);
+  for (const name of ["Next page", "Go to end", "Copy cell"]) await expect(button(page, name), name).toBeDisabled();
+  await expect(button(page, "Filter")).toBeEnabled();
+  expect(await offered(page, ["Go to last row", "Copy selected cells", "Sort column ascending", "Export CSV"])).toEqual({
+    "Go to last row": false, "Copy selected cells": false, "Sort column ascending": false, "Export CSV": true,
+  });
+  download.arrive();
+  await button(page, "Next page").click();
+  await button(page, "Next page").click();
+  await expect(pager(page)).toContainText("201–300");
+  await button(page, "Previous page").click();
+  await expect(pager(page)).toContainText("101–200");
+  await command(page, "Go to last row");
+  await expect(cell(page, "row 3000")).toBeInViewport();
+  await command(page, "Copy selected cells");
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("3000");
+});
+
+late("rows can be exported although the grid could not be loaded", async ({ workspace: page, download }) => {
+  download.fail();
+  await run(page, "select 'here' as a");
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await expect(button(page, "Copy cell")).toBeDisabled();
+  for (const start of [() => button(page, "Export CSV").click(), () => command(page, "Export CSV")]) {
+    const file = page.waitForEvent("download");
+    await start();
+    expect((await file).suggestedFilename()).toBe("query1.csv");
+  }
+  // Nothing is left to export when the rows are put away.
+  await page.keyboard.press("Alt+j");
+  expect(await offered(page, ["Export CSV"])).toEqual({ "Export CSV": false });
+});
+
+late("a table that is opened to be edited gets the focus when its grid is there", async ({ workspace: page, backend, download }) => {
+  await backend.sql(ORDERS);
   await button(page, "Refresh all schemas").click();
-  const arrive = await hold(page);
   await treeItem(page, "orders").click({ button: "right" });
   await menuItem(page, "Edit data").click();
-  await expect(pager(page)).toContainText("1 row");
+  await expect(pager(page)).toBeVisible();
   await expect(cells(page)).toHaveCount(0);
-  arrive();
-  await expect(cell(page, "first")).toBeVisible();
+  download.arrive();
+  await expect(cell(page, "note 1")).toBeVisible();
   await expect(grid(page)).toBeFocused();
   await page.keyboard.press("ArrowRight");
   await page.keyboard.type("typed");
   await page.keyboard.press("Enter");
   await expect(cell(page, "typed")).toHaveClass(/changed/);
+});
+
+/** Answers late, so that the page is drawn while it waits. */
+const slowly = (page: Page, path: string) =>
+  page.route(path, async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await route.continue();
+  });
+
+test("a button keeps the focus while new rows replace the old ones", async ({ workspace: page, backend }) => {
+  await run(page, MANY);
+  await cell(page, "row 1").click();
+  await slowly(page, "**/refine");
+  await button(page, "Next page").press("Enter");
+  await expect(pager(page)).toContainText("101–200");
+  await command(page, "Sort column descending");
+  await expect(cell(page, "row 999")).toBeVisible();
+  await expect(button(page, "Next page")).toBeFocused();
+
+  await openTable(page, backend, "orders", ORDERS);
+  await expect(cell(page, "note 1")).toBeVisible();
+  await slowly(page, "**/table");
+  await button(page, "Add row").focus();
+  await command(page, "Sort column descending");
+  await expect(cell(page, "300")).toBeVisible();
+  await expect(button(page, "Add row")).toBeFocused();
 });
 
 test("SQL stays as it is when the formatter cannot be loaded", async ({ workspace: page }) => {

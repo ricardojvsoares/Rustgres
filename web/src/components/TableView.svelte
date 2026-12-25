@@ -6,7 +6,7 @@
   import Details from "./Details.svelte";
   import Failure from "./Failure.svelte";
   import Icon from "./Icon.svelte";
-  import LazyGrid from "./LazyGrid.svelte";
+  import LazyGrid, { gridIsHere } from "./LazyGrid.svelte";
   import Pager from "./Pager.svelte";
   import ResultActions from "./ResultActions.svelte";
   import Review from "./Review.svelte";
@@ -53,11 +53,11 @@
         />
       </form>
       {#if table.editable}
-        <button class="quiet" onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
-        <button class="quiet" onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
-        <button class="quiet" onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
+        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
         {#if table.count}
-          <button onclick={() => tool?.undo()}>Undo change</button>
+          <button disabled={!gridIsHere()} onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
         {/if}
       {:else if table.reason}
