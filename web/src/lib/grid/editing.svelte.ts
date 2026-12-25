@@ -66,12 +66,13 @@ export class Editing {
   }
 
   async setNull() {
+    const focus = this.view.focusLater();
     const chosen = await this.wholeSelection();
     if (!chosen) return;
     const columns = range(chosen.left, chosen.right + 1);
     if (!columns.every((column) => this.writable(column))) return;
     this.of.table!.setNull(this.of.result, chosen.top, chosen.bottom, columns);
-    this.view.focus();
+    focus();
   }
 
   addRow() {
@@ -85,10 +86,11 @@ export class Editing {
   }
 
   async deleteRows() {
+    const focus = this.view.focusLater();
     const chosen = await this.wholeSelection();
     if (!chosen) return;
     this.of.table!.remove(this.of.result, chosen.top, chosen.bottom);
-    this.stay();
+    this.stay(focus);
   }
 
   undo() {
@@ -98,11 +100,11 @@ export class Editing {
   }
 
   /** Keeps the cursor on a row that exists. */
-  private stay() {
+  private stay(focus = () => this.view.focus()) {
     void tick().then(() => {
       const { row, column } = this.selection.cursor;
       if (this.cells.total) this.selection.move(row, column, false);
-      this.view.focus();
+      focus();
     });
   }
 }

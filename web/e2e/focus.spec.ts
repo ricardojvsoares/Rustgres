@@ -143,3 +143,32 @@ test("a change that waits for its rows ends quietly when the rows are left", asy
   await expect(alert(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("rows that arrive late do not take the focus from where the user went", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, LONG, "long");
+  await cell(page, "1").click();
+  const count = await hold(page, "**/count");
+  await page.keyboard.press("Control+End");
+  await count.asked;
+  await filter(page).click();
+  await page.keyboard.type("id ");
+  count.release();
+  await expect(cell(page, "3000")).toBeVisible();
+  await page.keyboard.type("< 9");
+  await expect(filter(page)).toHaveValue("id < 9");
+});
+
+test("the way to the end gives up when a cell is edited meanwhile", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, LONG, "long");
+  await cell(page, "note 2").click();
+  const count = await hold(page, "**/count");
+  await page.keyboard.press("Control+End");
+  await count.asked;
+  await page.keyboard.type("typed");
+  const answer = page.waitForResponse("**/count");
+  count.release();
+  await (await answer).finished();
+  await expect(page.getByRole("navigation", { name: "Pages" })).toContainText("of 3,000 rows");
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("row", { name: /^edited/ })).toContainText("2typed");
+});

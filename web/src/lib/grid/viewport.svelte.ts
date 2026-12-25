@@ -94,6 +94,18 @@ export class Viewport {
     this.box?.focus();
   }
 
+  /**
+   * Call it before a wait. What it returns gives the grid the focus after the wait, unless the user went
+   * on elsewhere meanwhile.
+   */
+  focusLater(): () => void {
+    const before = document.activeElement;
+    return () => {
+      const now = document.activeElement;
+      if (now === before || now === document.body) this.focus();
+    };
+  }
+
   /** Scrolls as little as possible to show a whole cell. */
   reveal(row: number, column: number) {
     const { box, first, fitting, width } = this;
