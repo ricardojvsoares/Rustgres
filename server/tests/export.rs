@@ -867,6 +867,39 @@ async fn hanging_up_stops_postgres() {
 }
 
 #[tokio::test]
+async fn one_stop_ends_every_export_of_a_tab() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, LONG).await;
+        let csv = json!({ "format": "csv", "name": "x" });
+        let (running, end) = prepared(&app, &result, csv.clone()).await;
+        let (waiting, end_of_waiting) = prepared(&app, &result, csv.clone()).await;
+        let old = format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x");
+        // The browser takes little of the first, so that the others wait for it.
+        let _running = app.start("GET", &running, None, &[]).await;
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            app.post("/api/tabs/t/cancel", json!({})).await.ok();
+        };
+        let all = async { tokio::join!(app.get(&waiting), app.get(&old), stop) };
+        let limit = Duration::from_secs(10);
+        let (waiting, old, ()) = tokio::time::timeout(limit, all).await.expect("one runs on");
+        for file in [waiting, old] {
+            assert_eq!(file.status, 422);
+            assert_eq!(file.json()["error"]["message"], "The export was cancelled.");
+        }
+        for end in [end.as_str(), &end_of_waiting, "/api/tabs/t/exports/k"] {
+            assert_eq!(app.get(end).await.ok().json()["error"], "The export was cancelled.");
+        }
+        // One that is asked for later runs.
+        let (path, _) = prepared(&app, &result, csv).await;
+        let size = app.get(&path).await.ok().body.len();
+        assert!(size > 100_000_000, "{size}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_ends_of_exports_are_kept_for_a_while() {
     both(|db| async move {
         let (app, id) = connected(&db).await;

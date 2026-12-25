@@ -40,6 +40,8 @@ pub type End = watch::Receiver<Option<Exported>>;
 pub struct Download {
     pub order: Order,
     pub ending: Ending,
+    /// What `Exports::stops` was when it began.
+    pub stops: u64,
 }
 
 /// Why there is no download for a key.
@@ -80,6 +82,7 @@ impl Export {
 struct Kept {
     /// The newest last.
     exports: VecDeque<Export>,
+    stops: u64,
 }
 
 impl Kept {
@@ -124,12 +127,13 @@ impl Exports {
     /// Takes the order, which only one download can have.
     pub fn begin(&self, key: &str) -> Result<Download, NotBegun> {
         let mut kept = self.lock();
+        let stops = kept.stops;
         let export = kept.get(key).ok_or(NotBegun::Unknown)?;
         if Instant::now() >= export.until {
             export.give_up(&self.late());
         }
         match export.waiting.take() {
-            Some((Some(order), ending)) => Ok(Download { order, ending }),
+            Some((Some(order), ending)) => Ok(Download { order, ending, stops }),
             Some(unknown) => {
                 export.waiting = Some(unknown);
                 Err(NotBegun::Unknown)
@@ -178,9 +182,16 @@ impl Exports {
         Ok(ended(end).await)
     }
 
-    /// Ends the exports whose downloads have not begun.
+    /// Ends the exports whose downloads have not begun, and counts one more stop.
     pub fn give_up(&self, reason: &str) {
-        self.lock().exports.iter_mut().for_each(|export| export.give_up(reason));
+        let mut kept = self.lock();
+        kept.stops += 1;
+        kept.exports.iter_mut().for_each(|export| export.give_up(reason));
+    }
+
+    /// How often the user stopped the exports of the tab.
+    pub fn stops(&self) -> u64 {
+        self.lock().stops
     }
 
     fn late(&self) -> String {

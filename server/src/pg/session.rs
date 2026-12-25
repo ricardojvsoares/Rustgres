@@ -947,15 +947,20 @@ impl Session {
     ///
     /// `out` closes at the end in any case. Only `Download::ending` tells whether the file is whole.
     pub async fn export(&self, download: Download, out: Parts) {
-        let Download { order, ending } = download;
+        let Download { order, ending, stops } = download;
         let state = &mut *self.start().await;
         let mut rows = 0;
-        let work = self.write_rows(state, &order, &mut rows, &out);
-        let hung_up = async {
-            out.closed().await;
-            Stopped::HungUp
+        // The user may have stopped it while it waited for its turn.
+        let ended = if self.exports.stops() == stops {
+            let work = self.write_rows(state, &order, &mut rows, &out);
+            let hung_up = async {
+                out.closed().await;
+                Stopped::HungUp
+            };
+            self.stop_when(hung_up, work).await
+        } else {
+            Ok(false)
         };
-        let ended = self.stop_when(hung_up, work).await;
         let stopped = self.stopped.borrow().is_some();
         if stopped && !matches!(ended, Err(Stop::Fail(_))) {
             // The export did not wait for Postgres, which must not stop the tab's next statement.
@@ -1161,7 +1166,7 @@ impl Session {
         Ok(())
     }
 
-    /// Stops the running statement, if there is one, and exports that have not begun.
+    /// Stops the running statement, if there is one, and all exports.
     pub async fn cancel(&self) -> Result<(), PgFail> {
         self.exports.give_up("The export was cancelled.");
         let _cancelling = self.cancelling.lock().await;
