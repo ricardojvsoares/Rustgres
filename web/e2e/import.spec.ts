@@ -409,6 +409,7 @@ test("a byte order mark counts more than a choice for another file", async ({ wo
   await give(page, "c.csv", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("id,name\n1,Zo\xeb\n", "latin1")]));
   await button(page, "Read it as Windows-1252, Western European").click();
   await expect(line(page, 1)).toContainText("Zoë");
+  await expect(target(page, "id")).toHaveValue("id");
 });
 
 test("a first row that is too long for the preview is not called no rows", async ({ workspace: page, backend }) => {

@@ -18,6 +18,8 @@ export type FileType = "csv" | "json" | "jsonl";
 export const PART = 4 * 1024 * 1024;
 /** How much of a file is looked at to guess its encoding. */
 const LOOK = 1024;
+/** How many bytes the byte order mark of UTF-8 has. */
+const MARK = 3;
 /** Below this, no byte is ever a part of a longer character in the encodings above, apart from UTF-16. */
 const ALWAYS_ALONE = 0x30;
 
@@ -74,9 +76,11 @@ export async function* parts(file: Blob, encoding: Encoding, size = PART): Async
   const slice = Math.max(1, encoding === "utf-8" ? size - 3 : Math.floor(size / 3));
   const decoder = new TextDecoder(encoding, { fatal: true });
   const lines = new Lines();
+  // The decoder takes away only the mark of its own encoding. The one of UTF-8 can be wrong, and is no text then either.
+  const first = encoding === "utf-8" ? undefined : markedEncoding(await load(file, 0, MARK));
   /** Where a character is sure to start. */
-  let safe = 0;
-  for (let at = 0; at < file.size; at += slice) {
+  let safe = first === "utf-8" ? MARK : 0;
+  for (let at = safe; at < file.size; at += slice) {
     const end = Math.min(at + slice, file.size);
     const bytes = await load(file, at, end);
     let text;
