@@ -1037,11 +1037,17 @@ impl Session {
     /// Hands over a part of the file. Returns false when the user cancelled before the browser
     /// took it, because a download can stand still for as long as the browser likes.
     async fn deliver(&self, part: Vec<u8>, out: &Parts) -> Result<bool, Stop> {
-        tokio::select! {
+        // A row can have many megabytes, so a wide part waits only when no other does.
+        let slots = if part.len() > 2 * EXPORT_PART { out.max_capacity() } else { 1 };
+        let mut free = tokio::select! {
             biased;
-            () = self.cancelled() => Ok(false),
-            sent = out.send(part) => sent.map(|()| true).map_err(|_| Stop::Closed),
+            () = self.cancelled() => return Ok(false),
+            free = out.reserve_many(slots) => free.map_err(|_| Stop::Closed)?,
+        };
+        if let Some(slot) = free.next() {
+            slot.send(part);
         }
+        Ok(true)
     }
 
     /// Waits for an export to end.
