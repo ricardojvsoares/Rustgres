@@ -828,6 +828,31 @@ async fn a_cancel_between_two_statements_harms_nothing() {
     .await;
 }
 
+#[tokio::test]
+async fn a_cancel_while_postgres_works_closes_the_result() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let slow = "select pg_sleep(case when g > 600 then 0.01 end)
+                    from generate_series(1, 2600) g";
+        let result = open(&app, &id, slow).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let cancel = async {
+            until(&db.client().await, &running("FETCH 2000")).await;
+            app.post("/api/tabs/t/cancel", json!({})).await.ok()
+        };
+        let (file, _) = tokio::join!(app.get(&path), cancel);
+        assert_eq!(
+            (file.status.as_u16(), &file.json()["error"]["code"]),
+            (422, &json!("export_failed"))
+        );
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The statement was cancelled.");
+        let body = json!({ "format": "csv", "name": "x" });
+        let again = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await;
+        assert_eq!(again.json()["error"]["code"], "expired");
+    })
+    .await;
+}
+
 /// Passes connections on to the database, each a little late. Returns its port.
 async fn slow_to_connect(db: &TestDb) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

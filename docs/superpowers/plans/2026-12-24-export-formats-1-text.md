@@ -50,11 +50,15 @@ pub enum Fill { Generated, Identity, Sequence }
 /// How the session writes dates and intervals, where that is not how every Postgres reads them.
 pub struct Styles { pub date: Option<String>, pub interval: Option<String> }
 
+// pg/exports.rs
+/// What a download needs. Its key is given out once, for `BEGIN_WITHIN` (30 seconds).
+pub struct Order { pub result_id: u64, pub name: String, pub choices: Choices }
+
 // pg/session.rs
-pub async fn prepare_export(&self, result_id: u64, name: String, choices: Choices, within: Duration) -> Result<String, PgFail>;
+pub async fn prepare_export(&self, order: Order) -> Result<String, PgFail>;
 pub fn begin_export(&self, key: &str) -> Result<Download, NotBegun>;
 pub async fn export(&self, download: Download, out: Parts);
-pub async fn export_end(&self, key: &str) -> Option<Exported>;
+pub async fn export_end(&self, key: &str) -> Exported;
 ```
 
 A row cannot fail yet, so `row` returns no error. XLSX, in step 3, is the first format that needs one.
@@ -76,7 +80,7 @@ The page of today goes on working with every commit:
 - `GET /tabs/{id}/exports/{key}` answers both. The page of today may ask before its download has begun, so a key that nobody knows is waited for, but only 30 seconds.
 - `POST /export` takes the body of today, because all new fields are optional.
 
-When the page uses the new routes, its author removes what is marked with "The page of 0.2": the route, `tabs::export` with its `Export`, `Session::begin_unprepared`, the branch for unknown keys in `Session::export_end`, and the test `the_page_of_0_2_goes_on`. A key that nobody knows is then "not found".
+When the page uses the new routes, its author removes what is marked with "The page of 0.2": the route, `tabs::export` with its `Export`, `begin_unprepared` in `Session` and `Exports`, the branch for unknown keys in `Exports::end`, the `Option` around `Order`, and the test `the_page_of_0_2_goes_on`. A key that nobody knows is then "not found".
 
 ## Task 1: what the panel must know
 
@@ -84,7 +88,7 @@ When the page uses the new routes, its author removes what is marked with "The p
 - `styles` in the `columns` event, only when it is needed. Postgres reports both settings by itself, so no query is added. ISO dates are read the same everywhere, and so are intervals in the style `postgres`.
 - The page sends both back when only it holds the rows. The rest it knows: `json` and `jsonb` from `typeName`.
 
-- [ ] Tests: `a_table_tab_tells_what_fills_its_columns`, `changed_styles_are_told_with_the_columns`.
+- [x] Tests: `a_table_tab_tells_what_fills_its_columns`, `changed_styles_are_told_with_the_columns`.
 
 ## Task 2: the formats
 
@@ -93,15 +97,16 @@ When the page uses the new routes, its author removes what is marked with "The p
 - Texts with a backslash, CR or LF are written as `E'…'`, so each row is one line.
 - An `INSERT` ends after 500 rows, or before the row that would take it over 1 MB.
 - `COPY` scripts begin with `\set ON_ERROR_STOP on`. Without it, a `COPY` that fails at once makes `psql` run the rows as SQL. The newest releases skip them, but not when a script is pasted into an interactive `psql`, where the setting has no effect either.
+- **Open:** in that last case a value can still get out when `COPY` fails at once: `commit; …` runs as SQL, and a tab, a space and a text in backticks run a shell command, because `\t` is also a command of `psql`. The escapes come from the design, so they stay until that is decided.
 - Refused, with the reason: a script without a schema or table, a name that Postgres would cut, a result without columns in TSV, Markdown or a script, only generated columns in a script, harmless formulas in another format than CSV or TSV.
 
-- [ ] Tests without a database for each rule, then `scripts` and `imports` of a table with every type, then the attempts to break out, then random names and values.
+- [x] Tests without a database for each rule, then `export_back.rs`: a table with every type through `psql` and the import, the attempts to break out, and random names and values.
 
 ## Task 3: rows that only the browser holds
 
 - The new formats, `styles` and `fill`. A row with another number of values than there are columns is refused, and in a script also a zero character, which Postgres never sends.
 
-- [ ] Tests: `rows_held_by_the_browser_can_have_any_format`, `odd_rows_of_the_browser_are_refused`.
+- [x] Tests: `rows_held_by_the_browser_can_have_any_format`, which also sends odd rows.
 
 ## Task 4: exports that end
 
@@ -109,11 +114,12 @@ When the page uses the new routes, its author removes what is marked with "The p
 - The download takes the export. A second one is refused and leaves the first alone.
 - The body of the download looks at how the export ended before it ends itself. So a file is whole only when the export says so, also after a panic.
 - A cancel ends an export that waits for the browser, and one that has not begun.
+- The tab then stays taken until the cancel has reached Postgres, or it would stop the next statement.
 - Closing the tab ends all of them.
 
-- [ ] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `another_statement_ends_a_prepared_export`, `closing_the_tab_ends_a_prepared_export`, `a_schema_change_elsewhere_ends_a_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_browser_that_hangs_up_frees_the_tab`.
+- [x] Tests: `a_closed_result_is_told_before_the_download`, `a_file_can_be_fetched_once`, `a_download_that_never_begins_ends`, `what_closes_a_result_ends_its_prepared_export`, `a_stalled_download_can_be_cancelled`, `a_cancelled_download_does_not_cancel_what_comes_next`, `a_browser_that_hangs_up_frees_the_tab`.
 
 ## Task 5: memory and documents
 
-- [ ] `export_memory.rs`: 100,000 rows in each format. By hand once: 1,000,000 rows in each format from the program itself, under 60 MB.
-- [ ] `docs/ARCHITECTURE.md`.
+- [x] `export_memory.rs`: 100,000 rows in each format. By hand once: 1,000,000 rows in each format from the program itself, under 60 MB.
+- [x] `docs/ARCHITECTURE.md`.
