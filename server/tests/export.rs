@@ -552,6 +552,28 @@ async fn a_table_tab_tells_what_fills_its_columns() {
     .await;
 }
 
+#[test]
+fn bare_inserts_have_no_transaction_around_them() {
+    let list = columns(&[("a", "int4")]);
+    let write = |format: Format, rows: usize| {
+        let encoder = Encoder::new(&into(format, "s", "t"), &list, &Styles::default());
+        let mut encoder = encoder.unwrap().bare();
+        let mut bytes = encoder.head();
+        (0..rows).for_each(|_| bytes.extend(encoder.row(&[Some("1")])));
+        bytes.extend(encoder.tail());
+        String::from_utf8(bytes).unwrap()
+    };
+    let start = r#"INSERT INTO "s"."t" ("a") VALUES"#;
+    assert_eq!(write(Format::Insert, 0), "");
+    assert_eq!(write(Format::Insert, 2), format!("{start}\n(1),\n(1);\n"));
+    let many = write(Format::Insert, 501);
+    assert_eq!(many.matches(start).count(), 2);
+    assert!(many.ends_with(&format!("(1);\n{start}\n(1);\n")));
+    // A `COPY` cannot do without what is around it.
+    let copy = write(Format::Copy, 1);
+    assert!(copy.starts_with("\\set ON_ERROR_STOP on\nBEGIN;\n") && copy.ends_with("COMMIT;\n"));
+}
+
 /// What another session could misread, each with the word that its message has.
 #[tokio::test]
 async fn a_script_has_no_value_that_depends_on_the_session() {

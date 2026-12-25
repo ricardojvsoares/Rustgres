@@ -151,6 +151,15 @@ impl Encoder {
         Ok(Encoder { writer, columns: columns.collect() })
     }
 
+    /// Writes only the `INSERT` statements, without a transaction around them, to paste them among
+    /// others. Changes no other format.
+    pub fn bare(mut self) -> Encoder {
+        if let Writer::Script(script) = &mut self.writer {
+            script.bare();
+        }
+        self
+    }
+
     pub fn head(&self) -> Vec<u8> {
         let heads = self.columns.iter().map(|c| c.head.clone());
         match &self.writer {

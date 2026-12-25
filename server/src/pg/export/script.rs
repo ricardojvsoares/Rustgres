@@ -32,6 +32,8 @@ pub(super) struct Script {
     places: Vec<(usize, Kind)>,
     /// Whether a value of `COPY` has bytes that are right only in UTF-8.
     utf8: bool,
+    /// Whether the statements stand alone, without a transaction around them.
+    bare: bool,
     /// How many rows and bytes the open `INSERT` has.
     rows: usize,
     bytes: usize,
@@ -72,10 +74,18 @@ impl Script {
             true => format!("COPY {table} ({names}) FROM stdin;\n"),
             false => format!("INSERT INTO {table} ({names}){insist} VALUES\n"),
         };
-        Ok(Script { copy, start, places, utf8: false, rows: 0, bytes: 0 })
+        Ok(Script { copy, start, places, utf8: false, bare: false, rows: 0, bytes: 0 })
+    }
+
+    /// Leaves out what stands around the `INSERT`s. A `COPY` needs it.
+    pub fn bare(&mut self) {
+        self.bare = !self.copy;
     }
 
     pub fn head(&self) -> Vec<u8> {
+        if self.bare {
+            return Vec::new();
+        }
         // Without the first line, many versions of psql run the rows as SQL when COPY fails at once.
         let (stop, start) = match self.copy {
             true => ("\\set ON_ERROR_STOP on\n", self.start.as_str()),
@@ -117,7 +127,8 @@ impl Script {
             (false, 0) => "",
             (false, _) => ";\n",
         };
-        format!("{end}COMMIT;\n").into_bytes()
+        let commit = if self.bare { "" } else { "COMMIT;\n" };
+        format!("{end}{commit}").into_bytes()
     }
 }
 
