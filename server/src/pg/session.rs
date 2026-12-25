@@ -9,7 +9,7 @@ use super::{
         Cell, ColumnInfo, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
         char_position,
     },
-    export::{Encoder, Format},
+    export::{Choices, Encoder},
     refine::Refinement,
 };
 use crate::sql::{self, Kind, Statement};
@@ -910,10 +910,10 @@ impl Session {
     /// Writes a whole open result to `out`, from its first row. The result stays open.
     ///
     /// `Ok` is sent for each part. An error ends the file early, so that nobody takes it for whole.
-    pub async fn export(&self, result_id: u64, format: Format, key: String, out: Parts) {
+    pub async fn export(&self, result_id: u64, choices: Choices, key: String, out: Parts) {
         let state = &mut *self.start().await;
         let mut rows = 0;
-        let error = match self.write_rows(state, result_id, format, &mut rows, &out).await {
+        let error = match self.write_rows(state, result_id, &choices, &mut rows, &out).await {
             Ok(()) => None,
             Err(Stop::Closed) => Some("The download was stopped.".into()),
             Err(Stop::Fail(fail)) => {
@@ -930,13 +930,14 @@ impl Session {
         &self,
         state: &mut State,
         result_id: u64,
-        format: Format,
+        choices: &Choices,
         rows: &mut u64,
         out: &Parts,
     ) -> Result<(), Stop> {
         let columns = self.use_cursor(state, result_id)?.columns.clone();
         let send = async |part: Vec<u8>| out.send(Ok(part)).await.map_err(|_| Stop::Closed);
-        let mut encoder = Encoder::new(format, &columns);
+        let encoder = Encoder::new(choices, &columns, &self.styles());
+        let mut encoder = encoder.map_err(|message| rejected(&message))?;
         let mut part = encoder.head();
         self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
         let fetch = format!("FETCH {EXPORT_BATCH} FROM {CURSOR}");

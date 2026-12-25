@@ -6,8 +6,8 @@ use crate::{
         catalog::{self, TableMeta},
         connect::ConnConfig,
         edit::{self, ApplyFail, Change, Sort},
-        event::{Cell, ColumnInfo, End, Event, FailKind, Tx},
-        export::{Encoder, Format},
+        event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Styles, Tx},
+        export::{Choices, Encoder, Format},
         refine::Refinement,
         session::{Exported, Options, Session},
     },
@@ -385,7 +385,8 @@ pub async fn export(
     let session = session(&app, &id)?;
     let (sender, mut receiver) = mpsc::channel(4);
     let format = query.format;
-    tokio::spawn(async move { session.export(result, format, query.key, sender).await });
+    let choices = Choices { format, table: None, harmless_formulas: false };
+    tokio::spawn(async move { session.export(result, choices, query.key, sender).await });
     // A failure before the first part can still be reported as one.
     let first = match receiver.recv().await {
         Some(Ok(part)) => Ok(part),
@@ -421,8 +422,10 @@ pub struct ExportRows {
     rows: Vec<Vec<Cell>>,
 }
 
-pub async fn export_rows(Json(body): Json<ExportRows>) -> Response {
-    let mut encoder = Encoder::new(body.format, &body.columns);
+pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
+    let choices = Choices { format: body.format, table: None, harmless_formulas: false };
+    let mut encoder = Encoder::new(&choices, &body.columns, &Styles::default())
+        .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
     let mut file = encoder.head();
     for row in &body.rows {
         let text = |cell: &'_ Cell| match cell {
@@ -434,7 +437,7 @@ pub async fn export_rows(Json(body): Json<ExportRows>) -> Response {
         file.extend(encoder.row(&values));
     }
     file.extend(encoder.tail());
-    (attachment(body.format, &body.name), file).into_response()
+    Ok((attachment(body.format, &body.name), file).into_response())
 }
 
 /// Headers that make the browser save the reply as a file.
