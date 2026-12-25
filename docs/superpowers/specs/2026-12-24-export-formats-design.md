@@ -85,7 +85,15 @@ COMMIT;
   `01/02/2026` as another day. The message says what to run. Rustgres does not
   switch the setting itself: the browser often holds the rows already, and the
   session belongs to the user.
-  `money` is read back only under the same `lc_monetary`.
+- A script is also refused when a column that it writes has values that another
+  session could misread: `money`, whose text depends on `lc_monetary`; names of
+  objects such as `regclass`, which lack their schema when `search_path` has it
+  (`regrole` and `regnamespace` have none); and floats while
+  `extra_float_digits` is below 1, which rounds them. The message names the
+  column and a way out. Rustgres looks into arrays, ranges, domains and composite
+  types, but not into a `record` or a type of an extension, such as `cube`.
+  A query that changes `extra_float_digits` by itself is noticed only when its
+  result is still open.
 - `COPY … FROM stdin;` is followed by the rows and `\.`. Control characters,
   backslash, `;`, a backtick, and `:` before anything but a digit become `\xNN`.
   So does the first character of a row, unless it is a digit. When a script is

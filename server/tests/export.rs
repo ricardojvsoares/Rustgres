@@ -7,7 +7,7 @@ use common::{
 };
 use http_body_util::BodyExt;
 use rustgres::pg::{
-    event::{ColumnInfo, Fill, Styles},
+    event::{ColumnInfo, Depends, Fill, Styles},
     export::{Choices, Encoder, Format, Target},
 };
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ fn columns(list: &[(&str, &str)]) -> Vec<ColumnInfo> {
         name: (*name).into(),
         type_name: (*type_name).into(),
         fill: None,
+        depends: None,
     };
     list.iter().map(column).collect()
 }
@@ -547,6 +548,131 @@ async fn a_table_tab_tells_what_fills_its_columns() {
         let body = json!({ "connectionId": id, "script": "select * from f" });
         let out = app.post("/api/tabs/t/run", body).await.ok().lines().ok();
         assert!(!out.one("columns").to_string().contains("fill"), "{out:?}");
+    })
+    .await;
+}
+
+/// What another session could misread, each with the word that its message has.
+#[tokio::test]
+async fn a_script_has_no_value_that_depends_on_the_session() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "create type fr as range (subtype = float8);
+                 create domain price as money;
+                 create type part as (a int, f float4[]);
+                 create type whole as (p part, m price)",
+            )
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let read = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok()
+        };
+        // From the rows that the browser holds, and from an open result.
+        let export = async |columns: &str, rows: u32, format: &str| {
+            let out = read(&format!("select {columns} from generate_series(1, {rows})")).await;
+            let table = json!({ "schema": "public", "name": "t" });
+            let mut body = json!({ "format": format, "name": "x", "table": table });
+            let told = out.all("columns").last().unwrap()["columns"].clone();
+            let reply = if rows > 500 {
+                let result = &out.all("columns").last().unwrap()["resultId"];
+                app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await
+            } else {
+                body["columns"] = told.clone();
+                body["rows"] = json!(out.rows());
+                app.post("/api/export", body).await
+            };
+            let message = match reply.status.is_success() {
+                true => String::new(),
+                false => reply.json()["error"]["message"].as_str().unwrap().to_owned(),
+            };
+            (message, told[0].get("depends").cloned())
+        };
+        let mut cases = vec![
+            ("1::money", "money", "::numeric"),
+            ("array[1::money]", "money", "::numeric"),
+            ("row(row(1, null)::part, 1::money)::whole", "money", "::numeric"),
+        ];
+        for name in [
+            "'pg_class'::regclass",
+            "'int4'::regtype",
+            "'now'::regproc",
+            "'now()'::regprocedure",
+            "'|/'::regoper",
+            "'+(int,int)'::regoperator",
+            "'simple'::regconfig",
+            "'simple'::regdictionary",
+            "'\"C\"'::regcollation",
+            "array['pg_class'::regclass]",
+        ] {
+            cases.push((name, "names", "::oid"));
+        }
+        for (value, depends, way_out) in cases {
+            for rows in [1, 501] {
+                for format in ["insert", "copy"] {
+                    let (message, told) = export(&format!("{value} as c"), rows, format).await;
+                    assert!(message.starts_with("The column \"c\" has "), "{value}: {message}");
+                    assert!(message.contains(way_out), "{value}: {message}");
+                    assert_eq!(told, Some(json!(depends)), "{value}");
+                }
+                // This shows what the user sees.
+                assert_eq!(export(&format!("{value} as c"), rows, "csv").await.0, "", "{value}");
+            }
+        }
+
+        let floats = [
+            "1.5::float4",
+            "1.5::float8",
+            "array[1.5::float8]",
+            "point(1, 2)",
+            "box(point(1, 2), point(3, 4))",
+            "fr(1, 2)",
+            "row(1, array[1.5])::part",
+        ];
+        let harmless =
+            "1 as a, 1.5::numeric as b, 'postgres'::regrole as c, 'public'::regnamespace as d,
+                        now() as e, int4range(1, 2) as f";
+        for rows in [1, 501] {
+            for digits in ["1", "0", "-3", "3"] {
+                read(&format!("set extra_float_digits = {digits}")).await;
+                for value in floats {
+                    let (message, told) = export(&format!("{value} as c"), rows, "insert").await;
+                    if digits == "0" || digits == "-3" {
+                        assert!(message.contains("SET extra_float_digits = 1;"), "{message}");
+                        assert_eq!(told, Some(json!("floats")));
+                    } else {
+                        assert_eq!((message.as_str(), told), ("", None), "{value}");
+                    }
+                }
+                assert_eq!(export(harmless, rows, "copy").await, (String::new(), None));
+            }
+        }
+        // In a transaction, and when the query changes it by itself.
+        read("set extra_float_digits = 1; begin; set local extra_float_digits = 0").await;
+        assert!(export("1.5::float8 as c", 1, "insert").await.0.contains("rounded"));
+        read("rollback").await;
+        let changed = "1.5::float8 as c, set_config('extra_float_digits', '0', false)";
+        assert!(export(changed, 501, "insert").await.0.contains("rounded"));
+
+        // A statement without a cursor, too. A column that is not written does not matter.
+        let out = read(
+            "set extra_float_digits = 0; create table f (a float8);
+                        insert into f values (1) returning a",
+        )
+        .await;
+        assert_eq!(out.all("columns").last().unwrap()["columns"][0]["depends"], "floats");
+        let list = [
+            ColumnInfo {
+                fill: Some(Fill::Generated),
+                depends: Some(Depends::Money),
+                ..columns(&[("a", "money")])[0].clone()
+            },
+            columns(&[("b", "int4")])[0].clone(),
+        ];
+        assert!(Encoder::new(&into(Format::Insert, "s", "t"), &list, &Styles::default()).is_ok());
     })
     .await;
 }

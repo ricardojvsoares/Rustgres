@@ -6,7 +6,7 @@ use super::{
     connect::{Canceller, ConnConfig, Connected},
     edit::ApplyFail,
     event::{
-        Cell, ColumnInfo, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
+        Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
         char_position,
     },
     export::Encoder,
@@ -155,6 +155,8 @@ struct Cursor {
     holder: Holder,
     /// What an export contains. Rows may have further columns, which it leaves out.
     columns: Vec<ColumnInfo>,
+    /// Which of its columns have floats.
+    floats: Vec<bool>,
 }
 
 /// What keeps a cursor open.
@@ -543,8 +545,12 @@ impl Session {
             self.exec(&guard).await.map_err(|e| self.fail(e))?;
         }
 
-        // Both requests are sent at once, so the second costs no further round trip.
-        let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, use_cursor));
+        // The requests are sent at once, so that they cost one round trip.
+        let (rounded, prepared, plan) = tokio::join!(
+            self.rounds_floats(),
+            self.client.prepare(text),
+            self.plan(text, use_cursor)
+        );
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
@@ -566,6 +572,9 @@ impl Session {
         for (column, fill) in columns.iter_mut().zip(&state.fills) {
             column.fill = *fill;
         }
+        let floats: Vec<bool> =
+            prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_())).collect();
+        tell_rounded(&mut columns, &floats, rounded);
 
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
@@ -604,8 +613,13 @@ impl Session {
                 (Holder::User, Some(all))
             }
         };
-        state.cursor =
-            Some(Cursor { result_id, last_used: Instant::now(), holder, columns: exported });
+        state.cursor = Some(Cursor {
+            result_id,
+            last_used: Instant::now(),
+            holder,
+            columns: exported,
+            floats,
+        });
         if let Some(run_all) = run_all {
             let result = tokio::select! {
                 result = self.exec(&run_all) => result,
@@ -635,6 +649,15 @@ impl Session {
             self.close_cursor(state).await?;
         }
         Ok((page.rows, end))
+    }
+
+    /// Whether the session sends floats with fewer digits than they have. Postgres does not report
+    /// a change of this by itself.
+    async fn rounds_floats(&self) -> bool {
+        // It fails only in a failed transaction, where nothing can be read either.
+        let rows = self.client.query_typed("SHOW extra_float_digits", &[]).await;
+        let digits = rows.ok().and_then(|rows| rows.first()?.try_get::<_, String>(0).ok());
+        digits.and_then(|digits| digits.parse::<i32>().ok()).is_some_and(|digits| digits < 1)
     }
 
     /// The query's plan. It names every function, also those inside views.
@@ -923,6 +946,11 @@ impl Session {
     /// The result stays open for longer than the download may take to begin.
     pub async fn prepare_export(&self, order: Order) -> Result<String, PgFail> {
         let state = &mut *self.start().await;
+        self.use_cursor(state, order.result_id)?;
+        // The query itself may have changed the setting.
+        if let Some(cursor) = state.cursor.as_mut().filter(|cursor| cursor.floats.contains(&true)) {
+            tell_rounded(&mut cursor.columns, &cursor.floats, self.rounds_floats().await);
+        }
         let columns = &self.use_cursor(state, order.result_id)?.columns;
         Encoder::new(&order.choices, columns, &self.styles()).map_err(|e| rejected(&e))?;
         // Only Postgres knows whether the connection still works.
@@ -1251,6 +1279,15 @@ impl Session {
             None => {}
         }
         fail
+    }
+}
+
+/// Notes at the columns with floats whether Postgres rounds them.
+fn tell_rounded(columns: &mut [ColumnInfo], floats: &[bool], rounded: bool) {
+    for (column, _) in columns.iter_mut().zip(floats).filter(|(_, floats)| **floats) {
+        if matches!(column.depends, None | Some(Depends::Floats)) {
+            column.depends = rounded.then_some(Depends::Floats);
+        }
     }
 }
 

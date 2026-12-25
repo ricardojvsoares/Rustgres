@@ -87,6 +87,21 @@ pub struct ColumnInfo {
     /// Known only in a table tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
+    /// Why another session could misread its values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends: Option<Depends>,
+}
+
+/// What the session that reads a value decides about its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Depends {
+    /// Its `extra_float_digits` rounds floats.
+    Floats,
+    /// Its `search_path` leaves out the schema of an object.
+    Names,
+    /// Its `lc_monetary` chooses the currency and the separators.
+    Money,
 }
 
 /// What gives a column of a table its value when a new row has none.
@@ -148,7 +163,76 @@ impl ColumnInfo {
             Kind::Array(element) => format!("{}[]", element.name()),
             _ => type_.name().to_owned(),
         };
-        ColumnInfo { name: name.to_owned(), type_name, fill: None }
+        let depends = [Depends::Money, Depends::Names].into_iter().find(|on| on.is_in(type_));
+        ColumnInfo { name: name.to_owned(), type_name, fill: None, depends }
+    }
+
+    /// Whoever runs a script has settings of their own. The rows are often read already, so only
+    /// the user can have them written in another way.
+    pub fn fit_a_script(&self) -> Result<(), String> {
+        let (holds, change) = match self.depends {
+            None => return Ok(()),
+            Some(Depends::Floats) => (
+                "numbers that Postgres has rounded, because extra_float_digits is below 1 in its \
+                 tab",
+                "Run SET extra_float_digits = 1; in a query tab",
+            ),
+            Some(Depends::Names) => (
+                "names of objects, such as regclass, which can lack their schema",
+                "Cast it in the query, for example to ::oid for the same database",
+            ),
+            Some(Depends::Money) => (
+                "money, which another Postgres could read as another amount",
+                "Cast it in the query, for example to ::numeric",
+            ),
+        };
+        let name = &self.name;
+        Err(format!(
+            "The column \"{name}\" has {holds}. {change}, read the rows there again, and export \
+             them then."
+        ))
+    }
+}
+
+impl Depends {
+    /// Looks into arrays, ranges, domains and composite types. It cannot look into a `record`, nor
+    /// into a type of an extension.
+    pub fn is_in(self, type_: &Type) -> bool {
+        let own = match self {
+            Depends::Floats => matches!(
+                *type_,
+                Type::FLOAT4
+                    | Type::FLOAT8
+                    | Type::POINT
+                    | Type::LSEG
+                    | Type::PATH
+                    | Type::BOX
+                    | Type::POLYGON
+                    | Type::LINE
+                    | Type::CIRCLE
+            ),
+            // `regrole` and `regnamespace` have no schema.
+            Depends::Names => matches!(
+                *type_,
+                Type::REGCLASS
+                    | Type::REGTYPE
+                    | Type::REGPROC
+                    | Type::REGPROCEDURE
+                    | Type::REGOPER
+                    | Type::REGOPERATOR
+                    | Type::REGCOLLATION
+                    | Type::REGCONFIG
+                    | Type::REGDICTIONARY
+            ),
+            Depends::Money => *type_ == Type::MONEY,
+        };
+        own || match type_.kind() {
+            Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
+                self.is_in(of)
+            }
+            Kind::Composite(fields) => fields.iter().any(|field| self.is_in(field.type_())),
+            _ => false,
+        }
     }
 }
 

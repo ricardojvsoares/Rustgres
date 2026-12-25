@@ -762,6 +762,7 @@ fn an_export_is_read_back_unchanged() {
             name: name.into(),
             type_name: type_name.into(),
             fill: None,
+            depends: None,
         })
         .into();
     let rows = [

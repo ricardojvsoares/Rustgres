@@ -53,6 +53,7 @@ impl Script {
             }
             // Postgres works these out itself, and takes no value for them.
             if column.fill != Some(Fill::Generated) {
+                column.fit_a_script()?;
                 names.push(identifier(&name));
                 places.push((place, Kind::of(column)));
             }
