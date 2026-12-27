@@ -159,6 +159,8 @@ pub enum ApplyFail {
 
 - **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again. It must not press "Apply" either when it was "Review" that it opened: holding `Enter` there applied what nobody had read, as a test showed.
 
+- **A review that arrives late** does not open when the changes are not the same any more, when another one was asked for, when the tab is closed, or while a cell is edited. If changes are left, a message says why nothing opened. The other way round, "Delete row" and "Set NULL" that waited for rows change nothing once the review is open, because they would not be in it.
+
 **The review in parts.** 200 statements at a time, with "Previous" and "Next", and "201 to 400 of 10,000". The heading counts deleted, changed and new rows. The part with the failed statement opens by itself. A statement of more than 20,000 characters shows its start and a button for the rest. Everything can still be read before it is applied.
 
 ## Decisions: buttons that do nothing

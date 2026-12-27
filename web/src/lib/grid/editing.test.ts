@@ -6,6 +6,7 @@ import { Table } from "../table.svelte";
 import { Cells, type Shown } from "./cells.svelte";
 import { Editing } from "./editing.svelte";
 import { Selection } from "./selection.svelte";
+import { GridState } from "./state.svelte";
 import type { Viewport } from "./viewport.svelte";
 
 vi.mock("../app.svelte", () => ({ app: { notice: null }, ask: vi.fn(), report: vi.fn() }));
@@ -60,3 +61,12 @@ for (const [name, act, kinds] of [
     expect(table.changes).toEqual(changes);
   });
 }
+
+test("a grid says whether a cell is being edited", () => {
+  const { editing: cell, tools } = new GridState(of, "grid");
+  expect(tools.isEditing()).toBe(false);
+  cell.open = { value: "x" };
+  expect(tools.isEditing()).toBe(true);
+  cell.done(undefined, "elsewhere");
+  expect(tools.isEditing()).toBe(false);
+});

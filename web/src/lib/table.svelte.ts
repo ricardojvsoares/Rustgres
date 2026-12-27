@@ -51,6 +51,8 @@ export class Table {
   review = $state.raw<string[] | null>(null);
   /** Stands for them when they are applied, so that they need not be sent back. */
   private digest = "";
+  /** How many reviews were asked for. Only the last one opens. */
+  private previews = 0;
   applying = $state(false);
   /** Whether the user wants applying to end. */
   private stopped = false;
@@ -289,10 +291,13 @@ export class Table {
     return { connectionId: this.tab().connectionId, schema, table, changes };
   }
 
+  /** Opens the review, unless the changes are not the same any more once it is here. */
   async preview() {
+    const asked = ++this.previews;
     const body = this.body();
+    const text = JSON.stringify(body);
     // Measured here, because a server that refuses a request often breaks it off, and the browser cannot say why.
-    const { size } = new Blob([JSON.stringify(body)]);
+    const { size } = new Blob([text]);
     if (size > MOST_BYTES) {
       const megabytes = Math.ceil((size / MEGABYTE) * 10) / 10;
       throw new Error(
@@ -300,7 +305,16 @@ export class Table {
           + "Undo some of them, apply the others, and make these again afterwards.",
       );
     }
-    const { sql, digest } = await api<{ sql: string[]; digest: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
+    const answer = api<{ sql: string[]; digest: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
+    // An error of a review that nobody waits for any more does not matter either.
+    await answer.catch(() => {});
+    if (asked !== this.previews || this.tab().closed) return;
+    // The review takes the place of the grid, and would close a cell that is being edited.
+    if (JSON.stringify(this.body()) !== text || this.tab().shown?.grid?.isEditing()) {
+      if (this.count) app.notice = "The review was not opened, because more was edited meanwhile. Choose Review again when you are done.";
+      return;
+    }
+    const { sql, digest } = await answer;
     this.review = sql;
     this.digest = digest;
     this.failed = null;

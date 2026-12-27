@@ -80,5 +80,6 @@ export class GridState {
     deleteRows: () => report(this.editing.deleteRows()),
     setNull: () => report(this.editing.setNull()),
     undo: () => this.editing.undo(),
+    isEditing: () => this.editing.open !== null,
   };
 }
