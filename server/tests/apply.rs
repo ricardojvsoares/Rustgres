@@ -433,3 +433,43 @@ async fn what_can_be_reviewed_can_be_applied() {
     })
     .await;
 }
+
+/// The same rows can also be in the database that the connection leads to later, such as a copy.
+#[tokio::test]
+async fn changes_go_only_where_they_were_reviewed() {
+    both(|db| async move {
+        let copy = db.another().await;
+        for db in [&db, &copy] {
+            db.client()
+                .await
+                .batch_execute("create table t(id int primary key, a text)")
+                .await
+                .unwrap();
+        }
+        let app = App::new().login().await;
+        let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
+        let connection = format!("/api/connections/{}", id.as_str().unwrap());
+        let insert = json!({ "type": "insert", "values": { "id": "1", "a": "new" } });
+        let mut edits =
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [insert] });
+        let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+        edits["digest"] = review["digest"].clone();
+
+        app.put(&connection, form(&copy)).await.ok();
+        let refused = app.post("/api/tabs/t/edits/apply", edits.clone()).await;
+        assert_eq!(refused.status, 409);
+        let error = refused.json()["error"].clone();
+        assert_eq!(error["code"], "target_changed");
+        let count = async |db: &TestDb| written(&db.client().await).await;
+        assert_eq!((count(&db).await, count(&copy).await), (0, 0));
+
+        // What does not lead elsewhere needs no other review.
+        let mut same = form(&db);
+        same["name"] = json!("renamed");
+        app.put(&connection, same).await.ok();
+        app.post("/api/tabs/t/edits/apply", edits).await.ok();
+        assert_eq!((count(&db).await, count(&copy).await), (1, 0));
+        copy.drop().await;
+    })
+    .await;
+}

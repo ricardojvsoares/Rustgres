@@ -89,13 +89,14 @@ pub fn edit_sql(meta: &TableMeta, changes: &[Change]) -> Result<Vec<String>, Str
     changes.iter().map(|change| statement(meta, change)).collect()
 }
 
-/// Stands for a list of statements, so that they need not be sent back. No two lists share one.
-pub fn digest(statements: &[String]) -> String {
+/// Stands for a list of texts, such as statements, so that they need not be sent back. No two lists
+/// share one.
+pub fn digest(texts: &[String]) -> String {
     let mut hash = Sha256::new();
-    for statement in statements {
+    for text in texts {
         // Otherwise the end of one could as well be the beginning of the next.
-        hash.update((statement.len() as u64).to_le_bytes());
-        hash.update(statement);
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
     }
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }

@@ -1,12 +1,18 @@
 mod common;
 
 use common::{TestDb, app::App, both, collect};
-use rustgres::pg::{
-    catalog::{self, TableMeta},
-    edit::{ApplyFail, Change, Sort, digest, edit_sql, not_editable, select_sql},
-    event::Tx,
+use rustgres::{
+    pg::{
+        catalog::{self, TableMeta},
+        connect::ConnConfig,
+        edit::{ApplyFail, Change, Sort, digest, edit_sql, not_editable, select_sql},
+        event::Tx,
+        tunnel::{Login, SharedTunnel, SshServer},
+    },
+    store::SslMode,
 };
 use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc};
 
 async fn meta(db: &TestDb, table: &str) -> TableMeta {
     let client = catalog::open(&db.config).await.unwrap();
@@ -43,8 +49,49 @@ fn a_digest_stands_for_one_list_only() {
         &["", "ab", "c"],
         &[],
     ];
-    let digests: std::collections::HashSet<_> = lists.map(of).into();
+    let digests: HashSet<_> = lists.map(of).into();
     assert_eq!(digests.len(), lists.len());
+}
+
+#[test]
+fn a_target_is_one_database_and_holds_no_secret() {
+    let base = ConnConfig {
+        host: "db".into(),
+        port: 5432,
+        database: "shop".into(),
+        user: "ana".into(),
+        password: Some("hidden".into()),
+        ssl_mode: SslMode::Disable,
+        ca_cert: None,
+        read_only: false,
+        default_schema: None,
+        ssh: None,
+    };
+    let through = |host: &str, port, user: &str, password: &str| {
+        let login = Login::Password(password.into());
+        let server =
+            SshServer { host: host.into(), port, user: user.into(), login, approved: None };
+        ConnConfig { ssh: Some(Arc::new(SharedTunnel::new(server))), ..base.clone() }
+    };
+    let targets = [
+        base.clone(),
+        ConnConfig { host: "db2".into(), ..base.clone() },
+        ConnConfig { port: 5433, ..base.clone() },
+        ConnConfig { database: "shop2".into(), ..base.clone() },
+        ConnConfig { user: "ben".into(), ..base.clone() },
+        through("gate", 22, "ana", "hidden"),
+        through("gate2", 22, "ana", "hidden"),
+        through("gate", 23, "ana", "hidden"),
+        through("gate", 22, "ben", "hidden"),
+    ];
+    let digests: HashSet<_> = targets.iter().map(|config| digest(&config.target())).collect();
+    assert_eq!(digests.len(), targets.len());
+
+    // A new password, or another way to encrypt, leads to the same place.
+    let same = ConnConfig { password: None, ssl_mode: SslMode::Prefer, ..base.clone() };
+    assert_eq!(same.target(), base.target());
+    assert_eq!(through("gate", 22, "ana", "other").target(), targets[5].target());
+    assert!(!format!("{:?}", targets.map(|config| config.target())).contains("hidden"));
 }
 
 #[tokio::test]
