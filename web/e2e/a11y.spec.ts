@@ -73,6 +73,21 @@ for (const theme of ["dark", "light"] as const) {
     await check(page, "palette");
   });
 
+  test(`a review of many changes has none in the ${theme} theme`, async ({ page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await backend.sql("create table many(note text, id int primary key); insert into many select 'note ' || g, g from generate_series(1, 3) g");
+    await backend.connect();
+    await login(page);
+    await treeItem(page, "many").click();
+    await page.getByRole("gridcell", { name: "note 1", exact: true }).dblclick();
+    await page.getByLabel("Edit value").fill("x".repeat(21_000));
+    await page.keyboard.press("Enter");
+    for (let i = 0; i < 201; i++) await button(page, "Add row").click();
+    await page.getByRole("button", { name: "Review 202 changes" }).click();
+    await expect(page.getByRole("button", { name: /^Show all/ })).toBeVisible();
+    await check(page, "review in parts");
+  });
+
   test(`the other screens have none either in the ${theme} theme`, async ({ page, backend }) => {
     test.setTimeout(60_000);
     await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { report } from "../lib/app.svelte";
   import { ignoreHeldKey } from "../lib/dialog";
   import { resting } from "../lib/focus.svelte";
@@ -8,9 +9,26 @@
 
   let { table }: { table: Table } = $props();
 
+  /** As many as are drawn without a wait. */
+  const PART = 200;
+  /** Longer statements show their start first. */
+  const LONG = 20_000;
+
+  const all = $derived(table.review ?? []);
+  let part = $state(0);
+  const first = $derived(part * PART);
+  const shown = $derived(all.slice(first, first + PART).map((text, i) => ({ text, index: first + i, long: text.length > LONG })));
+  /** The long statements that are shown in full, by their number. */
+  let opened = $state.raw<ReadonlySet<number>>(new Set());
+
+  const number = (value: number) => value.toLocaleString("en");
+  const counts = $derived(
+    Object.entries(table.kinds).flatMap(([kind, count]) => (count ? [`${number(count)} ${kind}`] : [])).join(", "),
+  );
   const problem = $derived(table.failed?.message ?? table.unsure?.message);
   const twice = "Look into the table before you apply again. Otherwise the new rows could be there twice.";
 
+  let list: HTMLElement;
   let apply: HTMLButtonElement;
   let reload = $state<HTMLButtonElement>();
 
@@ -27,15 +45,36 @@
     if (reload && (now === apply || now === document.body)) reload.focus();
   });
 
+  $effect(() => {
+    const index = table.failed?.index ?? -1;
+    if (index < 0) return;
+    part = Math.floor(index / PART);
+    void tick().then(() => list?.querySelector(".failed")?.scrollIntoView({ block: "nearest" }));
+  });
+
   function start() {
     ignoreHeldKey();
     report(table.apply());
+  }
+
+  function turn(to: number) {
+    part = to;
+    list.scrollTop = 0;
+  }
+
+  /** The start of a long statement, without half a character at its end. */
+  const startOf = (statement: string) => statement.slice(0, LONG).replace(/[\uD800-\uDBFF]$/, "");
+
+  function toggle(index: number) {
+    const next = new Set(opened);
+    if (!next.delete(index)) next.add(index);
+    opened = next;
   }
 </script>
 
 <section aria-label="Review">
   <header>
-    <h2>Review {table.countText}</h2>
+    <h2>Review {table.countText} <small class="muted">{counts}</small></h2>
     <span class="space"></span>
     <button {...resting(table.applying, () => (table.review = null))}>Back to rows</button>
     <button bind:this={apply} class={{ primary: !table.unsure }} {...resting(table.applying, start)}>
@@ -49,21 +88,43 @@
   {#if problem && !table.applying}
     <Failure text={table.couldRepeat ? `${problem} ${twice}` : problem} error={table.failed?.error?.pg} />
   {/if}
-  <ol>
-    {#each table.review as statement, i (i)}
-      <li class={{ failed: table.failed?.index === i }}><code>{statement};</code></li>
-    {/each}
-  </ol>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div bind:this={list} class="statements" role="group" aria-label="SQL to run" tabindex="0">
+    <ol start={first + 1}>
+      {#each shown as { text, index, long } (index)}
+        <li class={{ failed: table.failed?.index === index }}>
+          <code>{long && !opened.has(index) ? `${startOf(text)}…` : `${text};`}</code>
+          {#if long}
+            <button class="quiet" aria-expanded={opened.has(index)} onclick={() => toggle(index)}>
+              {opened.has(index) ? "Show only the start" : `Show all ${number(text.length)} characters`}
+            </button>
+          {/if}
+        </li>
+      {/each}
+    </ol>
+  </div>
+  {#if all.length > PART}
+    <nav aria-label="Statements">
+      <span class="muted numeric">{number(first + 1)} to {number(first + shown.length)} of {number(all.length)}</span>
+      <button {...resting(part === 0, () => turn(part - 1))}>Previous</button>
+      <button {...resting(first + PART >= all.length, () => turn(part + 1))}>Next</button>
+    </nav>
+  {/if}
 </section>
 
 <style>
-  section { height: 100%; padding: 12px 16px; overflow: auto; }
+  section { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 12px 16px; }
+  section > :global(*) { flex: none; }
   header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  small { margin-left: 4px; font-size: 12px; font-weight: 400; letter-spacing: 0; }
   .space { flex: 1; }
   p { margin: 4px 0 12px; }
-  ol { margin: 12px 0 0; padding: 0; list-style: none; }
+  section > .statements { flex: 1; min-height: 80px; margin-top: 12px; overflow: auto; }
+  ol { margin: 0; padding: 0; list-style: none; }
   li { padding: 6px 10px; border-left: 2px solid var(--border); }
   li + li { margin-top: 4px; }
   li.failed { border-color: var(--danger); background: var(--removed); }
-  code { font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  li button { min-height: 24px; margin-left: -8px; padding: 0 8px; font-size: 12px; }
+  code { display: block; font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  nav { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 8px; font-size: 12px; }
 </style>

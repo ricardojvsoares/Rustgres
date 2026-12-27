@@ -71,7 +71,14 @@ export class Table {
   }
 
   get countText() {
-    return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
+    return `${this.count.toLocaleString("en")} ${this.count === 1 ? "change" : "changes"}`;
+  }
+
+  /** How many rows are changed in which way. */
+  get kinds() {
+    const staged = [...this.staged.values()];
+    const deleted = staged.filter(({ type }) => type === "delete").length;
+    return { deleted, changed: staged.length - deleted, new: this.inserts.length };
   }
 
   /** Whether applying again could add new rows twice. A row that was changed or deleted then has another version, which prevents it. */

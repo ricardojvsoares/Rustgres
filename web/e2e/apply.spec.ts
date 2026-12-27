@@ -392,6 +392,93 @@ test("a key that is held on Review does not apply what nobody has read", async (
   expect(await names(backend)).toContain("new");
 });
 
+const MANY = `create table many(note text, id int primary key, check (id <> 7950 or note is not null));
+  insert into many select 'note ' || g, g from generate_series(1, 10000) g`;
+
+test("many changes are reviewed in parts", async ({ workspace: page, backend }) => {
+  test.setTimeout(60_000);
+  await open(page, backend, MANY, "many");
+  await cells(page).first().click();
+  await page.keyboard.press("Control+End");
+  await expect(cell(page, "note 10000")).toBeVisible();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Control+Shift+Home");
+  await button(page, "Set NULL").click();
+  await expect(button(page, "Review 10,000 changes")).toBeVisible();
+  await button(page, "Add row").click();
+  await button(page, "Review 10,001 changes").click();
+  await expect(review(page).getByRole("heading")).toHaveText("Review 10,001 changes 10,000 changed, 1 new");
+  const parts = page.getByRole("navigation", { name: "Statements" });
+  await expect(parts).toContainText("1 to 200 of 10,001");
+  await expect(statements(page)).toHaveCount(200);
+  await expect(button(page, "Previous")).toBeDisabled();
+  await statements(page).last().scrollIntoViewIfNeeded();
+  await expect(statements(page).first()).not.toBeInViewport();
+  // By keyboard only.
+  await button(page, "Next").focus();
+  await page.keyboard.press("Enter");
+  await expect(parts).toContainText("201 to 400 of 10,001");
+  await expect(statements(page).first()).toContainText(`"id" = '201'`);
+  await expect(statements(page).first()).toBeInViewport();
+  await expect(button(page, "Next")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  await expect(parts).toContainText("1 to 200 of 10,001");
+  await expect(button(page, "Previous")).toBeFocused();
+
+  await apply(page).click();
+  const failed = review(page).locator(".failed");
+  await expect(failed).toContainText(`"id" = '7950'`, { timeout: 30_000 });
+  await expect(failed).toBeInViewport();
+  await expect(alert(page)).toContainText("violates check constraint");
+  await expect(alert(page)).toBeInViewport();
+  await expect(apply(page)).toBeInViewport();
+  await expect(apply(page)).toBeFocused();
+  await expect(parts).toContainText("7,801 to 8,000 of 10,001");
+  expect(await backend.sql("select count(*) from many where note is null")).toEqual([["0"]]);
+});
+
+test("a few changes have no parts, and the heading counts them", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await change(page, "name 3", "too");
+  await cell(page, "name 4").click();
+  await button(page, "Delete row").click();
+  await button(page, "Review 3 changes").click();
+  await expect(review(page).getByRole("heading")).toHaveText("Review 3 changes 1 deleted, 2 changed");
+  await expect(page.getByRole("navigation", { name: "Statements" })).toHaveCount(0);
+  await expect(statements(page)).toHaveCount(3);
+});
+
+test("a long statement shows its start, and all of it when asked", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", `${"x".repeat(1_000_000)} the end`);
+  await reviewButton(page).click();
+  await expect(statements(page)).toContainText(`UPDATE "public"."people" SET "name" = 'xxx`);
+  await expect(statements(page)).not.toContainText("the end");
+  const all = page.getByRole("button", { name: /^Show all 1,000,\d+ characters$/ });
+  await expect(all).toHaveAttribute("aria-expanded", "false");
+  await all.press("Enter");
+  await expect(statements(page)).toContainText(`the end' WHERE "id" = '2'`);
+  const start = button(page, "Show only the start");
+  await expect(start).toBeFocused();
+  await start.press("Enter");
+  await expect(statements(page)).not.toContainText("the end");
+  await expect(all).toBeFocused();
+});
+
+test("the start of a long statement does not end with half a character", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  // One of them ends in the middle.
+  await change(page, "name 2", "😀".repeat(11_000));
+  await change(page, "name 3", `x${"😀".repeat(11_000)}`);
+  await reviewButton(page).click();
+  for (const i of [0, 1]) {
+    await expect(statements(page).nth(i)).toContainText("😀…");
+    expect(await statements(page).nth(i).evaluate((item) => item.textContent.isWellFormed())).toBe(true);
+  }
+});
+
 test("changes that are too large for one request stay, and the page says how large they are", async ({ workspace: page, backend }) => {
   await open(page, backend);
   // Few characters, but three bytes each.
