@@ -157,7 +157,7 @@ pub enum ApplyFail {
 - **A stop that comes too late** is said as well: "The changes were applied before they could be stopped."
 - **"Reconnect" in a review** today reads the rows again and drops every change without asking. It is not offered there: "Apply" connects again by itself.
 
-- **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again. It must not press "Apply" either when it was "Review" that it opened: today holding `Enter` there could apply what nobody has read. This is not seen yet, so the test comes first.
+- **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again. It must not press "Apply" either when it was "Review" that it opened: holding `Enter` there applied what nobody had read, as a test showed.
 
 **The review in parts.** 200 statements at a time, with "Previous" and "Next", and "201 to 400 of 10,000". The heading counts deleted, changed and new rows. The part with the failed statement opens by itself. A statement of more than 20,000 characters shows its start and a button for the rest. Everything can still be read before it is applied.
 
@@ -184,21 +184,21 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 2: apply can be stopped
 
-- [ ] `server/tests/edit.rs`, on 15 and 19: a stop while a statement waits for a lock, between two statements, during a deferred constraint, and after `COMMIT`. A tab that is closed while applying. Nothing is written, no transaction is left open, and the session can be used.
-- [ ] A connection that ends before `COMMIT` is an ordinary failure. One that ends during `COMMIT` is unknown, once with the rows saved and once without. For this `tests/apply.rs` has a stand-in server of its own, which can lose a request to stop and cut the connection at `COMMIT`. That of `cancel.rs` belongs to `fix/late-stop` for now. Then `Session::apply`, and the route. Commit.
+- [x] `server/tests/edit.rs`, on 15 and 19: a stop while a statement waits for a lock, between two statements, during a deferred constraint, and after `COMMIT`. A tab that is closed while applying. Nothing is written, no transaction is left open, and the session can be used.
+- [x] A connection that ends before `COMMIT` is an ordinary failure. One that ends during `COMMIT` is unknown, once with the rows saved and once without. For this `tests/apply.rs` has a stand-in server of its own, which can lose a request to stop and cut the connection at `COMMIT`. That of `cancel.rs` belongs to `fix/late-stop` for now. Then `Session::apply`, and the route. Commit.
 
 ## Task 3: applying in the page
 
-- [ ] End-to-end: "Stop" by button and `Esc`, "Back to rows", closing the tab, reading again, a lost `COMMIT`, a proxy that answers 504, "Reconnect". The changes are still there each time. After a refused statement, a conflict and a lost connection, "Apply" has the focus again, and `Enter` applies once. Only new rows, and new rows with a changed one. Commit.
+- [x] End-to-end: "Stop" by button and `Esc`, "Back to rows", closing the tab, reading again, a lost `COMMIT`, a proxy that answers 504, "Reconnect". The changes are still there each time. After a refused statement, a conflict and a lost connection, "Apply" has the focus again, and `Enter` applies once. Only new rows, and new rows with a changed one. Commit.
 
 ## Task 4: size of the request, review in parts
 
-- [ ] Server: the digest, a changed digest is refused, and changes just below 16 MB can be reviewed and applied.
-- [ ] End-to-end: 10,000 changes, the failed statement in the 40th part, a statement of 1 MB, changes beyond 16 MB, by keyboard only, and the accessibility checks. Look at it in both themes. Commit.
+- [x] Server: the digest, a changed digest is refused, and changes just below 16 MB can be reviewed and applied.
+- [x] End-to-end: 10,000 changes, the failed statement in the 40th part, a statement of 1 MB, changes beyond 16 MB, by keyboard only, and the accessibility checks. Look at it in both themes. Commit.
 
 ## Task 5: buttons
 
-- [ ] End-to-end: while a table is read again, after a filter that failed, in an empty table, in the toolbar and the palette. Commit.
+- [x] End-to-end: while a table is read again, after a filter that failed, in an empty table, in the toolbar and the palette. Commit.
 
 ## Task 6: staging as one operation
 
