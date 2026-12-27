@@ -548,6 +548,39 @@ test("a result without rows gives its names, as its file does", async ({ workspa
   expect(await copied(page)).toBe("[\n]\n");
 });
 
+test("a result without columns has nothing to copy, whichever way is chosen", async ({ workspace: page }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  await run(page, "select from generate_series(1, 3)");
+  await expect(rowHeader(page, "3")).toBeVisible();
+  let asked = 0;
+  page.on("request", (request) => void (/\/(cells|export)$/.test(request.url()) && asked++));
+  const refused = async () => {
+    await expect(alert(page)).toContainText("There are no columns to copy.");
+    await button(page, "Dismiss").click();
+    await expect(alert(page)).toHaveCount(0);
+  };
+  await grid(page).focus();
+  await page.keyboard.press("Control+c");
+  await refused();
+  for (const name of ["copy selected cells", "copy selected rows", "copy as csv", "copy as json"]) {
+    await command(page, name);
+    await refused();
+  }
+  expect(asked).toBe(0);
+  expect(await copied(page)).toBe("before");
+
+  // There is no cell that a menu or a value could be about.
+  await grid(page).focus();
+  await page.keyboard.press("Shift+F10");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Control+End");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(alert(page)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("the name of a single cell is copied when it is asked for", async ({ workspace: page }) => {
   await run(page, `select 'x' as "a"`);
   await cell(page, "x").click({ button: "right" });

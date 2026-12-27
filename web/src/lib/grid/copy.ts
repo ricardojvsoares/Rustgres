@@ -49,6 +49,10 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   if (!cells.total) {
     if (result.broken) throw new Error(`Nothing was copied. ${result.broken}`);
     if (result.end === undefined) throw new Error("Nothing was copied, because no rows are here yet.");
+  }
+  // A file can still tell how many rows there are. On the clipboard, that is of no use.
+  if (!result.columns.length) throw new Error("There are no columns to copy.");
+  if (!cells.total) {
     if (!as || as === "insert") throw new Error("There are no rows to copy.");
     return encode(as, result.columns, [], signal);
   }
