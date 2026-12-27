@@ -19,6 +19,10 @@ interface Changes {
 
 export type RowState = "added" | "changed" | "removed" | undefined;
 
+const MEGABYTE = 1024 * 1024;
+/** The most that a request may hold, as UTF-8. */
+const MOST_BYTES = 16 * MEGABYTE;
+
 /** Kinds of objects that have rows. */
 const ROWS = ["table", "foreign table", "view", "materialized view"];
 export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
@@ -45,6 +49,8 @@ export class Table {
 
   /** The statements under review. */
   review = $state.raw<string[] | null>(null);
+  /** Stands for them when they are applied, so that they need not be sent back. */
+  private digest = "";
   applying = $state(false);
   /** How an import into the table ended since these rows were read. When it is unknown, nothing may have changed. */
   outdated = $state<"saved" | "unknown">();
@@ -253,8 +259,19 @@ export class Table {
   }
 
   async preview() {
-    const { sql } = await api<{ sql: string[] }>("POST", `/tabs/${this.tab().id}/edits/preview`, this.body());
+    const body = this.body();
+    // Measured here, because a server that refuses a request often breaks it off, and the browser cannot say why.
+    const { size } = new Blob([JSON.stringify(body)]);
+    if (size > MOST_BYTES) {
+      const megabytes = Math.ceil((size / MEGABYTE) * 10) / 10;
+      throw new Error(
+        `These changes take ${megabytes} MB, but Rustgres accepts up to 16 MB at once. They are still here. `
+          + "Undo some of them, apply the others, and make these again afterwards.",
+      );
+    }
+    const { sql, digest } = await api<{ sql: string[]; digest: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
     this.review = sql;
+    this.digest = digest;
     this.failed = null;
   }
 
@@ -262,7 +279,7 @@ export class Table {
     this.applying = true;
     const list = this.list();
     try {
-      await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), sql: this.review });
+      await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest });
     } catch (e) {
       const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;
       const id = typeof index === "number" ? (list[index]?.id ?? "") : "";

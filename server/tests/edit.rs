@@ -3,7 +3,7 @@ mod common;
 use common::{TestDb, app::App, both, collect};
 use rustgres::pg::{
     catalog::{self, TableMeta},
-    edit::{ApplyFail, Change, Sort, edit_sql, not_editable, select_sql},
+    edit::{ApplyFail, Change, Sort, digest, edit_sql, not_editable, select_sql},
     event::Tx,
 };
 use serde_json::{Value, json};
@@ -28,6 +28,23 @@ async fn xmin(db: &TestDb, table: &str, id: i32) -> String {
 
 async fn values(db: &TestDb, sql: &str) -> Vec<String> {
     db.client().await.query(sql, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
+}
+
+#[test]
+fn a_digest_stands_for_one_list_only() {
+    let of = |list: &[&str]| digest(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(of(&["ab", "c"]), of(&["ab", "c"]));
+    let lists: [&[&str]; 7] = [
+        &["ab", "c"],
+        &["a", "bc"],
+        &["abc"],
+        &["c", "ab"],
+        &["ab", "c", ""],
+        &["", "ab", "c"],
+        &[],
+    ];
+    let digests: std::collections::HashSet<_> = lists.map(of).into();
+    assert_eq!(digests.len(), lists.len());
 }
 
 #[tokio::test]
@@ -310,9 +327,14 @@ async fn tables_are_edited_over_http() {
             let change = update("3", row[3].as_str().unwrap(), json!({ "n": n }));
             json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [change] })
         };
-        let sql = app.post("/api/tabs/t/edits/preview", edits("8")).await.ok().json()["sql"].clone();
+        let reviewed = async |edits: Value| {
+            let review = app.post("/api/tabs/t/edits/preview", edits).await.ok().json();
+            review["digest"].clone()
+        };
         let mut apply = edits("9");
-        apply["sql"] = sql;
+        let refused = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
+        assert_eq!(refused.json()["error"]["code"], "sql_changed");
+        apply["digest"] = reviewed(edits("8")).await;
         let refused = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
         assert_eq!((refused.status.as_u16(), &refused.json()["error"]["code"]), (409, &json!("sql_changed")));
         apply["changes"] = edits("8")["changes"].clone();
@@ -325,9 +347,8 @@ async fn tables_are_edited_over_http() {
         assert_eq!(again.json()["index"], 0);
 
         let mut bad = edits("0");
-        bad["sql"] = app.post("/api/tabs/t/edits/preview", edits("0")).await.json()["sql"].clone();
         bad["changes"][0]["xmin"] = json!(xmin(&db, "t", 3).await);
-        bad["sql"] = app.post("/api/tabs/t/edits/preview", bad.clone()).await.json()["sql"].clone();
+        bad["digest"] = reviewed(bad.clone()).await;
         let failed = app.post("/api/tabs/t/edits/apply", bad).await;
         assert_eq!((failed.status.as_u16(), &failed.json()["index"]), (422, &json!(0)));
         assert_eq!(failed.json()["error"]["pg"]["sqlstate"], "23514");

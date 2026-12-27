@@ -6,6 +6,7 @@ use super::{
     event::{FailKind, PgFail},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// A quoted name. Always quoting avoids a list of reserved words.
@@ -86,6 +87,17 @@ pub fn edit_sql(meta: &TableMeta, changes: &[Change]) -> Result<Vec<String>, Str
         return Err("There are no changes.".into());
     }
     changes.iter().map(|change| statement(meta, change)).collect()
+}
+
+/// Stands for a list of statements, so that they need not be sent back. No two lists share one.
+pub fn digest(statements: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for statement in statements {
+        // Otherwise the end of one could as well be the beginning of the next.
+        hash.update((statement.len() as u64).to_le_bytes());
+        hash.update(statement);
+    }
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn statement(meta: &TableMeta, change: &Change) -> Result<String, String> {

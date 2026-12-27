@@ -206,9 +206,9 @@ pub struct Edits {
     #[serde(flatten)]
     table: Table,
     changes: Vec<Change>,
-    /// The statements the user has seen. Only needed to apply them.
+    /// Stands for the statements that the user has seen. Only needed to apply them.
     #[serde(default)]
-    sql: Vec<String>,
+    digest: String,
 }
 
 impl Edits {
@@ -226,7 +226,7 @@ pub async fn preview_edits(
     Json(edits): Json<Edits>,
 ) -> Result<Json<Value>> {
     let (_, sql) = edits.statements(&app).await?;
-    Ok(Json(json!({ "sql": sql })))
+    Ok(Json(json!({ "digest": edit::digest(&sql), "sql": sql })))
 }
 
 pub async fn apply_edits(
@@ -235,7 +235,7 @@ pub async fn apply_edits(
     Json(edits): Json<Edits>,
 ) -> Result<Response> {
     let (config, sql) = edits.statements(&app).await?;
-    if sql != edits.sql {
+    if edit::digest(&sql) != edits.digest {
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
         return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
     }

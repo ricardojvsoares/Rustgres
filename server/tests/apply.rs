@@ -323,7 +323,7 @@ async fn reviewed(app: &App, between: &Between, db: &TestDb, ids: &[i32]) -> Val
     app.post("/api/tabs/t/table", edits.clone()).await.ok().lines().ok();
     edits["changes"] = changes(db, ids).await;
     let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
-    edits["sql"] = review["sql"].clone();
+    edits["digest"] = review["digest"].clone();
     edits
 }
 
@@ -373,6 +373,35 @@ async fn closing_the_tab_undoes_what_was_applied() {
         assert_eq!((&body["error"]["message"], &body["index"]), (&json!(STOPPED), &json!(null)));
         assert_eq!(body["error"]["pg"]["kind"], "cancelled");
         assert_eq!(written(&client).await, 0);
+    })
+    .await;
+}
+
+/// The request to apply is no larger than the one for the review, apart from the digest.
+#[tokio::test]
+async fn what_can_be_reviewed_can_be_applied() {
+    both(|db| async move {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        let app = App::new().login().await;
+        let mut edits = reviewed(&app, &between, &db, &[1]).await;
+        edits.as_object_mut().unwrap().remove("digest");
+        edits["changes"][0]["set"]["a"] = json!("");
+        let filled = |more: usize| {
+            let mut edits = edits.clone();
+            let length = LIMIT - edits.to_string().len() + more;
+            edits["changes"][0]["set"]["a"] = json!("x".repeat(length));
+            edits
+        };
+        let too_large = app.post("/api/tabs/t/edits/preview", filled(1)).await;
+        assert_eq!(too_large.status, 413);
+        let mut largest = filled(0);
+        let review = app.post("/api/tabs/t/edits/preview", largest.clone()).await.ok().json();
+        largest["digest"] = review["digest"].clone();
+        app.post("/api/tabs/t/edits/apply", largest).await.ok();
+        assert_eq!(written(&client).await, 1);
     })
     .await;
 }

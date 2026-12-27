@@ -57,9 +57,12 @@ copies them.
 that starts a transaction of its own must always end it, also when the browser
 is gone.
 
-**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, the user
-reviews it, and the same SQL comes back. If it differs, nothing runs. All of it
-is one transaction, and each statement must affect exactly one row.
+**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, and the user
+reviews it. To apply it, the browser sends the changes again with a digest of
+that SQL. If the server now writes other statements, nothing runs. All of it is
+one transaction, and each statement must affect exactly one row. It can be
+stopped until Postgres has saved. When the connection is lost during `COMMIT`,
+nobody knows the end, and the page says so.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and
