@@ -1316,38 +1316,56 @@ impl Session {
     }
 
     /// Applies statements that must each affect exactly one row. If any does not, none applies.
+    /// `cancel` can stop this until Postgres has saved.
     ///
     /// Must not be dropped before it ends, or its transaction stays open.
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
         let state = &mut *self.start().await;
-        let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
-        self.close_cursor(state).await.map_err(error(0))?;
+        self.stop_when(pending(), self.write_and_save(state, statements)).await
+    }
+
+    async fn write_and_save(
+        &self,
+        state: &mut State,
+        statements: &[String],
+    ) -> Result<(), ApplyFail> {
+        let failed = |error| ApplyFail::error(None, error);
+        self.close_cursor(state).await.map_err(failed)?;
         if self.tx() != Tx::Auto {
-            let message = "Commit or roll back the open transaction first.";
-            return Err(error(0)(rejected(message)));
+            return Err(failed(rejected("Commit or roll back the open transaction first.")));
         }
-        self.exec("BEGIN").await.map_err(|e| error(0)(self.fail(e)))?;
+        self.exec("BEGIN").await.map_err(|e| failed(self.fail(e)))?;
+        if let Err(fail) = self.write(statements).await {
+            self.roll_back().await;
+            return Err(fail);
+        }
+        // Deferred constraints are checked here. Only the answer tells how this ended, and not
+        // whether anybody wished to stop it.
+        let Err(e) = self.exec("COMMIT").await else { return Ok(()) };
+        let error = self.fail(e);
+        if error.kind == FailKind::Connection {
+            return Err(ApplyFail::Unknown { error: Box::new(error) });
+        }
+        self.roll_back().await;
+        Err(failed(error))
+    }
+
+    async fn write(&self, statements: &[String]) -> Result<(), ApplyFail> {
+        // Postgres ignores a request to stop that arrives while no statement runs.
+        let go_on = || match self.is_cancelled() {
+            true => Err(ApplyFail::stopped()),
+            false => Ok(()),
+        };
         for (index, statement) in statements.iter().enumerate() {
-            let failed = match self.client.simple_query(statement).await {
-                Ok(messages) => {
-                    let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
-                    if messages.iter().any(one) {
-                        continue;
-                    }
-                    ApplyFail::Conflict { index }
-                }
-                Err(e) => error(index)(self.fail(e)),
-            };
-            self.roll_back().await;
-            return Err(failed);
+            go_on()?;
+            let result = self.client.simple_query(statement).await;
+            let messages = result.map_err(|e| ApplyFail::error(Some(index), self.fail(e)))?;
+            let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
+            if !messages.iter().any(one) {
+                return Err(ApplyFail::Conflict { index });
+            }
         }
-        // Deferred constraints are checked here.
-        if let Err(e) = self.exec("COMMIT").await {
-            let fail = self.fail(e);
-            self.roll_back().await;
-            return Err(error(statements.len().saturating_sub(1))(fail));
-        }
-        Ok(())
+        go_on()
     }
 
     /// Stops the running statement, if there is one, and all exports.

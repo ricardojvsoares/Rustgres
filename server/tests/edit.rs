@@ -130,7 +130,7 @@ async fn apply_is_atomic() {
             update("2", &x2, json!({ "n": "-1" }))
         ]);
         match s.apply(&edit_sql(&table, &changes(bad)).unwrap()).await {
-            Err(ApplyFail::Error { index: 1, error }) => {
+            Err(ApplyFail::Error { index: Some(1), error }) => {
                 assert_eq!(error.sqlstate.as_deref(), Some("23514"));
             }
             other => panic!("{other:?}"),
@@ -156,7 +156,7 @@ async fn too_long_values_are_errors() {
         let (s, table) = (db.session().await, meta(&db, "t").await);
         let long = json!([update("1", &xmin(&db, "t", 1).await, json!({ "name": "too long" }))]);
         match s.apply(&edit_sql(&table, &changes(long)).unwrap()).await {
-            Err(ApplyFail::Error { index: 0, error }) => {
+            Err(ApplyFail::Error { index: Some(0), error }) => {
                 assert_eq!(error.sqlstate.as_deref(), Some("22001"));
             }
             other => panic!("{other:?}"),

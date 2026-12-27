@@ -3,7 +3,7 @@
 use super::{
     catalog::{ColumnMeta, TableMeta},
     ddl::literal,
-    event::PgFail,
+    event::{FailKind, PgFail},
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -140,15 +140,29 @@ fn same_row(meta: &TableMeta, key: &[String], xmin: &str) -> Result<String, Stri
     Ok(format!("{} AND xmin = {}", parts.join(" AND "), literal(xmin)))
 }
 
-/// Why nothing was applied. `index` is the statement at fault.
+/// Why changes were not applied, as far as anybody can know.
 #[derive(Debug)]
 pub enum ApplyFail {
-    /// The row was changed or deleted since it was read.
-    Conflict {
-        index: usize,
-    },
-    Error {
-        index: usize,
-        error: Box<PgFail>,
-    },
+    /// Nothing was applied, because the row was changed or deleted since it was read.
+    Conflict { index: usize },
+    /// Nothing was applied. `index` is there only when that statement is at fault.
+    Error { index: Option<usize>, error: Box<PgFail> },
+    /// The connection was lost during `COMMIT`.
+    Unknown { error: Box<PgFail> },
+}
+
+impl ApplyFail {
+    pub(super) fn error(index: Option<usize>, error: PgFail) -> ApplyFail {
+        match error.kind {
+            FailKind::Cancelled => ApplyFail::stopped(),
+            // A connection breaks for reasons of its own.
+            FailKind::Connection => ApplyFail::Error { index: None, error: Box::new(error) },
+            _ => ApplyFail::Error { index, error: Box::new(error) },
+        }
+    }
+
+    pub(super) fn stopped() -> ApplyFail {
+        let error = PgFail::new(FailKind::Cancelled, "Stopped. Nothing was applied.");
+        ApplyFail::Error { index: None, error: Box::new(error) }
+    }
 }

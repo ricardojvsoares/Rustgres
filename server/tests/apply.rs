@@ -1,0 +1,378 @@
+//! How applying reviewed changes ends when it is stopped or the connection breaks.
+
+mod common;
+
+use common::{
+    TestDb,
+    app::{App, form, running, until},
+    both, run,
+};
+use rustgres::pg::{
+    catalog,
+    edit::{ApplyFail, Change, edit_sql},
+    event::{FailKind, PgFail, Tx},
+    session::Session,
+};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_postgres::Client;
+
+/// The number with which Postgres tells a request to stop from a login.
+const CANCEL_REQUEST: u32 = 80_877_102;
+const STOPPED: &str = "Stopped. Nothing was applied.";
+
+/// Where the connection breaks.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// `COMMIT` does not reach Postgres.
+    Commit,
+    /// Postgres saves, but its answer gets lost.
+    Answer,
+}
+
+/// Stands between Rustgres and Postgres.
+struct Between {
+    /// Leads to the same database, through here.
+    db: TestDb,
+    /// Whether requests to stop get lost. The statement then goes on, as it does when such a
+    /// request arrives between two of them.
+    deaf: Arc<AtomicBool>,
+    cut: Arc<Mutex<Option<Cut>>>,
+}
+
+impl Between {
+    async fn new(mut db: TestDb) -> Between {
+        let (host, port) = (db.config.host.clone(), db.config.port);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        db.config.host = "127.0.0.1".into();
+        db.config.port = listener.local_addr().unwrap().port();
+        let between = Between { db, deaf: Arc::default(), cut: Arc::default() };
+        let (deaf, cut) = (between.deaf.clone(), between.cut.clone());
+        tokio::spawn(async move {
+            while let Ok((from, _)) = listener.accept().await {
+                let to = TcpStream::connect((host.as_str(), port)).await.unwrap();
+                tokio::spawn(pass(from, to, deaf.clone(), cut.clone()));
+            }
+        });
+        between
+    }
+}
+
+/// Passes on what both sides send. The end of this breaks both connections.
+async fn pass(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    deaf: Arc<AtomicBool>,
+    cut: Arc<Mutex<Option<Cut>>>,
+) -> std::io::Result<()> {
+    let (length, code) = (from.read_u32().await?, from.read_u32().await?);
+    if code == CANCEL_REQUEST && deaf.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    to.write_u32(length).await?;
+    to.write_u32(code).await?;
+    let (mut asked, mut answered) = ([0; 16 * 1024], [0; 16 * 1024]);
+    loop {
+        tokio::select! {
+            read = from.read(&mut asked) => {
+                let part = &asked[..read?];
+                let saves = part.windows(7).any(|bytes| bytes == b"COMMIT\0");
+                let cut = cut.lock().unwrap().filter(|_| saves);
+                if part.is_empty() || cut == Some(Cut::Commit) {
+                    return Ok(());
+                }
+                to.write_all(part).await?;
+                if cut == Some(Cut::Answer) {
+                    to.read(&mut answered).await?;
+                    return Ok(());
+                }
+            }
+            read = to.read(&mut answered) => {
+                let part = &answered[..read?];
+                if part.is_empty() {
+                    return Ok(());
+                }
+                from.write_all(part).await?;
+            }
+        }
+    }
+}
+
+const ROWS: &str = "create table t(id int primary key, a text);
+    insert into t select g, 'old' from generate_series(1, 3) g";
+
+/// Postgres does this at `COMMIT`.
+const SLOW_CHECK: &str = "
+    create function slow() returns trigger language plpgsql
+        as $$ begin perform pg_sleep(60); return new; end $$;
+    create constraint trigger slow after update on t deferrable initially deferred
+        for each row execute function slow()";
+
+const REFUSED_CHECK: &str = "
+    create function refuse() returns trigger language plpgsql
+        as $$ begin raise 'not on a Sunday'; end $$;
+    create constraint trigger refuse after update on t deferrable initially deferred
+        for each row execute function refuse()";
+
+/// Statements that write into these rows, in this order.
+async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
+    let client = catalog::open(&db.config).await.unwrap();
+    let meta = catalog::table_meta(&client, "public", "t").await.unwrap();
+    edit_sql(&meta, &serde_json::from_value::<Vec<Change>>(changes(db, ids).await).unwrap())
+        .unwrap()
+}
+
+async fn changes(db: &TestDb, ids: &[i32]) -> Value {
+    let rows = "select xmin::text from t where id = $1";
+    let client = db.client().await;
+    let mut changes = Vec::new();
+    for id in ids {
+        let xmin: String = client.query_one(rows, &[id]).await.unwrap().get(0);
+        let set = json!({ "a": format!("new {id}") });
+        changes
+            .push(json!({ "type": "update", "key": [id.to_string()], "xmin": xmin, "set": set }));
+    }
+    json!(changes)
+}
+
+async fn written(client: &Client) -> i64 {
+    client.query_one("select count(*) from t where a <> 'old'", &[]).await.unwrap().get(0)
+}
+
+type Applying = JoinHandle<Result<(), ApplyFail>>;
+
+fn apply(session: &Arc<Session>, statements: Vec<String>) -> Applying {
+    let session = session.clone();
+    tokio::spawn(async move { session.apply(&statements).await })
+}
+
+/// Makes changes to one row wait until the client commits.
+async fn lock(client: &Client, id: i32) {
+    client
+        .batch_execute(&format!("begin; select from t where id = {id} for update"))
+        .await
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_stopped(ended: Result<(), ApplyFail>) {
+    match ended {
+        Err(ApplyFail::Error { index: None, error }) => {
+            assert_eq!((error.kind, error.message.as_str()), (FailKind::Cancelled, STOPPED));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Nothing was written, no transaction is open, and the session can be used.
+async fn assert_undone(db: &TestDb, session: &Session) {
+    let client = db.client().await;
+    assert_eq!(written(&client).await, 0);
+    let open = "select count(*) from pg_stat_activity
+        where datname = current_database() and state like 'idle in transaction%'";
+    assert_eq!(client.query_one(open, &[]).await.unwrap().get::<_, i64>(0), 0);
+    assert_eq!(session.tx(), Tx::Auto);
+    let out = run(session, "update t set a = 'after' where id = 1").await;
+    assert!(out.all("failed").is_empty(), "{out:?}");
+    assert_eq!(written(&client).await, 1);
+}
+
+#[tokio::test]
+async fn a_stop_undoes_what_was_applied() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        let statements = updates(&db, &[1, 2, 3]).await;
+        lock(&client, 2).await;
+        let applying = apply(&s, statements);
+        until(&db.client().await, &running("new 2")).await;
+        s.cancel().await.unwrap();
+        assert_stopped(applying.await.unwrap());
+        client.batch_execute("commit").await.unwrap();
+        assert_undone(&db, &s).await;
+    })
+    .await;
+}
+
+/// Postgres does not notice a request that arrives while no statement runs.
+#[tokio::test]
+async fn a_stop_between_two_statements_counts() {
+    both(|db| async move {
+        let (client, watcher) = (db.client().await, db.client().await);
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        between.deaf.store(true, Ordering::SeqCst);
+        // After the last one comes `COMMIT`.
+        for ids in [&[1, 2, 3][..], &[1]] {
+            let s = between.db.session().await;
+            let statements = updates(&db, ids).await;
+            lock(&client, 1).await;
+            let applying = apply(&s, statements);
+            until(&watcher, &running("new 1")).await;
+            s.cancel().await.unwrap();
+            client.batch_execute("commit").await.unwrap();
+            assert_stopped(applying.await.unwrap());
+            assert_undone(&db, &s).await;
+            client.batch_execute("update t set a = 'old'").await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_checks_before_saving() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        client.batch_execute(SLOW_CHECK).await.unwrap();
+        let applying = apply(&s, updates(&db, &[1]).await);
+        until(&client, &running("COMMIT")).await;
+        s.cancel().await.unwrap();
+        assert_stopped(applying.await.unwrap());
+        client.batch_execute("drop trigger slow on t").await.unwrap();
+        assert_undone(&db, &s).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_after_the_end_changes_nothing() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        s.apply(&updates(&db, &[1, 2]).await).await.unwrap();
+        s.cancel().await.unwrap();
+        assert_eq!(written(&client).await, 2);
+        // The wish to stop was for what was running then.
+        s.apply(&updates(&db, &[3]).await).await.unwrap();
+        assert_eq!(written(&client).await, 3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_a_statement_at_fault_is_named() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        // It could be the check of any row.
+        client.batch_execute(REFUSED_CHECK).await.unwrap();
+        match s.apply(&updates(&db, &[1, 2]).await).await {
+            Err(ApplyFail::Error { index: None, error }) => {
+                assert_eq!((error.kind, error.message.as_str()), (FailKind::Sql, "not on a Sunday"));
+            }
+            other => panic!("{other:?}"),
+        }
+        client.batch_execute("drop trigger refuse on t").await.unwrap();
+
+        let ended = |fail: PgFail| (fail.kind, fail.sqlstate);
+        let statements = updates(&db, &[1, 2]).await;
+        lock(&client, 2).await;
+        let applying = apply(&s, statements);
+        until(&db.client().await, &running("new 2")).await;
+        let end = "select pg_terminate_backend(pid) from pg_stat_activity
+            where datname = current_database() and query like '%new 2%' and pid <> pg_backend_pid()";
+        client.query(end, &[]).await.unwrap();
+        match applying.await.unwrap() {
+            Err(ApplyFail::Error { index: None, error }) => {
+                assert_eq!(ended(*error), (FailKind::Connection, Some("57P01".into())));
+            }
+            other => panic!("{other:?}"),
+        }
+        client.batch_execute("commit").await.unwrap();
+        assert_eq!(written(&client).await, 0);
+    })
+    .await;
+}
+
+/// Only Postgres knows whether it has saved, and its answer did not come.
+#[tokio::test]
+async fn a_connection_lost_while_saving_leaves_the_end_open() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        for (cut, saved) in [(Cut::Commit, 0), (Cut::Answer, 2)] {
+            let between = Between::new(db.clone()).await;
+            let s = between.db.session().await;
+            *between.cut.lock().unwrap() = Some(cut);
+            match s.apply(&updates(&db, &[1, 2]).await).await {
+                Err(ApplyFail::Unknown { error }) => assert_eq!(error.kind, FailKind::Connection),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(written(&client).await, saved);
+        }
+    })
+    .await;
+}
+
+/// A tab with a session, whose changes to these rows were reviewed. Returns what applies them.
+async fn reviewed(app: &App, between: &Between, db: &TestDb, ids: &[i32]) -> Value {
+    let id = app.post("/api/connections", form(&between.db)).await.ok().json()["id"].clone();
+    let mut edits = json!({ "connectionId": id, "schema": "public", "table": "t" });
+    app.post("/api/tabs/t/table", edits.clone()).await.ok().lines().ok();
+    edits["changes"] = changes(db, ids).await;
+    let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+    edits["sql"] = review["sql"].clone();
+    edits
+}
+
+#[tokio::test]
+async fn an_open_end_is_told_over_http() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        let app = App::new().login().await;
+        let edits = reviewed(&app, &between, &db, &[1]).await;
+        // Without this, closing the rows that were read would be the first `COMMIT`.
+        app.post("/api/tabs/t/disconnect", json!({})).await.ok();
+        *between.cut.lock().unwrap() = Some(Cut::Answer);
+        let reply = app.post("/api/tabs/t/edits/apply", edits).await;
+        assert_eq!(reply.status, 422);
+        let body = reply.json();
+        assert_eq!(
+            (&body["error"]["code"], &body["index"]),
+            (&json!("apply_unknown"), &json!(null))
+        );
+        assert_eq!(body["error"]["pg"]["kind"], "connection");
+        assert_eq!(written(&client).await, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_the_tab_undoes_what_was_applied() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        let app = App::new().login().await;
+        let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
+        between.deaf.store(true, Ordering::SeqCst);
+        lock(&client, 1).await;
+        let applying = {
+            let app = app.clone();
+            tokio::spawn(async move { app.post("/api/tabs/t/edits/apply", edits).await })
+        };
+        until(&db.client().await, &running("new 1")).await;
+        app.delete("/api/tabs/t").await.ok();
+        client.batch_execute("commit").await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(20), applying).await.unwrap();
+        let body = reply.unwrap().json();
+        assert_eq!((&body["error"]["message"], &body["index"]), (&json!(STOPPED), &json!(null)));
+        assert_eq!(body["error"]["pg"]["kind"], "cancelled");
+        assert_eq!(written(&client).await, 0);
+    })
+    .await;
+}

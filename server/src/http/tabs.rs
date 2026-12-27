@@ -240,13 +240,17 @@ pub async fn apply_edits(
         return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
     }
     let session = app.sessions.get_or_open(&id, &config).await?;
-    let (index, error) = match to_the_end(async move { session.apply(&sql).await }).await? {
+    let applied = to_the_end(async move { session.apply(&sql).await }).await;
+    let unknown = |error| ApiError { code: "apply_unknown", ..error };
+    // It is an error of its own only when the work broke off, and nobody knows where.
+    let (index, error) = match applied.map_err(unknown)? {
         Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
+        Err(ApplyFail::Unknown { error }) => (None, unknown((*error).into())),
         Err(ApplyFail::Conflict { index }) => {
             let message = "Nothing was applied. This row was changed or deleted after you read it, \
                            or a rule or trigger skipped it.";
-            (index, ApiError::new(StatusCode::CONFLICT, "row_conflict", message))
+            (Some(index), ApiError::new(StatusCode::CONFLICT, "row_conflict", message))
         }
     };
     let status = error.status;
