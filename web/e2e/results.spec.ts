@@ -178,7 +178,13 @@ test("rows that arrived before the connection broke are shown", async ({ workspa
     const lines = (await response.text()).split("\n");
     await route.fulfill({ response, body: lines.slice(0, lines.indexOf('["10"]') + 1).join("\n") });
   });
-  await run(page, "select g as a from generate_series(1, 20) g");
+  await editor(page).fill("select g as a from generate_series(1, 20) g");
+  const reply = page.waitForResponse("**/run");
+  await page.keyboard.press("Control+Shift+Enter");
+  await (await reply).finished();
+  await expect(button(page, "Run all")).toBeEnabled();
+  // Whether there is a message about it is not what this test is about.
+  await page.getByRole("tab", { name: "Result", exact: true }).click();
   await expect(cell(page, "10")).toBeVisible();
   await expect(cell(page, "11")).toHaveCount(0);
 });
