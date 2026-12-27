@@ -81,9 +81,14 @@
       {#if tab.shown && !tab.failure}<ResultActions {tab} result={tab.shown} />{/if}
     {/if}
   </div>
-  {#if table.outdated && table.view === "data"}
+  <!-- The review has its own words for changes that may be saved. -->
+  {#if table.view === "data" && (table.unsure ? !table.review : table.outdated)}
     <p class="outdated" role="status">
-      {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
+      {#if table.unsure}
+        Changes to these rows may be in the table already.
+      {:else}
+        {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
+      {/if}
       <button onclick={() => report(table.reload())}><Icon name="refresh" />Reload rows</button>
     </p>
   {/if}
@@ -91,7 +96,7 @@
     {#if table.view === "details"}
       <Details connectionId={tab.connectionId} object={table.object} />
     {:else if table.review}
-      <Review {tab} {table} />
+      <Review {table} />
     {:else if tab.failure}
       <div class="message"><Failure {tab} text={tab.failure.text} error={tab.failure.error} /></div>
     {:else if tab.shown}

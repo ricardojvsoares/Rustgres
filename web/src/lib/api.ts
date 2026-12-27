@@ -81,6 +81,11 @@ export class ApiFail extends Error {
 export const wordless = (status: number) =>
   new ApiFail(status, "unknown", "The answer of Rustgres broke off, or something else answered in its place.");
 
+/** Whether the request may have arrived or not. A proxy that refuses it for good, such as one that is too large, does not leave that open. */
+export const isLost = (e: unknown) =>
+  e instanceof ApiFail
+  && (e.code === "offline" || (e.code === "unknown" && (e.status < 400 || e.status >= 500 || [408, 425, 429].includes(e.status))));
+
 let onLoggedOut = () => {};
 
 /** Called when the server no longer accepts this browser's login. */

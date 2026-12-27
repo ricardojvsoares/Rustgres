@@ -58,6 +58,13 @@ for (const theme of ["dark", "light"] as const) {
     await page.getByRole("button", { name: "Review 3 changes" }).click();
     await expect(page.getByRole("region", { name: "Review" })).toBeVisible();
     await check(page, "review");
+    await page.route("**/edits/apply", (route) => route.fulfill({ status: 504 }), { times: 1 });
+    await page.getByRole("button", { name: "Apply" }).click();
+    await expect(page.getByRole("button", { name: "Reload rows" })).toBeFocused();
+    await check(page, "review of changes that may be saved");
+    await page.getByRole("button", { name: "Back to rows" }).click();
+    await expect(page.getByText("may be in the table already")).toBeVisible();
+    await check(page, "changes that may be saved");
     await page.getByRole("tab", { name: "Details" }).click();
     await expect(page.getByText("CREATE TABLE")).toBeVisible();
     await check(page, "details");

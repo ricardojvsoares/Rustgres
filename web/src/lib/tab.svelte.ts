@@ -158,7 +158,7 @@ export class Tab {
   /** Whether something goes on here that the user can stop. */
   get canStop() {
     // What ends in the browser harms nothing, so it can be stopped before it is shown.
-    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.importing?.busy;
+    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.table?.applying || !!this.importing?.busy;
   }
 
   /** Whether the server does not have the tab as it is here. */
@@ -425,10 +425,18 @@ export class Tab {
       this.stopExport?.();
       await api("POST", `/tabs/${this.id}/cancel`);
     }
-    // A request that arrives before the statement starts has no effect, so repeat it.
-    while (onServer && (this.running || this.waiting)) {
+    const { table } = this;
+    if (table?.applying) {
+      table.stop();
+      await this.askToStop(() => table.applying);
+    } else if (onServer) await this.askToStop(() => this.running || this.waiting > 0);
+  }
+
+  /** Asks the server to stop for as long as something goes on. A request that arrives before that has begun has no effect. */
+  private async askToStop(goesOn: () => boolean) {
+    while (goesOn()) {
       await api("POST", `/tabs/${this.id}/cancel`);
-      for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      for (let i = 0; i < 20 && goesOn(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
 
@@ -437,12 +445,17 @@ export class Tab {
     for (const stop of this.stops) stop(why);
   }
 
-  /** Ends what waits for this tab, which is closed. What still arrives for its results does not matter. */
-  leave() {
+  /**
+   * Ends what waits for this tab, which is closed. What still arrives for its results does not matter.
+   * Afterwards no changes are being applied. Without a session, the server would open a new one for them.
+   */
+  async leave() {
     this.closed = true;
     this.stopExport?.();
     this.stopWaiting("the tab was closed");
     for (const result of this.results) result.pages.clear();
+    // Whoever cannot be asked gives no answer to the changes either, and that is told.
+    if (this.table?.applying) await this.cancel().catch(() => {});
   }
 
   /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */

@@ -1,0 +1,422 @@
+import type { Page } from "@playwright/test";
+import { expect, PASSWORD, test, type Backend } from "./fixtures";
+import { applied, button, cell, cells, command, status, treeItem } from "./helpers";
+
+// Applying ends in one of three ways: everything is saved, nothing is, or nobody knows. The page says which.
+
+const grid = (page: Page) => page.getByRole("grid");
+const alert = (page: Page) => page.getByRole("alert");
+const dialog = (page: Page) => page.getByRole("dialog");
+const input = (page: Page) => page.getByRole("textbox", { name: "Edit value" });
+const review = (page: Page) => page.getByRole("region", { name: "Review" });
+const reviewButton = (page: Page) => page.getByRole("button", { name: /^Review/ });
+const apply = (page: Page) => page.getByRole("button", { name: /^Apply/ });
+const statements = (page: Page) => review(page).getByRole("listitem");
+
+const APPLY = "**/edits/apply";
+const STOPPED = "Stopped. Nothing was applied.";
+const TWICE = "Look into the table before you apply again. Otherwise the new rows could be there twice.";
+
+const PEOPLE = `create table people(id int primary key, name text);
+  insert into people select g, 'name ' || g from generate_series(1, 5) g;`;
+/** Each statement then takes a minute, unless it is stopped. */
+const SLOW = `create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(60); return new; end $$;
+  create trigger slow before update on people for each row execute function slow();`;
+
+async function open(page: Page, backend: Backend, script = PEOPLE, name = "people") {
+  await backend.sql(script);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, name).click();
+  await expect(cells(page).first()).toBeVisible();
+}
+
+async function change(page: Page, from: string, to: string) {
+  await cell(page, from).dblclick();
+  await input(page).fill(to);
+  await page.keyboard.press("Enter");
+}
+
+async function addRow(page: Page, id: string) {
+  await button(page, "Add row").click();
+  await page.keyboard.type(id);
+  await page.keyboard.press("Enter");
+}
+
+const names = async (backend: Backend) => (await backend.sql("select name from people order by id")).flat();
+const UNCHANGED = [1, 2, 3, 4, 5].map((n) => `name ${n}`);
+
+/** Opens a table where applying takes long, and begins to apply one change. */
+async function applying(page: Page, backend: Backend) {
+  await open(page, backend, PEOPLE + SLOW);
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  await apply(page).click();
+  await expect(apply(page)).toHaveText("Applying…");
+  await expect.poll(() => backend.sql("select count(*) from pg_stat_activity where datname = current_database() and query like 'UPDATE%'")).toEqual([["1"]]);
+}
+
+test("applying can be stopped", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await expect(status(page)).toContainText("Applying…");
+  await page.getByRole("button", { name: /^Stop/ }).click();
+  await expect(alert(page)).toHaveText(STOPPED);
+  await expect(status(page)).not.toContainText("Applying…");
+  await expect(apply(page)).toHaveText("Apply");
+  await expect(apply(page)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(apply(page)).toHaveText("Applying…");
+  await expect(alert(page)).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(alert(page)).toHaveText(STOPPED);
+  await expect(apply(page)).toBeFocused();
+  // No statement is to blame.
+  await expect(review(page).locator(".failed")).toHaveCount(0);
+  await button(page, "Back to rows").click();
+  await expect(cell(page, "new")).toHaveClass(/changed/);
+  expect(await names(backend)).toEqual(UNCHANGED);
+});
+
+test("nothing can be changed while changes are applied", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await expect(button(page, "Back to rows")).toBeDisabled();
+  await button(page, "Back to rows").click({ force: true });
+  await expect(review(page)).toBeVisible();
+  // Another tab, or the details of the table, is no way around it.
+  await page.getByRole("tab", { name: "Details" }).click();
+  await page.getByRole("tab", { name: "Data" }).click();
+  await expect(button(page, "Back to rows")).toBeDisabled();
+  await page.getByRole("tab", { name: "query1" }).click();
+  await page.getByRole("tab", { name: "people" }).click();
+  await expect(button(page, "Back to rows")).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(alert(page)).toHaveText(STOPPED);
+  await expect(button(page, "Back to rows")).toBeEnabled();
+});
+
+test("changes that were saved before they could be stopped are not called undone", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route(APPLY, async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await apply(page).click();
+  await expect.poll(() => names(backend)).toContain("new");
+  const asked = page.waitForRequest("**/cancel");
+  await page.getByRole("button", { name: /^Stop/ }).click();
+  await asked;
+  release();
+  await applied(page);
+  await expect(alert(page)).toContainText("The changes to people were applied before they could be stopped.");
+  await expect(cell(page, "new")).toBeVisible();
+  await expect(cell(page, "new")).not.toHaveClass(/changed/);
+  await expect(reviewButton(page)).toHaveCount(0);
+});
+
+test("a table that is closed is not changed any more", async ({ workspace: page, backend }) => {
+  await open(page, backend, PEOPLE + SLOW);
+  await change(page, "name 2", "new");
+  await change(page, "name 3", "too");
+  await reviewButton(page).click();
+  // The server has not begun when the tab is closed.
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route(APPLY, async (route) => {
+    await held;
+    await route.continue();
+  });
+  const sent: string[] = [];
+  page.on("request", (request) => sent.push(`${request.method()} ${new URL(request.url()).pathname.split("/").at(-1)}`));
+  await apply(page).click();
+  await button(page, "Close people").click();
+  await expect(dialog(page)).toContainText("Stop applying 2 changes?");
+  await expect(dialog(page)).toContainText("Closing the tab stops this and drops 2 changes to people, unless Postgres has saved them by then.");
+  await button(page, "Stop and discard").click();
+  await expect(page.getByRole("tab", { name: "people" })).toHaveCount(0);
+  await expect.poll(() => sent.filter((request) => request === "POST cancel").length).toBeGreaterThan(1);
+  const deleted = page.waitForRequest((request) => request.method() === "DELETE");
+  expect(sent.some((request) => request.startsWith("DELETE"))).toBe(false);
+  release();
+  await deleted;
+  expect(await names(backend)).toEqual(UNCHANGED);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("the end of changes is told although their tab was closed", async ({ workspace: page, backend }) => {
+  for (const [answer, text] of [
+    [204, "The changes to people were applied before they could be stopped."],
+    [504, "Nobody knows whether the changes to people were applied. Look into the table."],
+  ] as const) {
+    if (answer === 204) await open(page, backend);
+    else await treeItem(page, "people").click();
+    await change(page, "name 2", "new");
+    await reviewButton(page).click();
+    let release = () => {};
+    const held = new Promise<void>((done) => (release = done));
+    await page.route(APPLY, async (route) => {
+      await held;
+      await route.fulfill({ status: answer });
+    });
+    await apply(page).click();
+    await button(page, "Close people").click();
+    await button(page, "Stop and discard").click();
+    const deleted = page.waitForResponse((response) => response.request().method() === "DELETE");
+    // Its rows are not read any more, which would open the session again.
+    let read = false;
+    page.on("request", (request) => void (read ||= request.url().endsWith("/table")));
+    release();
+    await (await deleted).finished();
+    await expect(alert(page)).toContainText(text);
+    expect(read).toBe(false);
+    await button(page, "Dismiss").click();
+    await page.unroute(APPLY);
+  }
+});
+
+test("reading the rows again stops applying", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await command(page, "Reload rows");
+  await expect(dialog(page)).toContainText("Loading the rows again stops this");
+  await button(page, "Cancel").click();
+  await expect(apply(page)).toHaveText("Applying…");
+  await command(page, "Reload rows");
+  await button(page, "Stop and discard").click();
+  await expect(cell(page, "name 2")).toBeVisible();
+  await expect(reviewButton(page)).toHaveCount(0);
+  expect(await names(backend)).toEqual(UNCHANGED);
+  await expect(grid(page)).toBeFocused();
+});
+
+test("reading the rows again goes on when the changes were saved meanwhile", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route(APPLY, async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await apply(page).click();
+  await expect.poll(() => names(backend)).toContain("new");
+  await command(page, "Reload rows");
+  const asked = page.waitForRequest("**/cancel");
+  await button(page, "Stop and discard").click();
+  await asked;
+  release();
+  await expect(alert(page)).toContainText("were applied before they could be stopped");
+  await expect(cell(page, "new")).not.toHaveClass(/changed/);
+  await expect(status(page)).toContainText("5 rows");
+});
+
+test("logging out stops applying", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await command(page, "Log out");
+  await expect(dialog(page)).toContainText("Logging out stops this");
+  await button(page, "Stop and discard").click();
+  await expect(page.getByLabel("Password")).toBeVisible();
+  const busy = "select count(*) from pg_stat_activity where datname = current_database() and query like 'UPDATE%' and state <> 'idle'";
+  expect(await backend.sql(busy)).toEqual([["0"]]);
+  expect(await names(backend)).toEqual(UNCHANGED);
+});
+
+test("deleting the connection stops applying", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await command(page, "Delete connection");
+  await expect(dialog(page)).toContainText("It also stops applying changes to people.");
+  const order: string[] = [];
+  page.on("request", (request) => order.push(`${request.method()} ${new URL(request.url()).pathname}`));
+  await dialog(page).getByRole("button", { name: "Delete connection" }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect.poll(() => order.some((request) => request.startsWith("DELETE"))).toBe(true);
+  // While the server deletes a connection, it could begin to apply.
+  expect(order[0]).toMatch(/^POST .*\/cancel$/);
+  expect(await names(backend)).toEqual(UNCHANGED);
+});
+
+test("nobody is told that nothing was applied when nobody knows", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await addRow(page, "9");
+  const kind = { message: "connection closed", detail: null, hint: null, sqlstate: null, position: null, kind: "connection" };
+  const lost = { status: 422, json: { error: { code: "apply_unknown", message: kind.message, pg: kind }, index: null } };
+  const ends = [
+    { answer: lost, text: "The connection was lost while Postgres was saving, so the changes may be in the table or not. (connection closed)" },
+    { answer: { status: 504, body: "<html>" }, text: "Rustgres did not say how this ended, so the changes may be in the table or not. (The request failed (504).)" },
+    { answer: undefined, text: "Rustgres did not say how this ended, so the changes may be in the table or not. (Rustgres is not answering." },
+  ];
+  await reviewButton(page).click();
+  for (const { answer, text } of ends) {
+    await page.route(APPLY, (route) => (answer ? route.fulfill(answer) : route.abort()));
+    await apply(page).click();
+    await expect(alert(page)).toContainText(text);
+    await expect(alert(page)).toContainText(TWICE);
+    await expect(button(page, "Reconnect")).toHaveCount(0);
+    // Enter must not apply twice.
+    await expect(button(page, "Reload rows")).toBeFocused();
+    await expect(button(page, "Reload rows")).toHaveClass(/primary/);
+    await expect(apply(page)).not.toHaveClass(/primary/);
+    await page.unroute(APPLY);
+  }
+  // Who went on elsewhere stays there.
+  await page.route(APPLY, async (route) => {
+    await page.getByRole("tree").focus();
+    await route.fulfill({ status: 504 });
+  });
+  await apply(page).click();
+  await expect(alert(page)).toContainText("(504)");
+  await expect(page.getByRole("tree")).toBeFocused();
+  await page.unroute(APPLY);
+  // It is said for as long as it is so.
+  await button(page, "Back to rows").click();
+  await expect(cell(page, "9")).toBeVisible();
+  const bar = page.getByRole("status").filter({ hasText: "may be in the table already" });
+  await expect(bar.getByRole("button", { name: "Reload rows" })).toBeVisible();
+  await reviewButton(page).click();
+  await expect(alert(page)).toContainText(TWICE);
+  await expect(button(page, "Reload rows")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog(page)).toContainText("drops 1 change to people that may not be saved");
+  await button(page, "Discard changes").click();
+  await applied(page);
+  await expect(cell(page, "9")).toHaveCount(0);
+  await expect(bar).toHaveCount(0);
+});
+
+test("a refusal leaves nothing open", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await addRow(page, "9");
+  await reviewButton(page).click();
+  // Such as a proxy with a limit of its own.
+  await page.route(APPLY, (route) => route.fulfill({ status: 413 }));
+  await apply(page).click();
+  await expect(alert(page)).toContainText("The request failed (413).");
+  await expect(alert(page)).not.toContainText("may be in the table");
+  await expect(button(page, "Reload rows")).toHaveCount(0);
+  await expect(apply(page)).toHaveClass(/primary/);
+  await expect(apply(page)).toBeFocused();
+});
+
+test("a changed row keeps new ones from being added twice", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await addRow(page, "9");
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  // Rustgres has applied it, but the answer gets lost.
+  await page.route(APPLY, async (route) => {
+    await route.fetch();
+    await route.fulfill({ status: 504 });
+  }, { times: 1 });
+  await apply(page).click();
+  await expect(alert(page)).toContainText("so the changes may be in the table or not");
+  await expect(alert(page)).not.toContainText("twice");
+  await apply(page).click();
+  await expect(alert(page)).toContainText("changed or deleted after you read it");
+  expect(await backend.sql("select count(*) from people")).toEqual([["6"]]);
+  // Without that row, nothing would keep them away.
+  await button(page, "Back to rows").click();
+  await cell(page, "new").click();
+  await button(page, "Undo change").click();
+  await reviewButton(page).click();
+  await expect(alert(page)).toContainText(TWICE);
+  // Without new rows, nothing could be there twice.
+  await button(page, "Back to rows").click();
+  await cell(page, "9").click();
+  await button(page, "Undo change").click();
+  await change(page, "name 3", "other");
+  await reviewButton(page).click();
+  await expect(alert(page)).toContainText("so the changes may be in the table or not");
+  await expect(alert(page)).not.toContainText("twice");
+});
+
+test("Apply connects again by itself, and the changes stay", async ({ workspace: page, backend }) => {
+  await applying(page, backend);
+  await backend.sql("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and query like 'UPDATE%'");
+  await expect(alert(page)).toContainText("terminating connection");
+  await expect(button(page, "Reconnect")).toHaveCount(0);
+  await expect(review(page).locator(".failed")).toHaveCount(0);
+  await expect(apply(page)).toBeFocused();
+  await backend.sql("drop trigger slow on people");
+  await page.keyboard.press("Enter");
+  await applied(page);
+  expect(await names(backend)).toContain("new");
+});
+
+test("Apply has the focus after a failure, and a key that is held presses it once", async ({ workspace: page, backend }) => {
+  await open(page, backend, "create table people(id int primary key, name text check (name <> 'bad')); insert into people values (1, 'one'), (2, 'two')");
+  await change(page, "one", "bad");
+  await change(page, "two", "new");
+  await reviewButton(page).click();
+  let asked = 0;
+  page.on("request", (request) => void (request.url().endsWith("/edits/apply") && asked++));
+  await expect(apply(page)).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(alert(page)).toContainText("violates check constraint");
+  await expect(apply(page)).toBeFocused();
+  for (let i = 0; i < 5; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(statements(page).and(page.locator(".failed"))).toContainText("'bad'");
+  expect(asked).toBe(1);
+  await page.keyboard.press("Enter");
+  await expect.poll(() => asked).toBe(2);
+  await expect(apply(page)).toHaveText("Apply");
+
+  // Who went on elsewhere stays there.
+  await page.route(APPLY, async (route) => {
+    await page.getByRole("tree").focus();
+    await route.continue();
+  });
+  await page.keyboard.press("Enter");
+  await expect.poll(() => asked).toBe(3);
+  await expect(apply(page)).toHaveText("Apply");
+  await expect(page.getByRole("tree").locator(":focus").or(page.locator("[role=tree]:focus"))).toHaveCount(1);
+});
+
+test("a key that is held on Review does not apply what nobody has read", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await reviewButton(page).focus();
+  await page.keyboard.down("Enter");
+  await expect(apply(page)).toBeFocused();
+  for (let i = 0; i < 5; i++) await page.keyboard.down("Enter");
+  await expect(apply(page)).toHaveText("Apply");
+  await expect(review(page)).toBeVisible();
+  expect(await names(backend)).toEqual(UNCHANGED);
+  await page.keyboard.up("Enter");
+  await page.keyboard.press("Enter");
+  await applied(page);
+  expect(await names(backend)).toContain("new");
+});
+
+test("changes that are too large for one request stay, and the page says how large they are", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  // Few characters, but three bytes each.
+  await change(page, "name 2", "€".repeat(6_000_000));
+  let asked = 0;
+  page.on("request", (request) => void (request.url().endsWith("/preview") && asked++));
+  await reviewButton(page).click();
+  await expect(alert(page)).toContainText("These changes take 17.2 MB, but Rustgres accepts up to 16 MB at once. They are still here.");
+  expect(asked).toBe(0);
+  await expect(button(page, "Review 1 change")).toBeVisible();
+});
+
+test("after logging in again, the review is still there", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  await page.context().clearCookies();
+  await apply(page).click();
+  await expect(page.getByLabel("Password")).toBeVisible();
+  await page.getByLabel("Password").fill(PASSWORD);
+  await button(page, "Log in").click();
+  await expect(review(page)).toContainText("'new'");
+  // The server refused before it did anything, so nothing is in doubt.
+  await expect(button(page, "Reload rows")).toHaveCount(0);
+  await apply(page).click();
+  await applied(page);
+  expect(await names(backend)).toContain("new");
+});

@@ -1,5 +1,5 @@
-import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
-import { ask } from "./app.svelte";
+import { api, ApiFail, errorText, isLost, type Cell, type TableMeta } from "./api";
+import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
 import type { Result } from "./result.svelte";
@@ -52,10 +52,14 @@ export class Table {
   /** Stands for them when they are applied, so that they need not be sent back. */
   private digest = "";
   applying = $state(false);
+  /** Whether the user wants applying to end. */
+  private stopped = false;
   /** How an import into the table ended since these rows were read. When it is unknown, nothing may have changed. */
   outdated = $state<"saved" | "unknown">();
   /** The change that stopped the last attempt to apply. */
   failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
+  /** Set when nobody knows whether an attempt to apply was saved: why, and what it changed and deleted. */
+  unsure = $state.raw<{ message: string; staged: Changes["staged"] } | null>(null);
 
   constructor(
     private readonly tab: () => Tab,
@@ -68,6 +72,12 @@ export class Table {
 
   get countText() {
     return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
+  }
+
+  /** Whether applying again could add new rows twice. A row that was changed or deleted then has another version, which prevents it. */
+  get couldRepeat() {
+    const { unsure } = this;
+    return !!unsure && this.inserts.length > 0 && ![...unsure.staged.keys()].some((id) => this.staged.has(id));
   }
 
   async load() {
@@ -92,9 +102,17 @@ export class Table {
 
   async mayDiscard(action: string): Promise<boolean> {
     if (!this.count) return true;
+    const changes = `${this.countText} to ${this.object.name}`;
+    if (this.applying) {
+      return ask({
+        title: `Stop applying ${this.countText}?`,
+        text: `${action} stops this and drops ${changes}, unless Postgres has saved them by then.`,
+        confirm: "Stop and discard",
+      });
+    }
     return ask({
       title: `Discard ${this.countText}?`,
-      text: `${action} drops ${this.countText} to ${this.object.name} that you have not applied.`,
+      text: `${action} drops ${changes} that ${this.unsure ? "may not be saved" : "you have not applied"}.`,
       confirm: "Discard changes",
     });
   }
@@ -104,6 +122,7 @@ export class Table {
     this.staged = new Map();
     this.review = null;
     this.failed = null;
+    this.unsure = null;
   }
 
   /** Sorts by a column: ascending, then descending, then not at all. */
@@ -275,19 +294,45 @@ export class Table {
     this.failed = null;
   }
 
+  /** Applies the changes under review. Until that has ended nothing else can be staged, so nothing gets lost. */
   async apply() {
     this.applying = true;
+    this.stopped = false;
+    const { staged } = this;
     const list = this.list();
+    const { name } = this.object;
     try {
       await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest });
     } catch (e) {
-      const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;
-      const id = typeof index === "number" ? (list[index]?.id ?? "") : "";
-      this.failed = { id, index: Number(index), message: errorText(e), error: e instanceof ApiFail ? e : undefined };
+      const why = whyUnsure(e);
+      const error = e instanceof ApiFail ? e : undefined;
+      const index = (error?.body as { index?: number | null } | null)?.index ?? -1;
+      let message = errorText(e);
+      if (why) {
+        message = `${why}, so the changes may be in the table or not. (${message})`;
+        this.unsure = { message, staged };
+        // The review, which would say so, is gone.
+        if (this.tab().closed) app.notice = `Nobody knows whether the changes to ${name} were applied. Look into the table.`;
+      }
+      this.failed = { id: list[index]?.id ?? "", index, message, error };
       return;
     } finally {
       this.applying = false;
     }
-    await this.load();
+    if (this.stopped) app.notice = `The changes to ${name} were applied before they could be stopped.`;
+    if (!this.tab().closed) await this.load();
   }
+
+  /** Notes that the user wants applying to end. The tab asks the server. */
+  stop() {
+    this.stopped = true;
+  }
+}
+
+/** Why nobody knows whether changes were applied, if that is so. */
+function whyUnsure(e: unknown): string | undefined {
+  if (e instanceof ApiFail && e.code === "apply_unknown") {
+    return e.pg ? "The connection was lost while Postgres was saving" : "Rustgres broke off";
+  }
+  return isLost(e) ? "Rustgres did not say how this ended" : undefined;
 }

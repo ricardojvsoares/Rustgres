@@ -47,14 +47,19 @@ export function explain(analyze: boolean) {
 
 export async function deleteConnection(connection: Connection | undefined = currentConnection()) {
   if (!connection) return;
-  const running = tabs.list.flatMap(({ connectionId, importing }) => (connectionId === connection.id && importing?.busy ? [importing.into] : []));
+  const theirs = tabs.list.filter((tab) => tab.connectionId === connection.id);
+  const running = theirs.flatMap(({ importing }) => (importing?.busy ? [importing.into] : []));
+  const applying = () => theirs.filter((tab) => tab.table?.applying);
+  const changed = applying().map((tab) => tab.table!.object.name);
   const sure = await ask({
     title: `Delete ${connection.name}?`,
     text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched."
-      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : ""),
+      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : "")
+      + (changed.length ? ` It also stops applying changes to ${changed.join(" and ")}.` : ""),
     confirm: "Delete connection",
   });
   if (!sure) return;
+  await Promise.all(applying().map((tab) => tab.cancel()));
   await api("DELETE", `/connections/${connection.id}`);
   tabs.forget(connection.id);
   await refreshConnections();

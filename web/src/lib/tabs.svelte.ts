@@ -144,7 +144,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
-    tab.leave();
+    await tab.leave();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
@@ -158,7 +158,7 @@ class Tabs {
   forget(connectionId: string) {
     for (const tab of this.list) {
       if (tab.connectionId !== connectionId) continue;
-      tab.leave();
+      void tab.leave();
       void tab.stopSaving();
       void tab.importing?.leave();
     }
@@ -172,7 +172,7 @@ class Tabs {
       if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return false;
       if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return false;
     }
-    await Promise.all(this.list.flatMap((tab) => [tab.save(), tab.importing?.leave()]));
+    await Promise.all(this.list.flatMap((tab) => [tab.save(), tab.importing?.leave(), tab.table?.applying && tab.leave()]));
     this.list = [];
     this.closed = [];
     return true;

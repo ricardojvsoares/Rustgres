@@ -4,7 +4,8 @@
   import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
 
-  let { text, error, tab }: { text: string; error?: PgFail | null; tab: Tab } = $props();
+  /** Without a tab, connecting again is not offered. */
+  let { text, error, tab }: { text: string; error?: PgFail | null; tab?: Tab } = $props();
 
   const stopped = $derived(error?.kind === "cancelled");
 </script>
@@ -16,7 +17,7 @@
     {#if error?.detail}<p>{error.detail}</p>{/if}
     {#if error?.hint}<p>Hint: {error.hint}</p>{/if}
     {#if error?.sqlstate && !stopped}<p class="muted">SQLSTATE {error.sqlstate}</p>{/if}
-    {#if error?.kind === "connection" || error?.kind === "refused"}
+    {#if tab && (error?.kind === "connection" || error?.kind === "refused")}
       <button onclick={() => report(tab.reconnect())}><Icon name="plug" />Reconnect</button>
     {/if}
   </section>
