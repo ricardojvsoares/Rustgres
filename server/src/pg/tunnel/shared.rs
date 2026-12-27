@@ -31,6 +31,10 @@ impl SharedTunnel {
         SharedTunnel { server, state: Arc::default() }
     }
 
+    pub fn server(&self) -> &SshServer {
+        &self.server
+    }
+
     /// Everybody who asks while a login is on its way gets the result of that one. Servers limit
     /// how often one may try.
     pub async fn get(&self) -> Result<Arc<Tunnel>, TunnelFail> {

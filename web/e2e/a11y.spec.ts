@@ -75,14 +75,20 @@ for (const theme of ["dark", "light"] as const) {
 
   test(`a review of many changes has none in the ${theme} theme`, async ({ page, backend }) => {
     await page.emulateMedia({ colorScheme: theme });
-    await backend.sql("create table many(note text, id int primary key); insert into many select 'note ' || g, g from generate_series(1, 3) g");
+    await backend.sql("create table many(note text, id int primary key); insert into many select 'note ' || g, g from generate_series(1, 202) g");
     await backend.connect();
     await login(page);
     await treeItem(page, "many").click();
-    await page.getByRole("gridcell", { name: "note 1", exact: true }).dblclick();
+    await page.getByRole("gridcell", { name: "note 1", exact: true }).click();
+    await page.keyboard.press("Control+End");
+    await expect(page.getByRole("gridcell", { name: "note 202", exact: true })).toBeVisible();
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Control+Shift+Home");
+    await button(page, "Set NULL").click();
+    await expect(page.getByRole("button", { name: "Review 202 changes" })).toBeVisible();
+    await page.getByRole("gridcell", { name: "NULL", exact: true }).first().dblclick();
     await page.getByLabel("Edit value").fill("x".repeat(21_000));
     await page.keyboard.press("Enter");
-    for (let i = 0; i < 201; i++) await button(page, "Add row").click();
     await page.getByRole("button", { name: "Review 202 changes" }).click();
     await expect(page.getByRole("button", { name: /^Show all/ })).toBeVisible();
     await check(page, "review in parts");

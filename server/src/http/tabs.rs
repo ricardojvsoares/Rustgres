@@ -206,7 +206,7 @@ pub struct Edits {
     #[serde(flatten)]
     table: Table,
     changes: Vec<Change>,
-    /// Stands for the statements that the user has seen. Only needed to apply them.
+    /// Stands for the statements that the user has seen, and for where they go. Only needed to apply them.
     #[serde(default)]
     digest: String,
 }
@@ -225,8 +225,13 @@ pub async fn preview_edits(
     State(app): State<AppState>,
     Json(edits): Json<Edits>,
 ) -> Result<Json<Value>> {
-    let (_, sql) = edits.statements(&app).await?;
-    Ok(Json(json!({ "digest": edit::digest(&sql), "sql": sql })))
+    let (config, sql) = edits.statements(&app).await?;
+    Ok(Json(json!({ "digest": digests(&config, &sql).concat(), "sql": sql })))
+}
+
+/// Of the database, and of the statements.
+fn digests(config: &ConnConfig, sql: &[String]) -> [String; 2] {
+    [edit::digest(&config.target()), edit::digest(sql)]
 }
 
 pub async fn apply_edits(
@@ -235,9 +240,17 @@ pub async fn apply_edits(
     Json(edits): Json<Edits>,
 ) -> Result<Response> {
     let (config, sql) = edits.statements(&app).await?;
-    if edit::digest(&sql) != edits.digest {
+    let [target, statements] = digests(&config, &sql);
+    let conflict = |code, message| Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    // New rows would be written there as well.
+    if edits.digest.len() == target.len() + statements.len() && !edits.digest.starts_with(&target) {
+        let message = "Nothing was applied, because this connection now leads to another server, database \
+                       or user than when you reviewed the changes. Reload the rows first.";
+        return conflict("target_changed", message);
+    }
+    if edits.digest != target + &statements {
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
-        return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
+        return conflict("sql_changed", message);
     }
     let session = app.sessions.get_or_open(&id, &config).await?;
     let applied = to_the_end(async move { session.apply(&sql).await }).await;

@@ -48,6 +48,20 @@ pub struct ConnConfig {
     pub ssh: Option<Arc<SharedTunnel>>,
 }
 
+impl ConnConfig {
+    /// What tells the database behind this from any other. Holds nothing secret.
+    pub fn target(&self) -> Vec<String> {
+        let ConnConfig { host, port, database, user, .. } = self;
+        let mut target = vec![host.clone(), port.to_string(), database.clone(), user.clone()];
+        // The same host can be another one from there.
+        if let Some(ssh) = &self.ssh {
+            let server = ssh.server();
+            target.extend([server.host.clone(), server.port.to_string(), server.user.clone()]);
+        }
+        target
+    }
+}
+
 /// An open connection. `lost` holds the reason once Postgres has ended it.
 pub struct Connected {
     pub client: Client,
