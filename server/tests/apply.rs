@@ -473,3 +473,125 @@ async fn changes_go_only_where_they_were_reviewed() {
     })
     .await;
 }
+
+/// Postgres does not say whether it had saved by then, so Rustgres does not claim to know.
+#[tokio::test]
+async fn a_backend_that_ends_during_the_checks_leaves_the_end_open() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        client.batch_execute(SLOW_CHECK).await.unwrap();
+        let applying = apply(&s, updates(&db, &[1]).await);
+        until(&client, &running("COMMIT")).await;
+        let end = "select pg_terminate_backend(pid) from pg_stat_activity
+            where datname = current_database() and query = 'COMMIT' and state = 'active'";
+        client.query(end, &[]).await.unwrap();
+        match timeout(SOON, applying).await.unwrap().unwrap() {
+            Err(ApplyFail::Unknown { error }) => assert_eq!(error.kind, FailKind::Connection),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(written(&client).await, 0);
+    })
+    .await;
+}
+
+/// Whenever a stop comes, the answer says what is in the table.
+#[tokio::test]
+async fn a_stop_at_any_moment_tells_the_truth() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        // Each statement takes a little, and so does each check during `COMMIT`.
+        let short = SLOW_CHECK.replace("pg_sleep(60)", "pg_sleep(0.004)");
+        client.batch_execute(&short).await.unwrap();
+        let before = "create trigger short before update on t for each row execute function slow()";
+        client.batch_execute(before).await.unwrap();
+        let (mut saved, mut stopped) = (0, 0);
+        for round in 0..60 {
+            let applying = apply(&s, updates(&db, &[1, 2, 3]).await);
+            // From before the first statement to after the end.
+            tokio::time::sleep(Duration::from_micros(round * 700)).await;
+            s.cancel().await.unwrap();
+            let ended = timeout(SOON, applying).await.unwrap().unwrap();
+            let found = written(&client).await;
+            if ended.is_ok() {
+                assert_eq!(found, 3, "round {round}");
+                saved += 1;
+            } else {
+                assert_stopped(ended);
+                assert_eq!(found, 0, "round {round}");
+                stopped += 1;
+            }
+            assert_eq!(s.tx(), Tx::Auto);
+            let open = "select count(*) from pg_stat_activity
+                where datname = current_database() and state like 'idle in transaction%'";
+            assert_eq!(client.query_one(open, &[]).await.unwrap().get::<_, i64>(0), 0);
+            client
+                .batch_execute(
+                    "alter table t disable trigger all; update t set a = 'old';
+                    alter table t enable trigger all",
+                )
+                .await
+                .unwrap();
+        }
+        assert!(saved > 0 && stopped > 0, "{saved} saved and {stopped} stopped");
+    })
+    .await;
+}
+
+/// A role or a database can have limits of its own. Nobody stopped anything then.
+#[tokio::test]
+async fn limits_of_postgres_are_told_in_its_words() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        let name = &db.config.database;
+        let limited = async |limit: &str| {
+            let reset = format!("alter database {name} reset all");
+            client
+                .batch_execute(&format!("{reset}; alter database {name} set {limit}"))
+                .await
+                .unwrap();
+            db.session().await
+        };
+        let failed = |ended: Result<(), ApplyFail>| match ended {
+            Err(ApplyFail::Error { index, error }) => {
+                assert_eq!(error.kind, FailKind::Sql, "{error:?}");
+                (index, error.sqlstate.clone().unwrap(), error.message.clone())
+            }
+            other => panic!("{other:?}"),
+        };
+        let statement =
+            ("57014".to_owned(), "canceling statement due to statement timeout".to_owned());
+        let locked = ("55P03".to_owned(), "canceling statement due to lock timeout".to_owned());
+
+        // While a statement waits for a row.
+        for (limit, (state, message)) in
+            [("statement_timeout = 300", &statement), ("lock_timeout = 300", &locked)]
+        {
+            let s = limited(limit).await;
+            let statements = updates(&db, &[1, 2]).await;
+            lock(&client, 2).await;
+            let ended = timeout(SOON, s.apply(&statements)).await.unwrap();
+            client.batch_execute("commit").await.unwrap();
+            assert_eq!(failed(ended), (Some(1), state.clone(), message.clone()));
+            assert_eq!((written(&client).await, s.tx()), (0, Tx::Auto));
+        }
+
+        // While Postgres checks before it saves. It does not count that towards `statement_timeout`.
+        client
+            .batch_execute("create table other(id int); insert into other values (1)")
+            .await
+            .unwrap();
+        let waits = SLOW_CHECK.replace("perform pg_sleep(60)", "perform from other for update");
+        client.batch_execute(&waits).await.unwrap();
+        let s = limited("lock_timeout = 300").await;
+        let statements = updates(&db, &[1]).await;
+        client.batch_execute("begin; select from other for update").await.unwrap();
+        let ended = timeout(SOON, s.apply(&statements)).await.unwrap();
+        client.batch_execute("commit").await.unwrap();
+        assert_eq!(failed(ended), (None, locked.0, locked.1));
+        assert_eq!((written(&client).await, s.tx()), (0, Tx::Auto));
+    })
+    .await;
+}
