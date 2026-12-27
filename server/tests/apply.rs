@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -25,11 +25,14 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
+    time::timeout,
 };
 use tokio_postgres::Client;
 
 /// The number with which Postgres tells a request to stop from a login.
 const CANCEL_REQUEST: u32 = 80_877_102;
+/// Longer than a request to stop is waited for before it is sent again.
+const SOON: Duration = Duration::from_secs(20);
 const STOPPED: &str = "Stopped. Nothing was applied.";
 
 /// Where the connection breaks.
@@ -45,9 +48,9 @@ enum Cut {
 struct Between {
     /// Leads to the same database, through here.
     db: TestDb,
-    /// Whether requests to stop get lost. The statement then goes on, as it does when such a
-    /// request arrives between two of them.
-    deaf: Arc<AtomicBool>,
+    /// How many of the next requests to stop get lost. The statement then goes on, as it does when
+    /// such a request arrives between two of them.
+    deaf: Arc<AtomicUsize>,
     cut: Arc<Mutex<Option<Cut>>>,
 }
 
@@ -73,11 +76,12 @@ impl Between {
 async fn pass(
     mut from: TcpStream,
     mut to: TcpStream,
-    deaf: Arc<AtomicBool>,
+    deaf: Arc<AtomicUsize>,
     cut: Arc<Mutex<Option<Cut>>>,
 ) -> std::io::Result<()> {
     let (length, code) = (from.read_u32().await?, from.read_u32().await?);
-    if code == CANCEL_REQUEST && deaf.load(Ordering::SeqCst) {
+    let less = |left: usize| left.checked_sub(1);
+    if code == CANCEL_REQUEST && deaf.try_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok() {
         return Ok(());
     }
     to.write_u32(length).await?;
@@ -209,23 +213,47 @@ async fn a_stop_undoes_what_was_applied() {
 #[tokio::test]
 async fn a_stop_between_two_statements_counts() {
     both(|db| async move {
-        let (client, watcher) = (db.client().await, db.client().await);
+        let (client, watcher, other) = (db.client().await, db.client().await, db.client().await);
         client.batch_execute(ROWS).await.unwrap();
         let between = Between::new(db.clone()).await;
-        between.deaf.store(true, Ordering::SeqCst);
+        between.deaf.store(usize::MAX, Ordering::SeqCst);
         // After the last one comes `COMMIT`.
         for ids in [&[1, 2, 3][..], &[1]] {
             let s = between.db.session().await;
             let statements = updates(&db, ids).await;
             lock(&client, 1).await;
+            // The second statement would wait for this, so it must not begin.
+            lock(&other, 2).await;
             let applying = apply(&s, statements);
             until(&watcher, &running("new 1")).await;
             s.cancel().await.unwrap();
             client.batch_execute("commit").await.unwrap();
-            assert_stopped(applying.await.unwrap());
+            assert_stopped(timeout(SOON, applying).await.unwrap().unwrap());
+            other.batch_execute("commit").await.unwrap();
             assert_undone(&db, &s).await;
             client.batch_execute("update t set a = 'old'").await.unwrap();
         }
+    })
+    .await;
+}
+
+/// A request to stop can get lost, and the user presses the button only once.
+#[tokio::test]
+async fn a_stop_is_asked_again() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        let s = between.db.session().await;
+        let statements = updates(&db, &[1]).await;
+        lock(&client, 1).await;
+        let applying = apply(&s, statements);
+        until(&db.client().await, &running("new 1")).await;
+        between.deaf.store(1, Ordering::SeqCst);
+        s.cancel().await.unwrap();
+        assert_stopped(timeout(SOON, applying).await.unwrap().unwrap());
+        client.batch_execute("commit").await.unwrap();
+        assert_undone(&db, &s).await;
     })
     .await;
 }
@@ -359,7 +387,7 @@ async fn closing_the_tab_undoes_what_was_applied() {
         let between = Between::new(db.clone()).await;
         let app = App::new().login().await;
         let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
-        between.deaf.store(true, Ordering::SeqCst);
+        between.deaf.store(usize::MAX, Ordering::SeqCst);
         lock(&client, 1).await;
         let applying = {
             let app = app.clone();
@@ -368,7 +396,7 @@ async fn closing_the_tab_undoes_what_was_applied() {
         until(&db.client().await, &running("new 1")).await;
         app.delete("/api/tabs/t").await.ok();
         client.batch_execute("commit").await.unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(20), applying).await.unwrap();
+        let reply = timeout(SOON, applying).await.unwrap();
         let body = reply.unwrap().json();
         assert_eq!((&body["error"]["message"], &body["index"]), (&json!(STOPPED), &json!(null)));
         assert_eq!(body["error"]["pg"]["kind"], "cancelled");
