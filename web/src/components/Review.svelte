@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { report } from "../lib/app.svelte";
+  import { app, report } from "../lib/app.svelte";
   import { ignoreHeldKey } from "../lib/dialog";
   import { resting } from "../lib/focus.svelte";
   import type { Table } from "../lib/table.svelte";
@@ -25,8 +25,14 @@
   const counts = $derived(
     Object.entries(table.kinds).flatMap(([kind, count]) => (count ? [`${number(count)} ${kind}`] : [])).join(", "),
   );
-  const problem = $derived(table.failed?.message ?? table.unsure?.message);
-  const twice = "Look into the table before you apply again. Otherwise the new rows could be there twice.";
+  /** What nobody knows stays open, whatever a later attempt says. */
+  const open = $derived(
+    [
+      table.failed && "An earlier attempt is still open.",
+      table.unsure?.message,
+      table.couldRepeat && "Look into the table before you apply again. Otherwise the new rows could be there twice.",
+    ].filter(Boolean).join(" "),
+  );
 
   let list: HTMLElement;
   let apply: HTMLButtonElement;
@@ -38,9 +44,10 @@
     apply.focus();
   });
 
-  // Enter must not apply again what may be saved. Who went on elsewhere stays there.
+  // Enter must not apply again what may be saved. Who went on elsewhere stays there. A question gives the
+  // focus back when it is closed.
   $effect(() => {
-    if (!table.unsure) return;
+    if (!table.unsure || table.applying || app.question) return;
     const now = document.activeElement;
     if (reload && (now === apply || now === document.body)) reload.focus();
   });
@@ -85,8 +92,9 @@
     {/if}
   </header>
   <p class="muted">These statements run in one transaction. If one fails, none of them takes effect.</p>
-  {#if problem && !table.applying}
-    <Failure text={table.couldRepeat ? `${problem} ${twice}` : problem} error={table.failed?.error?.pg} />
+  {#if !table.applying}
+    {#if table.failed}<Failure text={table.failed.message} error={table.failed.error?.pg} />{/if}
+    {#if table.unsure}<Failure text={open} error={table.unsure.pg} />{/if}
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div bind:this={list} class="statements" role="group" aria-label="SQL to run" tabindex="0">

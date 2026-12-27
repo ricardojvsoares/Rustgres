@@ -1,4 +1,4 @@
-import { api, ApiFail, errorText, isLost, type Cell, type TableMeta } from "./api";
+import { api, ApiFail, errorText, isOpen, request, wordless, type Cell, type PgFail, type TableMeta } from "./api";
 import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
@@ -60,8 +60,8 @@ export class Table {
   outdated = $state<"saved" | "unknown">();
   /** The change that stopped the last attempt to apply. */
   failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
-  /** Set when nobody knows whether an attempt to apply was saved: why, and what it changed and deleted. */
-  unsure = $state.raw<{ message: string; staged: Changes["staged"] } | null>(null);
+  /** Set when nobody knows whether changes were saved: why, the last time, and what each such attempt held since the rows were read. */
+  unsure = $state.raw<{ message: string; pg: PgFail | null; attempts: readonly Changes[] } | null>(null);
 
   constructor(
     private readonly tab: () => Tab,
@@ -88,10 +88,20 @@ export class Table {
     return !this.inserts.length && !this.tab().shown?.known;
   }
 
-  /** Whether applying again could add new rows twice. A row that was changed or deleted then has another version, which prevents it. */
+  /**
+   * Whether applying again could add new rows twice. An attempt that was saved gave another version to each row
+   * that it changed or deleted. So if one of those is staged still, nothing is applied.
+   */
   get couldRepeat() {
-    const { unsure } = this;
-    return !!unsure && this.inserts.length > 0 && ![...unsure.staged.keys()].some((id) => this.staged.has(id));
+    const again = (attempt: Changes) =>
+      attempt.inserts.some(({ id }) => this.inserts.some((insert) => insert.id === id))
+      && ![...attempt.staged.keys()].some((id) => this.staged.has(id));
+    return !!this.unsure?.attempts.some(again);
+  }
+
+  /** Whether nobody knows if changes were saved, or not yet. */
+  get isOpen() {
+    return this.applying || !!this.unsure;
   }
 
   async load() {
@@ -324,28 +334,29 @@ export class Table {
   async apply() {
     this.applying = true;
     this.stopped = false;
-    const { staged } = this;
+    const { changes } = this;
     const list = this.list();
-    const { name } = this.object;
     try {
-      await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest });
+      const reply = await request("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest });
+      // Rustgres says it with this one. Anything else is the answer of something in between.
+      if (reply.status !== 204) throw wordless(reply.status);
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;
-      const index = (error?.body as { index?: number | null } | null)?.index ?? -1;
-      let message = errorText(e);
+      const message = errorText(e);
       if (why) {
-        message = `${why}, so the changes may be in the table or not. (${message})`;
-        this.unsure = { message, staged };
-        // The review, which would say so, is gone.
-        if (this.tab().closed) app.notice = `Nobody knows whether the changes to ${name} were applied. Look into the table.`;
+        const attempts = [...(this.unsure?.attempts ?? []), changes];
+        this.unsure = { message: `${why}, so the changes may be in the table or not. (${message})`, pg: error?.pg ?? null, attempts };
+        this.failed = null;
+      } else {
+        const index = (error?.body as { index?: number | null } | null)?.index ?? -1;
+        this.failed = { id: list[index]?.id ?? "", index, message, error };
       }
-      this.failed = { id: list[index]?.id ?? "", index, message, error };
       return;
     } finally {
       this.applying = false;
     }
-    if (this.stopped) app.notice = `The changes to ${name} were applied before they could be stopped.`;
+    if (this.stopped) app.notice = `The changes to ${this.object.name} were applied before they could be stopped.`;
     if (!this.tab().closed) await this.load();
   }
 
@@ -360,5 +371,5 @@ function whyUnsure(e: unknown): string | undefined {
   if (e instanceof ApiFail && e.code === "apply_unknown") {
     return e.pg ? "The connection was lost while Postgres was saving" : "Rustgres broke off";
   }
-  return isLost(e) ? "Rustgres did not say how this ended" : undefined;
+  return isOpen(e) ? "Rustgres did not say how this ended" : undefined;
 }

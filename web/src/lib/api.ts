@@ -86,6 +86,14 @@ export const isLost = (e: unknown) =>
   e instanceof ApiFail
   && (e.code === "offline" || (e.code === "unknown" && (e.status < 400 || e.status >= 500 || [408, 425, 429].includes(e.status))));
 
+/**
+ * Whether a request may have had its effect in spite of this answer. Only what Rustgres itself says can rule
+ * that out, and not when it speaks of a mistake of its own. A request that is too large has not arrived.
+ */
+export const isOpen = (e: unknown) =>
+  e instanceof ApiFail
+  && (e.code === "offline" || (e.code === "unknown" && e.status !== 413) || e.status >= 500 || [408, 425, 429].includes(e.status));
+
 let onLoggedOut = () => {};
 
 /** Called when the server no longer accepts this browser's login. */

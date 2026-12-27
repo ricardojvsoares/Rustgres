@@ -20,6 +20,8 @@ const RETRY_DELAY = 3_000;
 const KEEPALIVE_LIMIT = 20_000;
 /** Loading that takes longer than this is shown, and can be cancelled. */
 const SHOW_LOADING = 300;
+/** How long whoever leaves waits for a server that does not answer. */
+export const PATIENCE = 5_000;
 /** How often arriving rows are drawn. */
 const DRAW_INTERVAL = 50;
 
@@ -436,7 +438,7 @@ export class Tab {
   private async askToStop(goesOn: () => boolean) {
     while (goesOn()) {
       await api("POST", `/tabs/${this.id}/cancel`);
-      for (let i = 0; i < 20 && goesOn(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      for (let i = 0; i < 20 && goesOn(); i++) await soon();
     }
   }
 
@@ -447,15 +449,29 @@ export class Tab {
 
   /**
    * Ends what waits for this tab, which is closed. What still arrives for its results does not matter.
-   * Afterwards no changes are being applied. Without a session, the server would open a new one for them.
+   * Without a session, the server would open a new one for changes that it has yet to apply, so they are waited for.
    */
   async leave() {
     this.closed = true;
     this.stopExport?.();
     this.stopWaiting("the tab was closed");
     for (const result of this.results) result.pages.clear();
-    // Whoever cannot be asked gives no answer to the changes either, and that is told.
-    if (this.table?.applying) await this.cancel().catch(() => {});
+    await this.stopApplying();
+  }
+
+  /** Stops changes that are being applied, and waits for their end. It goes on without one when nobody answers. */
+  async stopApplying() {
+    const { table } = this;
+    if (!table?.applying) return;
+    table.stop();
+    const end = performance.now() + PATIENCE;
+    const goesOn = () => table.applying && performance.now() < end;
+    const ask = async () => {
+      // A request to stop that fails says nothing about the changes.
+      while (goesOn()) await this.askToStop(goesOn).catch(soon);
+    };
+    void ask();
+    while (goesOn()) await soon();
   }
 
   /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
@@ -480,6 +496,8 @@ export class Tab {
     await this.table?.load();
   }
 }
+
+const soon = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
 
 /** Commands that count rows without returning any. */
 const COUNTED = /^(insert|update|delete|merge|with|select|move|refresh)\b/i;

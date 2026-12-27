@@ -61,7 +61,7 @@ export async function deleteConnection(connection: Connection | undefined = curr
     confirm: "Delete connection",
   });
   if (!sure) return;
-  await Promise.all(applying().map((tab) => tab.cancel()));
+  await Promise.all(applying().map((tab) => tab.stopApplying()));
   await api("DELETE", `/connections/${connection.id}`);
   tabs.forget(connection.id);
   await refreshConnections();
@@ -71,10 +71,6 @@ export async function deleteConnection(connection: Connection | undefined = curr
 function importFile() {
   const object = tabs.active?.table && tabs.active.object;
   tabs.openImport(object?.schema ?? (currentConnection()?.defaultSchema || "public"), object);
-}
-
-async function leave() {
-  if (await tabs.leave()) await logOut();
 }
 
 /** These act on the workspace. */
@@ -141,7 +137,7 @@ const EVERYWHERE: Command[] = [
   { id: "edit-connection", title: "Edit connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => (app.form = currentConnection()!) },
   { id: "delete-connection", title: "Delete connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => report(deleteConnection()) },
   { id: "palette", title: "Search commands", shortcut: "Ctrl+K", enabled: always, run: () => (app.palette = "commands") },
-  { id: "log-out", title: "Log out", enabled: always, run: () => report(leave()) },
+  { id: "log-out", title: "Log out", enabled: always, run: () => report(tabs.leave(logOut)) },
 ];
 
 const COMMANDS: Command[] = [

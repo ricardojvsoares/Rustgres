@@ -2,9 +2,20 @@ import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
-import { Tab, type View } from "./tab.svelte";
+import { PATIENCE, Tab, type View } from "./tab.svelte";
 
 const PING_INTERVAL = 60_000;
+
+/** Waits for some work, but only for a while. Returns whether it ended. */
+async function patiently(work: Promise<unknown>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<boolean>((done) => (timer = setTimeout(() => done(false), PATIENCE)));
+  try {
+    return await Promise.race([work.then(() => true), late]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
 
 class Tabs {
   list = $state<Tab[]>([]);
@@ -144,7 +155,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
-    await tab.leave();
+    await this.drop([tab]);
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
@@ -154,11 +165,25 @@ class Tabs {
     if (tab) this.add(new Tab({ id: newId(), connectionId: tab.connectionId, title: tab.title, sql: tab.sql, revision: 0 }));
   }
 
+  /** Ends what goes on in tabs that nobody can see any more. */
+  private async drop(gone: Tab[]) {
+    await Promise.all(gone.map((tab) => tab.leave()));
+    this.tellOpen(gone);
+  }
+
+  /** Says for which tables nobody knows whether the changes were saved. Their review, which would say so, is gone. */
+  private tellOpen(gone: Tab[]) {
+    const names = gone.flatMap(({ table }) => (table?.isOpen ? [table.object.name] : []));
+    if (!names.length) return;
+    const them = names.length === 1 ? "table" : "tables";
+    app.notice = `Nobody knows whether the changes to ${names.join(" and ")} were applied. Look into the ${them}.`;
+  }
+
   /** Drops the tabs of a deleted connection. */
   forget(connectionId: string) {
-    for (const tab of this.list) {
-      if (tab.connectionId !== connectionId) continue;
-      void tab.leave();
+    const gone = this.list.filter((tab) => tab.connectionId === connectionId);
+    void this.drop(gone);
+    for (const tab of gone) {
       void tab.stopSaving();
       void tab.importing?.leave();
     }
@@ -166,16 +191,20 @@ class Tabs {
     this.closed = this.closed.filter((tab) => tab.connectionId !== connectionId);
   }
 
-  /** Prepares for logging out. Returns whether to go on. */
-  async leave(): Promise<boolean> {
+  /** Asks about what would be lost, and logs out. When that fails, everything is still there. */
+  async leave(logOut: () => Promise<void>) {
     for (const tab of this.list) {
-      if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return false;
-      if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return false;
+      if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return;
+      if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return;
     }
-    await Promise.all(this.list.flatMap((tab) => [tab.save(), tab.importing?.leave(), tab.table?.applying && tab.leave()]));
+    const still = new Error("You are still logged in, because Rustgres does not answer. Try again.");
+    // First, because this can fail, and nothing should have been stopped then.
+    if (!(await patiently(Promise.all(this.list.map((tab) => tab.save()))))) throw still;
+    await patiently(Promise.all(this.list.flatMap((tab) => [tab.importing?.leave(), tab.stopApplying()])));
+    if (!(await patiently(logOut()))) throw still;
+    this.tellOpen(this.list);
     this.list = [];
     this.closed = [];
-    return true;
   }
 
   saveAll(leaving = false) {
