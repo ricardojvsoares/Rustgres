@@ -119,9 +119,9 @@ test("a large selection is deleted whole", async ({ workspace: page, backend }) 
   await expect(cell(page, "thing 2")).toBeVisible();
   await cell(page, "thing 2").click({ modifiers: ["Shift"] });
   await button(page, "Set NULL").click();
-  await expect(button(page, "Review 4999 changes")).toBeVisible();
+  await expect(button(page, "Review 4,999 changes")).toBeVisible();
   await button(page, "Delete row").click();
-  await button(page, "Review 4999 changes").click();
+  await button(page, "Review 4,999 changes").click();
   await button(page, "Apply").click();
   await expect(status(page)).toContainText("1 row");
   expect(await backend.sql("select id from things")).toEqual([["1"]]);

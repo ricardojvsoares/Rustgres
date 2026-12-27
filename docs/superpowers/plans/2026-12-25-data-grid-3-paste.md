@@ -165,7 +165,7 @@ pub enum ApplyFail {
 
 - "Add row", "Delete row" and "Set NULL" are disabled while the page has no grid for them: while a table is read again and after a filter that failed. The palette does this already.
 - "Delete row" and "Set NULL" also do nothing in a table without rows. They are disabled there, in the palette too.
-- Reading again is mostly over at once. The buttons are disabled from the start, but turn grey only after 0.3 s, so they do not flicker with each sort.
+- Reading again is mostly over at once. The buttons do nothing from the start, but turn grey only after 0.3 s, so they do not flicker with each sort. They keep the focus, which a button that is really disabled would lose.
 
 ## Decisions: old faults
 
