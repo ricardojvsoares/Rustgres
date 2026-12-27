@@ -491,6 +491,58 @@ test("changes that are too large for one request stay, and the page says how lar
   await expect(button(page, "Review 1 change")).toBeVisible();
 });
 
+const EDITS = ["Add row", "Delete row", "Set NULL"];
+
+async function expectEdits(page: Page, usable: boolean[]) {
+  for (const [i, name] of EDITS.entries()) {
+    if (usable[i]) await expect(button(page, name)).toBeEnabled();
+    else await expect(button(page, name)).toBeDisabled();
+  }
+  await page.keyboard.press("Control+k");
+  const options = page.getByRole("listbox").getByRole("option");
+  for (const [i, name] of EDITS.entries()) {
+    await expect(options.filter({ hasText: name }).first()).toHaveAttribute("aria-disabled", String(!usable[i]));
+  }
+  await page.keyboard.press("Escape");
+}
+
+test("buttons that edit rows are disabled while there are none", async ({ workspace: page, backend }) => {
+  await open(page, backend, `${PEOPLE} create table nothing(id int primary key)`);
+  await expectEdits(page, [true, true, true]);
+  // While the rows are read again.
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/table", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await button(page, "Refresh results").click();
+  await expect(grid(page)).toHaveCount(0);
+  // They do not flicker each time that rows are sorted.
+  expect(await button(page, "Add row").evaluate((element) => getComputedStyle(element).opacity)).toBe("1");
+  await expectEdits(page, [false, false, false]);
+  await expect(button(page, "Add row")).toHaveCSS("opacity", "0.5");
+  release();
+  await expect(cells(page).first()).toBeVisible();
+  await expectEdits(page, [true, true, true]);
+  await page.unroute("**/table");
+
+  await page.getByRole("textbox", { name: "Filter rows" }).fill("nope = 1");
+  await page.keyboard.press("Enter");
+  await expect(alert(page)).toContainText("does not exist");
+  await expectEdits(page, [false, false, false]);
+
+  // An empty table can only get rows.
+  await treeItem(page, "nothing").click();
+  await expect(grid(page)).toBeVisible();
+  await expectEdits(page, [true, false, false]);
+  await button(page, "Add row").click();
+  await expectEdits(page, [true, true, true]);
+  await button(page, "Delete row").click();
+  await expectEdits(page, [true, false, false]);
+  await expect(reviewButton(page)).toHaveCount(0);
+});
+
 test("after logging in again, the review is still there", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await change(page, "name 2", "new");

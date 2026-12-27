@@ -81,6 +81,11 @@ export class Table {
     return { deleted, changed: staged.length - deleted, new: this.inserts.length };
   }
 
+  /** Whether there is no row, not even a new one. */
+  get isEmpty() {
+    return !this.inserts.length && !this.tab().shown?.known;
+  }
+
   /** Whether applying again could add new rows twice. A row that was changed or deleted then has another version, which prevents it. */
   get couldRepeat() {
     const { unsure } = this;

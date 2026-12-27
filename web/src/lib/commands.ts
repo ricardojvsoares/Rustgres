@@ -26,6 +26,8 @@ const always = () => true;
 const query = () => (tabs.active?.isEditor ? tabs.active : undefined);
 const table = () => (tabs.active?.table?.view === "data" ? tabs.active.table : undefined);
 const grid = () => (tabs.active?.pane === "result" ? tabs.active.shown?.grid : undefined);
+/** What can change rows, if there are any. */
+const changing = () => (table()?.isEmpty ? undefined : editing());
 /** Whether rows are on screen. Exporting them does not need the grid. */
 const rows = () => {
   const tab = tabs.active;
@@ -115,8 +117,8 @@ const WORKSPACE: Command[] = [
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },
-  { id: "delete-row", title: "Delete row", shortcut: "Ctrl+Delete", within: "grid", enabled: () => !!editing(), run: () => editing()!.deleteRows() },
-  { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!editing(), run: () => editing()!.setNull() },
+  { id: "delete-row", title: "Delete row", shortcut: "Ctrl+Delete", within: "grid", enabled: () => !!changing(), run: () => changing()!.deleteRows() },
+  { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!changing(), run: () => changing()!.setNull() },
   { id: "undo", title: "Undo change", shortcut: "Ctrl+Z", within: "grid", enabled: () => !!editing() && !!table()!.count, run: () => editing()!.undo() },
   { id: "review", title: "Review changes", enabled: () => !!editing() && !!table()!.count, run: () => report(table()!.preview()) },
   { id: "sort-up", title: "Sort column ascending", shortcut: "Alt+Up", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(false) },

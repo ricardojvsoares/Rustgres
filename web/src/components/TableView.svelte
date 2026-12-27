@@ -7,7 +7,7 @@
   import Details from "./Details.svelte";
   import Failure from "./Failure.svelte";
   import Icon from "./Icon.svelte";
-  import LazyGrid, { gridIsHere } from "./LazyGrid.svelte";
+  import LazyGrid from "./LazyGrid.svelte";
   import Pager from "./Pager.svelte";
   import ResultActions from "./ResultActions.svelte";
   import Review from "./Review.svelte";
@@ -25,6 +25,8 @@
   keepFocus(() => box, () => tab);
 
   const tool = $derived(tab.shown?.grid);
+  /** While the rows are read again, and after that has failed, there is nothing that could be changed. */
+  const none = $derived(!tool || table.isEmpty);
 
   /** Where the focus was when "Edit data" began to wait. */
   let before: Element | null = null;
@@ -68,9 +70,9 @@
         />
       </form>
       {#if table.editable}
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
+        <button class="quiet edits" disabled={!tool} onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
+        <button class="quiet edits" disabled={none} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
+        <button class="quiet edits" disabled={none} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
         {#if table.count}
           <button onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
@@ -122,6 +124,9 @@
   form { flex: 1; min-width: 160px; }
   .bar > button { flex: none; padding: 0 10px; }
   .bar > button :global(svg) { width: 14px; }
+  /* Reading the rows again is mostly too short to show that these cannot be used. */
+  .edits:disabled { animation: late 0.3s step-end; }
+  @keyframes late { from { opacity: 1; } }
   input { font: 12px var(--mono) !important; }
   .rows { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100%; min-width: 0; }
   .reason { font-size: 12px; }
