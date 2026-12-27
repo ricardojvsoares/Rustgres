@@ -5,7 +5,7 @@ import { copyLater } from "./clipboard";
 /** What the clipboard holds. */
 let held = "";
 let page: EventTarget;
-/** How many times the page listens to something. */
+/** How many copies wait for the window to be left. */
 let listening = 0;
 
 /** A text that arrives when the test says so. */
@@ -31,8 +31,8 @@ beforeEach(() => {
   held = "before";
   page = new EventTarget();
   listening = 0;
-  vi.stubGlobal("addEventListener", (...of: Parameters<EventTarget["addEventListener"]>) => (listening++, page.addEventListener(...of)));
-  vi.stubGlobal("removeEventListener", (...of: Parameters<EventTarget["removeEventListener"]>) => (listening--, page.removeEventListener(...of)));
+  vi.stubGlobal("addEventListener", (...of: Parameters<EventTarget["addEventListener"]>) => (of[0] === "blur" && listening++, page.addEventListener(...of)));
+  vi.stubGlobal("removeEventListener", (...of: Parameters<EventTarget["removeEventListener"]>) => (of[0] === "blur" && listening--, page.removeEventListener(...of)));
   vi.stubGlobal("getSelection", () => "");
   vi.stubGlobal("navigator", { clipboard });
   vi.stubGlobal("ClipboardItem", class { constructor(readonly data: unknown) {} });
@@ -80,7 +80,7 @@ both("the newest copy counts, whichever text arrives first", async () => {
   const [old, young] = [late(), late()];
   const copies = [copyLater(old.text), copyLater(young.text)];
   young.arrive("young");
-  expect(await copies[1]).toBe(true);
+  expect(await copies[1]).toBeTruthy();
   old.arrive("old");
   expect(await copies[0]).toBe(false);
   expect(held).toBe("young");
@@ -157,7 +157,7 @@ both("a copy that waits ends when the user leaves the window", async () => {
   page.dispatchEvent(new Event("blur"));
   await copyLater(Promise.resolve("again"));
   expect(held).toBe("again");
-  // Nothing listens for longer than a copy waits.
+  // Leaving the window later is no matter of a copy that has ended.
   expect(listening).toBe(0);
 });
 

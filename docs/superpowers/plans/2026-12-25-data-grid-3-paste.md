@@ -212,8 +212,8 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 7: reading the text
 
-- [ ] `paste.test.ts`: the rules above, the texts that Excel, LibreOffice and Google Sheets give, `fromTsv(toTsv(cells))` for many odd cells, and 4 MB of quotes that are never closed in less than a second. Commit.
-- [ ] `copy.ts` remembers, `copyText` says whether the clipboard took the text. A test for each line of the table of our own copy. Commit.
+- [x] `tsv.test.ts`: the rules above, the texts that Excel, LibreOffice and Google Sheets give, `fromTsv(toTsv(cells))` for many odd cells, and 4 MB of quotes that are never closed in less than a second. Commit.
+- [x] `copy.ts` remembers the cells once the clipboard has taken the text. A test for each line of the table of our own copy. Commit.
 
 ## Task 8: pasting
 

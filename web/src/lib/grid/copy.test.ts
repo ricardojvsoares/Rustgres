@@ -14,8 +14,9 @@ vi.mock("../preferences.svelte", () => ({ preferences: {} }));
 vi.mock("./clipboard", () => ({
   copyLater: async (text: Promise<string>) => {
     copied.push(await text);
-    return true;
+    return () => true;
   },
+  remember: () => {},
 }));
 
 let copied: string[];

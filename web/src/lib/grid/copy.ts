@@ -1,7 +1,7 @@
 import { app } from "../app.svelte";
 import { api, wordless, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
-import { copyLater } from "./clipboard";
+import { copyLater, remember } from "./clipboard";
 import { isPlainDate } from "./dates";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
@@ -29,10 +29,13 @@ export async function copy(grid: GridState, how: How = {}) {
   const { left, right } = selected(grid, how);
   // Postgres computes the values of generated columns again, but not these.
   const without = how.as === "insert" ? result.columns.slice(left, right + 1).find(({ fill }) => fill === "identity") : undefined;
-  const text = collect(grid, how, stop.signal).catch((e) => {
+  const made = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  if (!(await copyLater(grid.of.tab.waitFor(text, (why) => stop.abort(why))))) return;
+  const isNewest = await copyLater(grid.of.tab.waitFor(made, (why) => stop.abort(why)).then(({ text }) => text));
+  if (!isNewest) return;
+  const { text, cells } = await made;
+  if (cells) remember(isNewest, text, cells);
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
 }
 
@@ -42,7 +45,7 @@ function selected({ of, selection }: GridState, { rows }: How) {
   return rows ? { ...range, left: 0, right: of.result.columns.length - 1 } : range;
 }
 
-async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<string> {
+async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<{ text: string; cells?: (string | null)[][] }> {
   const { of, cells } = grid;
   const { as, headers } = how;
   const { result, table } = of;
@@ -54,7 +57,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   if (!result.columns.length) throw new Error("There are no columns to copy.");
   if (!cells.total) {
     if (!as || as === "insert") throw new Error("There are no rows to copy.");
-    return encode(as, result.columns, [], signal);
+    return { text: await encode(as, result.columns, [], signal) };
   }
   const { top, bottom, left, right } = selected(grid, how);
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
@@ -85,12 +88,13 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
     const given = rows.map((row, i) => row.map((value, j) => (open(i, j) ? { default: true } : value)));
     const { schema, name } = table!.object;
-    return encode(as, columns, given, signal, { table: { schema, name }, styles: result.styles });
+    return { text: await encode(as, columns, given, signal, { table: { schema, name }, styles: result.styles }) };
   }
-  if (as) return encode(as, columns, rows, signal);
+  if (as) return { text: await encode(as, columns, rows, signal) };
   // A single value mostly goes to other programs, which want it without quotes.
-  if (rows.length === 1 && columns.length === 1 && !headers) return rows[0]![0] ?? "";
-  return toTsv(headers ? [columns.map(({ name }) => name), ...rows] : rows);
+  if (rows.length === 1 && columns.length === 1 && !headers) return { text: rows[0]![0] ?? "", cells: rows };
+  const all = headers ? [columns.map(({ name }) => name), ...rows] : rows;
+  return { text: toTsv(all), cells: all };
 }
 
 /** Asks for something that is all here or nothing. Behind some proxies, an answer can end early without an error. */

@@ -4,15 +4,18 @@ let newest = {};
 /** Counts something as the newest copy that this module did not make. */
 export const copiedElsewhere = () => void (newest = {});
 
-/** Does the work of a copy, which can ask whether it is still the newest one. Returns false when a newer one took its place. */
-export async function asNewest(work: (isNewest: () => boolean) => Promise<void>): Promise<boolean> {
+/**
+ * Does the work of a copy, which can ask whether it is still the newest one. Returns that question, which goes on
+ * telling it, or false when a newer one took its place.
+ */
+export async function asNewest(work: (isNewest: () => boolean) => Promise<void>): Promise<false | (() => boolean)> {
   const before = newest;
   const mine = {};
   newest = mine;
   const isNewest = () => newest === mine;
   try {
     await work(isNewest);
-    return true;
+    return isNewest;
   } catch (e) {
     // What the newer copy says is what counts.
     if (!isNewest()) return false;
@@ -34,6 +37,8 @@ export async function write(text: string) {
     event.clipboardData!.setData("text/plain", text);
     // Then the browser, and the SQL editor when it has the focus, leave that text there.
     event.preventDefault();
+    // It is no copy of the user, which would count as a newer one.
+    event.stopPropagation();
     given = true;
   };
   // This tells the browser that there is something to copy, also when nothing is selected.
