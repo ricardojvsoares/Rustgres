@@ -64,6 +64,43 @@ for (const [name, act, kinds] of [
   });
 }
 
+for (const [name, act] of [["Delete row", () => editing.deleteRows()], ["Set NULL", () => editing.setNull()]] as const) {
+  test(`"${name}" that waited for rows changes nothing while a cell is edited`, async () => {
+    const late = act();
+    editing.open = { value: "x" };
+    arrive();
+    await expect(late).rejects.toThrow("Nothing was changed, because a cell is being edited.");
+    expect(table.count).toBe(0);
+  });
+}
+
+test("a cell is not opened when its value arrives after the rows have moved", async () => {
+  const { result, tab } = of;
+  let answer = (_: Response) => {};
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => (answer = resolve)));
+  const opening = async (meanwhile: () => void) => {
+    result.finish([["1", "x", "7"], ["2", { short: "y", bytes: 5000 }, "8"]], "all", 2, 1, true);
+    result.resultId = 1;
+    selection.move(cells.lead + 1, 1, false);
+    const done = editing.edit();
+    await new Promise((resolve) => setTimeout(resolve));
+    meanwhile();
+    answer(Response.json({ value: "long" }));
+    await done;
+    const { open } = editing;
+    editing.open = null;
+    return open;
+  };
+  expect(await opening(() => {})).toEqual({ value: "long" });
+  // Another row is then where the cursor is.
+  expect(await opening(() => table.add())).toBeNull();
+  expect(await opening(() => table.remove(result, cells.lead + 1, cells.lead + 1))).toBeNull();
+  table.undo(result, cells.lead + 1, 1);
+  expect(await opening(() => {})).toEqual({ value: "long" });
+  expect(await opening(() => (tab.shown = undefined))).toBeNull();
+  vi.unstubAllGlobals();
+});
+
 test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are written at once", (rows, columns) => {
   const { result } = of;
   const names = Array.from({ length: columns }, (_, i) => `c${i}`);

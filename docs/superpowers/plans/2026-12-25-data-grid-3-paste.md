@@ -128,9 +128,9 @@ export function replace(staged: Staged, patch: Patch): Staged;   // the only pla
 export function written(before: RowChange | undefined, row: StoredRow, values: Values): RowChange | undefined;
 ```
 
-- Every change goes through `Table.change(patch)`: a typed value, "Set NULL", a new row, a deletion, undo and a paste. It copies once and draws once.
+- Every change goes through `Table.stage(patch)`: a typed value, "Set NULL", a new row, a deletion, undo and a paste. It copies once and draws once.
 - `Staged` and what it holds are never changed in place.
-- **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. A paste follows the same rule.
+- **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. It does nothing under an open review either, since step 3a. A paste follows the same rules. A long value that is read to be edited does not open its cell once the rows have moved.
 - **Undo can build on it.** The patch that takes an action back is what `staged` holds for the same keys before `replace`, and the old `inserts`. Applying that gives the patch for redo in the same way. It holds references, not copies. Step 3 does not build it, because nothing would use it yet.
 
 ## Decisions: applying
@@ -204,9 +204,10 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 6: staging as one operation
 
-- [ ] `staging.test.ts` first: a value equal to the stored one, over a deletion, new rows, a patch with nothing in it, the old `Staged` stays as it was, and a patch made from the state before brings that state back.
-- [ ] 100,000 cells take less than a second in the test, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
+- [x] `staging.test.ts` first: a value equal to the stored one, over a deletion, new rows, a patch with nothing in it, the old `Staged` stays as it was, and a patch made from the state before brings that state back.
+- [x] 100,000 cells take less than two seconds in the test, also on a slow computer, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
 
+- [x] `editing.test.ts`: "Delete row" and "Set NULL" while a cell is opened, and a long value that arrives after the rows have moved. This needs no browser, because `GridState` and `Table` work in Node.
 - [ ] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
 
 ## Task 7: reading the text

@@ -35,8 +35,12 @@ export class Editing {
       this.open = { value: null, typed };
       return;
     }
+    const { result, table } = this.of;
+    const { lead } = this.cells;
     const { value, incomplete } = await this.cells.full(row, column);
     const { cursor } = this.selection;
+    // Meanwhile the cursor may be on another row, although it did not move, or on one that is to be deleted.
+    if (this.cells.lead !== lead || this.of.tab.shown !== result || table!.state(result, row) === "removed") return;
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
     else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
     else if (cursor.row === row && cursor.column === column) this.open = { value };
@@ -63,6 +67,8 @@ export class Editing {
       return;
     }
     await this.cells.load(top, bottom, "Nothing was changed");
+    // The text that is typed there is staged by its place, which must not move.
+    if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
     // It would not show the change, which would be lost when the others are applied.
     if (this.of.table!.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
     return { top, bottom, left, right };
