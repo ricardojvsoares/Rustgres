@@ -108,7 +108,7 @@ All are checked before anything is staged, in this order, and each message gives
 
 The request for a review is measured in bytes before it is sent, because a server that refuses a body that is too large often breaks the connection, and the browser then cannot say why. Beyond 16 MB the changes stay and the message gives both sizes.
 
-**`apply` no longer sends the statements back.** Today its request holds the changes and all of their SQL, so changes that could be reviewed can be too large to apply. The preview returns a SHA-256 of the statements with them, and `apply` sends that. Each statement goes in with its length, so that two different lists never give the same input. The server writes the statements again and compares, as today. `sha2` is there already.
+**`apply` no longer sends the statements back.** Today its request holds the changes and all of their SQL, so changes that could be reviewed can be too large to apply. The preview returns a SHA-256 of the statements with them, and `apply` sends that. Its request is larger by the digest, so the server lets it have a little more than the preview. Each statement goes in with its length, so that two different lists never give the same input. The server writes the statements again and compares, as today. `sha2` is there already.
 
 ## Decisions: staging
 
@@ -138,24 +138,26 @@ export function written(before: RowChange | undefined, row: StoredRow, values: V
 ```rust
 pub enum ApplyFail {
     Conflict { index: usize },
-    /// Nothing was applied. No index when `COMMIT` itself was refused.
+    /// Nothing was applied. `index` only when Postgres refused that statement: not for `BEGIN`,
+    /// `COMMIT`, a stop or a lost connection, which are nobody's fault.
     Error { index: Option<usize>, error: Box<PgFail> },
     /// The connection was lost during `COMMIT`.
     Unknown { error: Box<PgFail> },
 }
 ```
 
-- **This starts when the export branch and step 2 of the SSH tunnels are in `main`,** because both change `session.rs`. From then on there is one way to stop: the next statement of a tab waits until a request to stop is finished. What follows must fit that, and is read again before task 2.
+- **`fix/late-stop` changes how a session sends statements,** so that a late request to stop cannot reach the next one. It is written at the same time. `apply` uses `stop_when` and `roll_back` as they are, and nothing else in `session.rs` is touched. After that branch, `apply` has to send through `client()` and wait for `ready()` first. The compiler asks for the former, and the branch does the latter already.
 - **"Stop" uses the route that stops queries.** `apply` runs inside `stop_when`, and looks for the stop before each statement and before `COMMIT`. Today a stop that comes between two statements is lost, also when the tab is closed: the rest is then applied. After a stop everything is rolled back, the review stays, and it says "Stopped. Nothing was applied."
 - **A stop during `COMMIT`** ends it only while Postgres still checks deferred constraints. If Postgres has saved, the changes are applied and the page says so. The answer to `COMMIT` counts, never the wish to stop.
 - **The connection is lost before `COMMIT`:** Postgres rolls back, so this stays an ordinary failure.
-- **Lost during `COMMIT`:** `Unknown`. "The connection was lost while Postgres was saving, so the changes may be in the table or not." The changes stay staged. "Reload rows" is then the main button, and asks before it drops them. When only new rows are staged, it adds: "Look into the table before you apply again. Otherwise the new rows could be there twice." With any changed or deleted row, applying again is safe: the version of that row differs, and nothing is applied.
-- **Rustgres itself does not answer,** or a proxy gives up after a minute while the server goes on: this is unknown as well. The rule of imports for this, `isLost`, moves to `api.ts`.
+- **Lost during `COMMIT`:** `Unknown`. "The connection was lost while Postgres was saving, so the changes may be in the table or not." The changes stay staged. "Reload rows" is then the main button and has the focus, so that `Enter` does not apply twice, and it asks before it drops them. "Back to rows" and another review must not hide this, so the bar that an import uses says it above the rows too, until they are read again. When only new rows are staged, it adds: "Look into the table before you apply again. Otherwise the new rows could be there twice." With any changed or deleted row of that attempt, applying again is safe: the version of that row differs, and nothing is applied. When the user has taken those back meanwhile, it is not, so the message looks at what is staged now.
+- **Rustgres itself does not answer,** or a proxy gives up after a minute while the server goes on: this is unknown as well. The rule of imports for this, `isLost`, moves to `api.ts`. What Rustgres itself says is certain, also when it speaks of a mistake of its own. Only a crash of `apply` is not, so the route calls that unknown.
 - **A refused `COMMIT` marks no statement.** Today the last one is marked, although a deferred constraint may concern any of them.
-- **While applying,** the status bar says "Applying…" with "Stop", and `Esc` stops. "Back to rows" is disabled, because what is changed there meanwhile would be dropped without a word when the rows are read again. Closing the tab, reading again and logging out ask first, and say that applying is stopped.
+- **While applying,** the status bar says "Applying…" with "Stop", and `Esc` stops. "Back to rows" is disabled, because what is changed there meanwhile would be dropped without a word when the rows are read again. Closing the tab, reading again and logging out ask first, and say that applying is stopped. So does deleting the connection. The page then waits for the end before it goes on: a session that is closed before `apply` has reached it would be opened anew, and everything applied. If the changes were saved in spite of that, or nobody knows, a message says so, because the review is gone.
+- **A stop that comes too late** is said as well: "The changes were applied before they could be stopped."
 - **"Reconnect" in a review** today reads the rows again and drops every change without asking. It is not offered there: "Apply" connects again by itself.
 
-- **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again.
+- **The focus after a failure.** Today "Apply" is disabled while it waits and loses the focus, and after a failure nothing has it. It goes back to "Apply", unless the user went on elsewhere. A key that is still held does not press it again. It must not press "Apply" either when it was "Review" that it opened: today holding `Enter` there could apply what nobody has read. This is not seen yet, so the test comes first.
 
 **The review in parts.** 200 statements at a time, with "Previous" and "Next", and "201 to 400 of 10,000". The heading counts deleted, changed and new rows. The part with the failed statement opens by itself. A statement of more than 20,000 characters shows its start and a button for the rest. Everything can still be read before it is applied.
 
@@ -163,7 +165,7 @@ pub enum ApplyFail {
 
 - "Add row", "Delete row" and "Set NULL" are disabled while the page has no grid for them: while a table is read again and after a filter that failed. The palette does this already.
 - "Delete row" and "Set NULL" also do nothing in a table without rows. They are disabled there, in the palette too.
-- Reading again is mostly over at once. The buttons turn grey only after 0.3 s, so they do not flicker with each sort.
+- Reading again is mostly over at once. The buttons are disabled from the start, but turn grey only after 0.3 s, so they do not flicker with each sort.
 
 ## Decisions: old faults
 
@@ -178,12 +180,12 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 1: `fix/grid-focus`
 
-- [ ] End-to-end for each of the four, first seen failing, then the fix. `Ctrl+C` works at once afterwards. A click into the filter keeps what was typed in the cell. One commit for each.
+- [x] End-to-end for each of the four, first seen failing, then the fix. `Ctrl+C` works at once afterwards. A click into the filter keeps what was typed in the cell. One commit for each.
 
 ## Task 2: apply can be stopped
 
 - [ ] `server/tests/edit.rs`, on 15 and 19: a stop while a statement waits for a lock, between two statements, during a deferred constraint, and after `COMMIT`. A tab that is closed while applying. Nothing is written, no transaction is left open, and the session can be used.
-- [ ] A connection that ends before `COMMIT` is an ordinary failure. One that ends during `COMMIT` is unknown, once with the rows saved and once without. For this the stand-in server of `cancel.rs` learns to drop the answer to `COMMIT`. Then `Session::apply`, and the route. Commit.
+- [ ] A connection that ends before `COMMIT` is an ordinary failure. One that ends during `COMMIT` is unknown, once with the rows saved and once without. For this `tests/apply.rs` has a stand-in server of its own, which can lose a request to stop and cut the connection at `COMMIT`. That of `cancel.rs` belongs to `fix/late-stop` for now. Then `Session::apply`, and the route. Commit.
 
 ## Task 3: applying in the page
 
