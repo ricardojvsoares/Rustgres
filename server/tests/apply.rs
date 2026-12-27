@@ -98,7 +98,7 @@ async fn pass(
                 }
                 to.write_all(part).await?;
                 if cut == Some(Cut::Answer) {
-                    to.read(&mut answered).await?;
+                    let _lost = to.read(&mut answered).await?;
                     return Ok(());
                 }
             }
