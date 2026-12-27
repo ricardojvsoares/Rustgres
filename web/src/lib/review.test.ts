@@ -33,7 +33,7 @@ beforeEach(() => {
     return sql ? Response.json({ sql, digest: sql.join() }) : new Response("", { status: 502 });
   });
   table.add();
-  table.set(result(), 0, 0, "1", undefined);
+  table.set(result(), 0, 0, "1");
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -52,14 +52,14 @@ test("a review opens when the changes are still the same", async () => {
 
   table.review = null;
   await meanwhile(() => {
-    table.set(result(), 0, 0, "2", undefined);
-    table.set(result(), 0, 0, "1", undefined);
+    table.set(result(), 0, 0, "2");
+    table.set(result(), 0, 0, "1");
   });
   expect([table.review, app.notice]).toEqual([["insert 1"], null]);
 });
 
 test("a review does not open without what was edited meanwhile", async () => {
-  await meanwhile(() => table.set(result(), 0, 1, "more", undefined));
+  await meanwhile(() => table.set(result(), 0, 1, "more"));
   expect([table.review, app.notice]).toEqual([null, EDITED]);
 });
 

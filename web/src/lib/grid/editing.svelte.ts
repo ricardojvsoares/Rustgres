@@ -47,7 +47,7 @@ export class Editing {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
     this.open = null;
-    if (value !== undefined) this.of.table!.set(this.of.result, row, column, value, cells.stored(row, column));
+    if (value !== undefined) this.of.table!.set(this.of.result, row, column, value);
     if (to === "down" && row + 1 < cells.total && row >= cells.lead) selection.move(row + 1, column, false);
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
