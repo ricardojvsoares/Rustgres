@@ -1,6 +1,7 @@
 import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
+import { Farewell } from "./farewell";
 import { newId } from "./ids";
 import { PATIENCE, Tab, type View } from "./tab.svelte";
 
@@ -22,6 +23,8 @@ class Tabs {
   /** The active tab of each connection. */
   private chosen = $state<Record<string, string>>({});
   private closed = $state<Tab[]>([]);
+  /** Tabs that are gone, and whose changes have not been stopped yet. */
+  private readonly parting = new Set<Tab>();
 
   /** The selected connection's tabs. */
   get visible(): Tab[] {
@@ -132,6 +135,7 @@ class Tabs {
   }
 
   async close(tab: Tab) {
+    const farewell = new Farewell([tab]);
     if (tab.table && !(await tab.table.mayDiscard("Closing the tab"))) return;
     if (tab.importing && !(await tab.importing.mayLeave("Closing the tab"))) return;
     if (tab.running || tab.exporting || tab.tx !== "auto") {
@@ -155,9 +159,12 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
-    await this.drop([tab]);
+    await this.drop([tab], farewell);
     await tab.stopSaving();
-    await api("DELETE", `/tabs/${tab.id}`);
+    const forget = () => api("DELETE", `/tabs/${tab.id}`);
+    // Nobody could stop its changes any more once the server has forgotten it.
+    if (tab.table?.applying) report(tab.table.ended.then(forget));
+    else await forget();
   }
 
   reopen() {
@@ -165,24 +172,22 @@ class Tabs {
     if (tab) this.add(new Tab({ id: newId(), connectionId: tab.connectionId, title: tab.title, sql: tab.sql, revision: 0 }));
   }
 
-  /** Ends what goes on in tabs that nobody can see any more. */
-  private async drop(gone: Tab[]) {
+  /** Ends what goes on in tabs that nobody can see any more, and says how that went. */
+  private async drop(gone: Tab[], farewell: Farewell) {
+    for (const tab of gone) {
+      if (!tab.table?.applying) continue;
+      this.parting.add(tab);
+      void tab.table.ended.then(() => this.parting.delete(tab));
+    }
     await Promise.all(gone.map((tab) => tab.leave()));
-    this.tellOpen(gone);
-  }
-
-  /** Says for which tables nobody knows whether the changes were saved. Their review, which would say so, is gone. */
-  private tellOpen(gone: Tab[]) {
-    const names = gone.flatMap(({ table }) => (table?.isOpen ? [table.object.name] : []));
-    if (!names.length) return;
-    const them = names.length === 1 ? "table" : "tables";
-    app.notice = `Nobody knows whether the changes to ${names.join(" and ")} were applied. Look into the ${them}.`;
+    farewell.tell();
+    for (const { table } of gone) if (table?.applying) void table.ended.then(() => farewell.tell());
   }
 
   /** Drops the tabs of a deleted connection. */
-  forget(connectionId: string) {
+  forget(connectionId: string, farewell: Farewell) {
     const gone = this.list.filter((tab) => tab.connectionId === connectionId);
-    void this.drop(gone);
+    void this.drop(gone, farewell);
     for (const tab of gone) {
       void tab.stopSaving();
       void tab.importing?.leave();
@@ -193,6 +198,7 @@ class Tabs {
 
   /** Asks about what would be lost, and logs out. When that fails, everything is still there. */
   async leave(logOut: () => Promise<void>) {
+    const farewell = new Farewell(this.list);
     for (const tab of this.list) {
       if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return;
       if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return;
@@ -200,9 +206,20 @@ class Tabs {
     const still = new Error("You are still logged in, because Rustgres does not answer. Try again.");
     // First, because this can fail, and nothing should have been stopped then.
     if (!(await patiently(Promise.all(this.list.map((tab) => tab.save()))))) throw still;
-    await patiently(Promise.all(this.list.flatMap((tab) => [tab.importing?.leave(), tab.stopApplying()])));
-    if (!(await patiently(logOut()))) throw still;
-    this.tellOpen(this.list);
+    farewell.watch();
+    await patiently(Promise.all(this.list.flatMap((tab) => [tab.importing?.stop(), tab.stopApplying()])));
+    // Nobody may stop them any more after the logout.
+    for (const { table } of [...this.list, ...this.parting]) if (table?.applying) table.giveUp();
+    try {
+      if (!(await patiently(logOut()))) throw still;
+    } catch (e) {
+      throw farewell.with(e);
+    }
+    for (const tab of this.list) {
+      tab.end();
+      tab.importing?.end();
+    }
+    farewell.tell();
     this.list = [];
     this.closed = [];
   }

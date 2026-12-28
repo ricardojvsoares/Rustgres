@@ -8,10 +8,13 @@ import type { Table } from "./table.svelte";
 vi.hoisted(() => Object.assign(globalThis, { addEventListener() {}, localStorage: { getItem: () => null, setItem() {} } }));
 vi.mock("./layout.svelte", () => ({ layout: { results: true }, setLayout() {} }));
 vi.mock("./history.svelte", () => ({ history: { changed() {} } }));
+vi.mock("./acts", () => ({ nextAct: () => act.signal }));
 vi.mock("./app.svelte", () => ({ app: { notice: null, connectionId: null }, ask: vi.fn(async () => true), report: vi.fn() }));
 
 const EDITED = "The review was not opened, because more was edited meanwhile. Choose Review again when you are done.";
 
+/** The next thing that the user does. */
+let act = new AbortController();
 /** The previews that wait for their answer, oldest first. */
 let waiting: ((sql: string[] | null) => void)[];
 let tab: Tab;
@@ -22,6 +25,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve));
 
 beforeEach(() => {
   waiting = [];
+  act = new AbortController();
   app.notice = null;
   const object = { oid: 1, kind: "table", schema: "public", name: "t" } as Tab["object"];
   tab = new Tab({ id: "t", connectionId: "c", title: "t", sql: "", revision: 0, object });
@@ -30,7 +34,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", async (url: string) => {
     if (!url.endsWith("/edits/preview")) return new Response("");
     const sql = await new Promise<string[] | null>((answer) => waiting.push(answer));
-    return sql ? Response.json({ sql, digest: sql.join() }) : new Response("", { status: 502 });
+    return sql ? Response.json({ sql, digest: sql.join(), place: "the database shop" }) : new Response("", { status: 502 });
   });
   table.add();
   table.set(result(), 0, 0, "1", undefined);
@@ -124,4 +128,24 @@ test("a review that comes too late leaves the last failure as it is", async () =
     table.failed = failed;
   });
   expect(table.failed).toEqual(failed);
+});
+
+test("a review takes no key that was meant for something else", async () => {
+  await meanwhile(() => {});
+  expect([table.late, table.place]).toEqual([false, "the database shop"]);
+  table.review = null;
+  await meanwhile(() => act.abort());
+  expect([table.review, table.late]).toEqual([["insert 1"], true]);
+});
+
+test("a review does not take away a field that is typed in", async () => {
+  table.isTyping = () => true;
+  // The focus went back there from the command that opened the review.
+  await meanwhile(() => {});
+  expect(table.review).toEqual(["insert 1"]);
+  table.review = null;
+  await meanwhile(() => act.abort());
+  expect([table.review, app.notice]).toEqual([
+    null, "The review was not opened, because you are typing in a field that it would replace. Choose Review again when you are done.",
+  ]);
 });

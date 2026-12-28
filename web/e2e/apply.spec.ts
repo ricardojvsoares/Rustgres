@@ -713,3 +713,107 @@ test("a review of rows that were read again does not open", async ({ workspace: 
   await expect(review(page)).toHaveCount(0);
   await expect(alert(page)).toHaveCount(0);
 });
+
+/** Each statement then takes a minute, also one that adds a row. */
+const SLOW_ROWS = SLOW.replace("before update", "before insert or update");
+const NOBODY = "Nobody knows whether the changes to people were applied. Look into the table.";
+
+/** Begins to apply a new row with a request that takes 7 seconds to arrive, and finds no session then. */
+async function arrivingLate(page: Page, backend: Backend) {
+  await open(page, backend, PEOPLE + SLOW_ROWS);
+  await addRow(page, "9");
+  await reviewButton(page).click();
+  const end = { arrived: false, forgotten: 0 };
+  page.on("request", (request) => void (request.method() === "DELETE" && /tabs\/[^/]+$/.test(request.url()) && end.forgotten++));
+  await page.route(APPLY, async (route) => {
+    const tab = route.request().url().split("/").at(-3)!;
+    expect((await backend.api.delete(`/api/tabs/${tab}`)).ok()).toBe(true);
+    await new Promise((done) => setTimeout(done, 7_000));
+    end.arrived = true;
+    // The page may have given it up by now.
+    await route.continue().catch(() => {});
+  });
+  await apply(page).click();
+  return end;
+}
+const working = (backend: Backend) =>
+  backend.sql("select count(*) from pg_stat_activity where datname = current_database() and query like 'INSERT%' and state = 'active'");
+
+test("changes that arrive after their tab was closed are stopped", async ({ workspace: page, backend }) => {
+  test.setTimeout(40_000);
+  const end = await arrivingLate(page, backend);
+  await page.keyboard.press("Alt+w");
+  await button(page, "Stop and discard").click();
+  await expect(alert(page)).toContainText(NOBODY, { timeout: 7_000 });
+  expect(end).toEqual({ arrived: false, forgotten: 0 });
+  await expect(alert(page)).toContainText("The changes to people were not applied.", { timeout: 15_000 });
+  await expect(alert(page)).not.toContainText("Nobody knows");
+  await expect.poll(() => end).toEqual({ arrived: true, forgotten: 1 });
+  expect(await working(backend)).toEqual([["0"]]);
+  expect(await names(backend)).toEqual(UNCHANGED);
+});
+
+test("changes that are still on their way when the user logs out do not arrive", async ({ workspace: page, backend }) => {
+  test.setTimeout(40_000);
+  const end = await arrivingLate(page, backend);
+  const given = page.waitForEvent("requestfailed", (request) => request.url().endsWith("/apply"));
+  await command(page, "Log out");
+  await button(page, "Stop and discard").click();
+  await given;
+  await expect(page.getByLabel("Password")).toBeVisible();
+  await expect(alert(page).filter({ hasText: NOBODY })).toBeVisible();
+  await expect.poll(() => end.arrived, { timeout: 10_000 }).toBe(true);
+  await page.waitForTimeout(1_000);
+  expect(await working(backend)).toEqual([["0"]]);
+  expect(await names(backend)).toEqual(UNCHANGED);
+});
+
+test("a review that arrives late does not take away the filter, or the Enter that was meant for it", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  const release = await holdPreview(page);
+  let applies = 0;
+  page.on("request", (request) => void (request.url().endsWith("/apply") && applies++));
+  await reviewButton(page).click();
+  const filter = page.getByLabel("Filter rows");
+  await filter.click();
+  await page.keyboard.type("id > 1");
+  release();
+  await expect(alert(page)).toContainText("The review was not opened, because you are typing in a field that it would replace.");
+  await expect(filter).toBeFocused();
+  await page.keyboard.type(" and id < 4");
+  await page.keyboard.press("Enter");
+  await expect(dialog(page)).toContainText("Discard 1 change?");
+  await expect(filter).toHaveValue("id > 1 and id < 4");
+  expect(applies).toBe(0);
+});
+
+test("a review that arrives late does not take a key for Apply", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  const release = await holdPreview(page);
+  let applies = 0;
+  page.on("request", (request) => void (request.url().endsWith("/apply") && applies++));
+  await reviewButton(page).click();
+  await cell(page, "name 4").click();
+  release();
+  await expect(review(page).getByRole("group", { name: "SQL to run" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(apply(page)).toHaveText("Apply");
+  expect(applies).toBe(0);
+});
+
+test("a review from the commands opens although the filter had the focus", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await page.getByLabel("Filter rows").click();
+  await command(page, "Review changes");
+  await expect(apply(page)).toBeFocused();
+});
+
+test("the review names the database and the connection", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await change(page, "name 2", "new");
+  await reviewButton(page).click();
+  await expect(review(page)).toContainText(new RegExp(`This is the database ${backend.database} on \\S+:\\d+ as the user postgres, the connection shop\\.`));
+});

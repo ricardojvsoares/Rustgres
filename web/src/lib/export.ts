@@ -1,3 +1,4 @@
+import { nextAct } from "./acts";
 import { api, ApiFail, errorText, request, wordless } from "./api";
 import { app, ask } from "./app.svelte";
 import { load } from "./load";
@@ -182,14 +183,6 @@ export function incomplete(result: Result): { text: string; rows: number; again:
     texts.push(`${values} loaded only in part, and would be cut off in the file.`);
   }
   return texts.length ? { text: texts.join(" "), rows, again: end !== "discarded" } : null;
-}
-
-/** Aborted as soon as the user presses a key or clicks. A key that is still held is not a new one. */
-function nextAct(): AbortSignal {
-  const act = new AbortController();
-  const went = (event: Event) => (event as KeyboardEvent).repeat || act.abort();
-  for (const type of ["keydown", "pointerdown"]) addEventListener(type, went, { capture: true, signal: act.signal });
-  return act.signal;
 }
 
 /** Adds to a message that is still there, because that can be about another file. */

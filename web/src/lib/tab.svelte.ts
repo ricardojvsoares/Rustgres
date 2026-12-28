@@ -46,6 +46,10 @@ export interface Importing {
   mayLeave(action: string): Promise<boolean>;
   /** Undoes what is not saved. `closing` when the page goes away, which cannot wait for an answer. */
   leave(closing?: boolean): Promise<void>;
+  /** The part of leaving that the server is needed for. The screen can still be used afterwards. */
+  stop(): Promise<void>;
+  /** The other part. */
+  end(): void;
 }
 
 export interface Message {
@@ -78,6 +82,8 @@ export class Tab {
   private waiting = 0;
   /** Each ends something that waits only in the browser. */
   private readonly stops = new Set<(why: string) => void>();
+  /** Settles when changes that are to be stopped have ended, or after a while. */
+  private stopping?: Promise<void>;
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -434,10 +440,15 @@ export class Tab {
     } else if (onServer) await this.askToStop(() => this.running || this.waiting > 0);
   }
 
-  /** Asks the server to stop for as long as something goes on. A request that arrives before that has begun has no effect. */
-  private async askToStop(goesOn: () => boolean) {
+  /**
+   * Asks the server to stop for as long as something goes on. A request that arrives before that has begun has
+   * no effect. One that fails ends this, unless nobody would hear of it.
+   */
+  private async askToStop(goesOn: () => boolean, unheard = false) {
     while (goesOn()) {
-      await api("POST", `/tabs/${this.id}/cancel`);
+      await api("POST", `/tabs/${this.id}/cancel`).catch((e) => {
+        if (!unheard) throw e;
+      });
       for (let i = 0; i < 20 && goesOn(); i++) await soon();
     }
   }
@@ -452,26 +463,33 @@ export class Tab {
    * Without a session, the server would open a new one for changes that it has yet to apply, so they are waited for.
    */
   async leave() {
+    this.end();
+    await this.stopApplying();
+  }
+
+  /** Ends what waits only in the browser. */
+  end() {
     this.closed = true;
     this.stopExport?.();
     this.stopWaiting("the tab was closed");
     for (const result of this.results) result.pages.clear();
-    await this.stopApplying();
   }
 
-  /** Stops changes that are being applied, and waits for their end. It goes on without one when nobody answers. */
+  /**
+   * Stops changes that are being applied, and waits for their end, but not for long. After that it goes on asking:
+   * they may be on their way still, and would be applied once they arrive.
+   */
   async stopApplying() {
     const { table } = this;
     if (!table?.applying) return;
-    table.stop();
-    const end = performance.now() + PATIENCE;
-    const goesOn = () => table.applying && performance.now() < end;
-    const ask = async () => {
-      // A request to stop that fails says nothing about the changes.
-      while (goesOn()) await this.askToStop(goesOn).catch(soon);
-    };
-    void ask();
-    while (goesOn()) await soon();
+    if (!this.stopping) {
+      table.stop(false);
+      const late = new Promise<void>((done) => setTimeout(done, PATIENCE));
+      this.stopping = Promise.race([table.ended, late]);
+      void table.ended.then(() => (this.stopping = undefined));
+      void this.askToStop(() => table.applying, true);
+    }
+    await this.stopping;
   }
 
   /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */

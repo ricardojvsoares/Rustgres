@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import { app, report } from "../lib/app.svelte";
   import { ignoreHeldKey } from "../lib/dialog";
   import { resting } from "../lib/focus.svelte";
@@ -34,14 +34,18 @@
     ].filter(Boolean).join(" "),
   );
 
+  const connection = $derived(app.connections.find(({ id }) => id === table.connectionId)?.name);
+
   let list: HTMLElement;
   let apply: HTMLButtonElement;
   let reload = $state<HTMLButtonElement>();
 
-  // A key that is still held opened the review, and nobody has read it yet.
-  $effect(() => {
+  // A key that is still held opened the review, and nobody has read it yet. Neither does "Apply" get a key that
+  // was meant for something else, and where a key does no harm the page is not left without the focus.
+  onMount(() => {
     ignoreHeldKey();
-    apply.focus();
+    if (!table.late) apply.focus();
+    else if (document.activeElement === document.body) list.focus();
   });
 
   // Enter must not apply again what may be saved. Who went on elsewhere stays there. A question gives the
@@ -91,7 +95,7 @@
       <button bind:this={reload} class="primary" {...resting(table.applying, () => report(table.reload()))}><Icon name="refresh" />Reload rows</button>
     {/if}
   </header>
-  <p class="muted">These statements run in one transaction. If one fails, none of them takes effect.</p>
+  <p class="muted">These statements run in one transaction. If one fails, none of them takes effect. This is {table.place}, the connection {connection}.</p>
   {#if !table.applying}
     {#if table.failed}<Failure text={table.failed.message} error={table.failed.error?.pg} />{/if}
     {#if table.unsure}<Failure text={open} error={table.unsure.pg} />{/if}

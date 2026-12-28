@@ -31,6 +31,7 @@ const conflict = refused("row_conflict", "Nothing was applied. This row was chan
 /** An answer that never comes. */
 const never: Answer = () => new Promise(() => {});
 const MAYBE = "so the changes may be in the table or not";
+const cancelled = refused("postgres", "Stopped. Nothing was applied.", 422, { kind: "cancelled", message: "Stopped. Nothing was applied." });
 const NOBODY = "Nobody knows whether the changes to t were applied. Look into the table.";
 
 /** What the server says to the requests whose path ends like this. */
@@ -44,11 +45,12 @@ beforeEach(() => {
   app.notice = null;
   tabs.list = [];
   logOut = vi.fn(async () => {});
-  vi.stubGlobal("fetch", async (url: string, { method }: { method: string }) => {
+  vi.stubGlobal("fetch", async (url: string, { method, signal }: { method: string; signal?: AbortSignal }) => {
     const path = url.split("/").at(-1)!;
     sent.push(`${method} ${path}`);
     const answer = answers[method === "DELETE" ? "DELETE" : path];
-    if (answer) return answer();
+    const givenUp = new Promise<never>((_, fail) => signal?.addEventListener("abort", () => (sent.push("gave up"), fail(signal.reason))));
+    if (answer) return Promise.race([answer(), givenUp]);
     if (path === "preview") return Response.json({ sql: ["x"], digest: "d" });
     if (path === "table") return new Response(`${JSON.stringify({ type: "tx", state: "auto" })}\n`);
     return method === "PUT" ? Response.json({ revision: 1 }) : new Response(null, { status: 204 });
@@ -230,7 +232,7 @@ test("a request to stop that fails is sent again", async () => {
   let asked = 0;
   answers.cancel = () => {
     if (++asked === 1) return new Response("", { status: 502 });
-    answer(refused("postgres", "Stopped. Nothing was applied.", 422, { kind: "cancelled" }));
+    answer(cancelled);
     return new Response(null, { status: 204 });
   };
   await tabs.close(tab);
@@ -273,4 +275,207 @@ test("a server that does not answer keeps nobody for long", async () => {
   const before = sent.length;
   await vi.advanceTimersByTimeAsync(60_000);
   expect(sent.slice(before).filter((request) => request === "POST cancel")).toEqual([]);
+});
+
+/** How many of these requests were sent since there were `from`. */
+const since = (from: number, request: string) => sent.slice(from).filter((other) => other === request).length;
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const SAVED = "The changes to t were applied before they could be stopped.";
+
+for (const [end, answer, said] of [
+  ["stopped", cancelled, "The changes to t were not applied."],
+  ["saved", saved, SAVED],
+  ["lost", lost, NOBODY],
+] as const) {
+  test(`changes that take long to arrive are asked to stop until they end: ${end}`, async () => {
+    vi.useFakeTimers();
+    const { tab, answer: arrive } = await applying();
+    const closed = tabs.close(tab);
+    await pass(5_100);
+    // The user goes on.
+    await closed;
+    expect([tabs.list.includes(tab), app.notice]).toEqual([false, NOBODY]);
+    const before = sent.length;
+    await pass(10_000);
+    expect(since(before, "POST cancel")).toBeGreaterThan(40);
+    // Without its session, nobody could stop them once they are there.
+    expect(since(0, "DELETE t")).toBe(0);
+    arrive(answer);
+    await pass(1);
+    expect([app.notice, since(0, "DELETE t"), since(0, "POST table")]).toEqual([said, 1, 0]);
+    const after = sent.length;
+    await pass(10_000);
+    expect(since(after, "POST cancel")).toBe(0);
+  });
+}
+
+test("logging out gives up the request of changes that did not end, also of a tab that was closed", async () => {
+  vi.useFakeTimers();
+  const closed = await applying("a");
+  void tabs.close(closed.tab);
+  await pass(5_100);
+  app.notice = null;
+  const { table } = await applying("b");
+  const left = tabs.leave(async () => void sent.push("logout"));
+  await pass(5_100);
+  await left;
+  expect(sent.filter((what) => /^(gave|logout)/.test(what))).toEqual(["gave up", "gave up", "logout"]);
+  expect([closed.table.applying, table.applying]).toEqual([false, false]);
+  expect(app.notice).toBe("Nobody knows whether the changes to b were applied. Look into the table.");
+  const after = sent.length;
+  await pass(10_000);
+  expect(sent.slice(after).filter((request) => request !== "DELETE a")).toEqual([]);
+});
+
+test("after a logout that failed, the review says that the end is unknown", async () => {
+  vi.useFakeTimers();
+  const { tab, table } = await applying();
+  const left = tabs.leave(() => Promise.reject(new Error("no")));
+  const failed = expect(left).rejects.toThrow(/^no$/);
+  await pass(5_100);
+  await failed;
+  expect([table.unsure?.message, table.review, tab.closed, tabs.list.length]).toEqual([expect.stringContaining(MAYBE), ["x"], false, 1]);
+});
+
+test("a tab that was left by logging out asks for nothing any more", async () => {
+  const { tab, table, answer } = await applying();
+  // This answer comes although nobody waits for it.
+  table.giveUp = () => {};
+  vi.useFakeTimers();
+  const left = tabs.leave(logOut);
+  await pass(5_100);
+  await left;
+  const before = sent.length;
+  answer(saved);
+  await pass(100);
+  expect([tab.closed, since(before, "POST table")]).toEqual([true, 0]);
+});
+
+const drops: [string, () => Promise<void>][] = [
+  ["logging out", () => tabs.leave(logOut)],
+  ["deleting the connection", () => deleteConnection({ id: "c", name: "shop" } as never)],
+];
+for (const [how, drop] of drops) {
+  test(`all ends are told after ${how}`, async () => {
+    for (const [first, second, said] of [
+      [saved, lost, "The changes to a were applied before they could be stopped.\n\nNobody knows whether the changes to b were applied. Look into the table."],
+      [saved, saved, "The changes to a and b were applied before they could be stopped."],
+      [lost, cancelled, "Nobody knows whether the changes to a were applied. Look into the table."],
+      [cancelled, cancelled, null],
+    ] as const) {
+      const [a, b] = [await applying("a"), await applying("b")];
+      const dropped = drop();
+      a.answer(first);
+      await vi.waitFor(() => expect(a.table.applying).toBe(false));
+      b.answer(second);
+      await dropped;
+      await new Promise((done) => setTimeout(done, 20));
+      expect(app.notice).toBe(said);
+      app.notice = null;
+      tabs.list = [];
+    }
+  });
+
+  test(`changes that were saved behind the question are told after ${how}`, async () => {
+    const { ask } = await import("./app.svelte");
+    const { table, answer } = await applying();
+    vi.mocked(ask).mockImplementationOnce(async () => {
+      answer(saved);
+      await vi.waitFor(() => expect(table.applying).toBe(false));
+      return true;
+    });
+    await drop();
+    await vi.waitFor(() => expect(app.notice).toBe(SAVED));
+  });
+
+  test(`when ${how} fails, what was saved is told with it`, async () => {
+    const { answer } = await applying();
+    logOut = () => Promise.reject(new Error("no"));
+    answers.DELETE = refused("internal", "no", 500);
+    answers.cancel = () => (answer(saved), new Response(null, { status: 204 }));
+    await expect(drop()).rejects.toThrow(new Error(`no\n\n${SAVED}`));
+    expect(app.notice).toBeNull();
+  });
+}
+
+test("a message about something else stays", async () => {
+  app.notice = "Another one.";
+  const { tab, answer } = await applying();
+  vi.useFakeTimers();
+  const closed = tabs.close(tab);
+  await pass(5_100);
+  await closed;
+  expect(app.notice).toBe(`Another one.\n\n${NOBODY}`);
+  answer(cancelled);
+  await pass(10);
+  expect(app.notice).toBe("Another one.\n\nThe changes to t were not applied.");
+});
+
+test("a server that refuses to stop is asked five times in a second", async () => {
+  vi.useFakeTimers();
+  const { tab } = await applying();
+  answers.cancel = () => new Response("", { status: 502 });
+  void tabs.close(tab);
+  await pass(4_000);
+  expect(since(0, "POST cancel")).toBeGreaterThan(10);
+  expect(since(0, "POST cancel")).toBeLessThan(25);
+});
+
+test("an import still works after a logout that failed", async () => {
+  const importing = { busy: false, into: "t", mayLeave: async () => true, take: () => true, cancel: vi.fn(), leave: vi.fn(), stop: vi.fn(async () => {}), end: vi.fn() };
+  tabs.list = [new Tab({ id: "i", connectionId: "c", title: "Import", sql: "", revision: 0, view: { kind: "import", schema: "public" } as never })];
+  tabs.list[0]!.importing = importing;
+  await expect(tabs.leave(() => Promise.reject(new Error("no")))).rejects.toThrow("no");
+  expect([importing.stop.mock.calls.length, importing.end.mock.calls.length, importing.leave.mock.calls.length]).toEqual([1, 0, 0]);
+  await tabs.leave(logOut);
+  expect(importing.end).toHaveBeenCalledOnce();
+});
+
+test("deleting a connection waits once for changes that do not end, and asks one at a time", async () => {
+  vi.useFakeTimers();
+  await applying();
+  const deleted = deleteConnection({ id: "c", name: "shop" } as never);
+  await pass(5_100);
+  await deleted;
+  expect(app.notice).toBe(NOBODY);
+  const before = sent.length;
+  await pass(4_000);
+  expect(since(before, "POST cancel")).toBeLessThan(25);
+});
+
+test("changes are stopped again after a logout that failed", async () => {
+  const first = await applying();
+  answers.cancel = () => (first.answer(cancelled), new Response(null, { status: 204 }));
+  await expect(tabs.leave(() => Promise.reject(new Error("no")))).rejects.toThrow("no");
+  expect([first.table.applying, first.table.saved]).toEqual([false, false]);
+  answers.apply = saved;
+  await first.table.apply();
+  expect(first.table.saved).toBe(true);
+
+  // What an earlier attempt did is not said of this one.
+  first.table.add();
+  await first.table.preview();
+  let stop!: (answer: Response) => void;
+  answers.apply = () => new Promise((resolve) => (stop = resolve));
+  void first.table.apply();
+  answers.cancel = async () => (stop(await cancelled()), new Response(null, { status: 204 }));
+  await tabs.close(first.tab);
+  expect([first.table.applying, app.notice]).toEqual([false, null]);
+});
+
+test("changes that are applied while texts are saved for a logout are told too", async () => {
+  const { table } = open();
+  table.add();
+  await table.preview();
+  answers.apply = never;
+  let release!: (answer: Response) => void;
+  answers.o = () => new Promise((resolve) => (release = resolve));
+  tabs.add(new Tab({ id: "o", connectionId: "c", title: "query1", sql: "select 1", revision: 0 }));
+  const left = tabs.leave(logOut);
+  await vi.waitFor(() => expect(sent).toContain("PUT o"));
+  answers.apply = lost;
+  void table.apply();
+  release(Response.json({ revision: 1 }));
+  await left;
+  expect(app.notice).toBe(NOBODY);
 });

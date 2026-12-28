@@ -1,4 +1,5 @@
 import { api, ApiFail, errorText, isOpen, request, wordless, type Cell, type PgFail, type TableMeta } from "./api";
+import { nextAct } from "./acts";
 import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
@@ -42,6 +43,10 @@ export class Table {
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
 
+  get connectionId() {
+    return this.tab().connectionId;
+  }
+
   /** New rows, shown before the others. */
   inserts = $state.raw<{ id: string; values: Values }[]>([]);
   /** Updates and deletes by primary key. */
@@ -51,11 +56,23 @@ export class Table {
   review = $state.raw<string[] | null>(null);
   /** Stands for them when they are applied, so that they need not be sent back. */
   private digest = "";
+  /** Where the changes under review go, such as "the database shop on db:5432 as the user ana". */
+  place = $state("");
+  /** Whether the user did something else before the review was there. Then a key is not meant for "Apply". */
+  late = false;
   /** How many reviews were asked for. Only the last one opens. */
   private previews = 0;
+  /** Whether the user is in a text field that the review would take away. The view of the table knows. */
+  isTyping = () => false;
   applying = $state(false);
-  /** Whether the user wants applying to end. */
-  private stopped = false;
+  /** Settles when applying has ended, whichever way. */
+  ended = Promise.resolve();
+  /** Whether the last attempt to apply was saved. */
+  saved = false;
+  /** Ends the request of an attempt. */
+  private sending = new AbortController();
+  /** Whether to say that the changes were saved, because the user wanted to stop them. */
+  private tells = false;
   /** How an import into the table ended since these rows were read. When it is unknown, nothing may have changed. */
   outdated = $state<"saved" | "unknown">();
   /** The change that stopped the last attempt to apply. */
@@ -304,6 +321,7 @@ export class Table {
   /** Opens the review, unless the changes are not the same any more once it is here. */
   async preview() {
     const asked = ++this.previews;
+    const wentOn = nextAct();
     const body = this.body();
     const text = JSON.stringify(body);
     // Measured here, because a server that refuses a request often breaks it off, and the browser cannot say why.
@@ -315,7 +333,7 @@ export class Table {
           + "Undo some of them, apply the others, and make these again afterwards.",
       );
     }
-    const answer = api<{ sql: string[]; digest: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
+    const answer = api<{ sql: string[]; digest: string; place: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
     // An error of a review that nobody waits for any more does not matter either.
     await answer.catch(() => {});
     if (asked !== this.previews || this.tab().closed) return;
@@ -324,22 +342,33 @@ export class Table {
       if (this.count) app.notice = "The review was not opened, because more was edited meanwhile. Choose Review again when you are done.";
       return;
     }
-    const { sql, digest } = await answer;
+    if (wentOn.aborted && this.isTyping()) {
+      app.notice = "The review was not opened, because you are typing in a field that it would replace. Choose Review again when you are done.";
+      return;
+    }
+    const { sql, digest, place } = await answer;
+    this.late = wentOn.aborted;
     this.review = sql;
     this.digest = digest;
+    this.place = place;
     this.failed = null;
   }
 
   /** Applies the changes under review. Until that has ended nothing else can be staged, so nothing gets lost. */
   async apply() {
+    let end = () => {};
+    this.ended = new Promise((done) => (end = done));
     this.applying = true;
-    this.stopped = false;
+    this.saved = false;
+    this.tells = false;
+    this.sending = new AbortController();
     const { changes } = this;
     const list = this.list();
     try {
-      const reply = await request("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest });
+      const reply = await request("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest }, { signal: this.sending.signal });
       // Rustgres says it with this one. Anything else is the answer of something in between.
       if (reply.status !== 204) throw wordless(reply.status);
+      this.saved = true;
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;
@@ -355,14 +384,20 @@ export class Table {
       return;
     } finally {
       this.applying = false;
+      end();
     }
-    if (this.stopped) app.notice = `The changes to ${this.object.name} were applied before they could be stopped.`;
+    if (this.tells) app.notice = `The changes to ${this.object.name} were applied before they could be stopped.`;
     if (!this.tab().closed) await this.load();
   }
 
-  /** Notes that the user wants applying to end. The tab asks the server. */
-  stop() {
-    this.stopped = true;
+  /** Notes that applying is to end, and whether it `tells` when that was too late. The tab asks the server. */
+  stop(tells = true) {
+    this.tells = tells;
+  }
+
+  /** Waits no longer for the answer. A request that is still on its way then does not arrive as a whole. */
+  giveUp() {
+    this.sending.abort(new ApiFail(0, "offline", "Rustgres did not answer in time."));
   }
 }
 

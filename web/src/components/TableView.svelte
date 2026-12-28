@@ -24,6 +24,12 @@
   let box: HTMLDivElement;
   keepFocus(() => box, () => tab);
 
+  $effect(() => {
+    const of = table;
+    of.isTyping = () => box.contains(document.activeElement) && document.activeElement!.matches("input");
+    return () => (of.isTyping = () => false);
+  });
+
   const tool = $derived(tab.shown?.grid);
   /** While the rows are read again, and after that has failed, there is nothing that could be changed. */
   const none = $derived(!tool || table.isEmpty);
