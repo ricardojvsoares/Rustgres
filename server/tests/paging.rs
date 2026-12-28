@@ -358,13 +358,15 @@ async fn a_lost_transaction_is_reported_once() {
         let r = registry(60_000, 1000);
         let kill = "select pg_terminate_backend(pid) from pg_stat_activity
                     where application_name = 'Rustgres' and datname = current_database()";
+        // Until then a request would still get the session.
+        let is_lost = || async { r.get("tab").is_none_or(|session| session.is_lost()) };
         for lose_by_timeout in [false, true] {
             run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
             if lose_by_timeout {
-                sleep(Duration::from_millis(1600)).await;
+                eventually(|| async { backends(&db).await.is_empty() }).await;
             } else {
                 db.client().await.batch_execute(kill).await.unwrap();
-                sleep(Duration::from_millis(100)).await;
+                eventually(is_lost).await;
             }
             let fail = r.get_or_open("tab", &db.config).await.err().unwrap();
             assert_eq!(fail.kind, FailKind::Connection);
@@ -374,7 +376,7 @@ async fn a_lost_transaction_is_reported_once() {
 
         // Without a transaction, only a notice says that the connection is new.
         db.client().await.batch_execute(kill).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(is_lost).await;
         let s = r.get_or_open("tab", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
