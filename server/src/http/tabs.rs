@@ -226,7 +226,8 @@ pub async fn preview_edits(
     Json(edits): Json<Edits>,
 ) -> Result<Json<Value>> {
     let (config, sql) = edits.statements(&app).await?;
-    Ok(Json(json!({ "digest": digests(&config, &sql).concat(), "sql": sql })))
+    let digest = digests(&config, &sql).concat();
+    Ok(Json(json!({ "digest": digest, "sql": sql, "place": config.place() })))
 }
 
 /// Of the database, and of the statements.
@@ -241,16 +242,19 @@ pub async fn apply_edits(
 ) -> Result<Response> {
     let (config, sql) = edits.statements(&app).await?;
     let [target, statements] = digests(&config, &sql);
-    let conflict = |code, message| Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    let conflict = |code, message: String| Err(ApiError::new(StatusCode::CONFLICT, code, message));
     // New rows would be written there as well.
     if edits.digest.len() == target.len() + statements.len() && !edits.digest.starts_with(&target) {
-        let message = "Nothing was applied, because this connection now leads to another server, database \
-                       or user than when you reviewed the changes. Reload the rows first.";
+        let message = format!(
+            "Nothing was applied, because this connection now leads elsewhere than when you reviewed \
+             the changes: to {}. Reload the rows first.",
+            config.place()
+        );
         return conflict("target_changed", message);
     }
     if edits.digest != target + &statements {
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
-        return conflict("sql_changed", message);
+        return conflict("sql_changed", message.to_owned());
     }
     let session = app.sessions.get_or_open(&id, &config).await?;
     let applied = to_the_end(async move { session.apply(&sql).await }).await;

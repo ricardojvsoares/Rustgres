@@ -460,6 +460,9 @@ async fn changes_go_only_where_they_were_reviewed() {
         assert_eq!(refused.status, 409);
         let error = refused.json()["error"].clone();
         assert_eq!(error["code"], "target_changed");
+        let place = |db: &TestDb| db.config.place();
+        assert_eq!(review["place"], place(&db));
+        assert!(error["message"].as_str().unwrap().contains(&place(&copy)), "{error}");
         let count = async |db: &TestDb| written(&db.client().await).await;
         assert_eq!((count(&db).await, count(&copy).await), (0, 0));
 
@@ -469,6 +472,32 @@ async fn changes_go_only_where_they_were_reviewed() {
         app.put(&connection, same).await.ok();
         app.post("/api/tabs/t/edits/apply", edits).await.ok();
         assert_eq!((count(&db).await, count(&copy).await), (1, 0));
+        copy.drop().await;
+    })
+    .await;
+}
+
+/// Such a copy has the same versions of the rows, so those do not tell it from the original. What does is
+/// the review, which names the database.
+#[tokio::test]
+async fn a_copy_of_the_database_takes_changes_after_another_review() {
+    both(|db| async move {
+        db.client().await.batch_execute(ROWS).await.unwrap();
+        let statements = updates(&db, &[1]).await;
+        let copy = db.duplicate().await;
+        assert_eq!(updates(&copy, &[1]).await, statements);
+        let app = App::new().login().await;
+        let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
+        let mut edits =
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": changes(&db, &[1]).await });
+        let connection = format!("/api/connections/{}", id.as_str().unwrap());
+        app.put(&connection, form(&copy)).await.ok();
+        let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+        assert_eq!(review["place"], copy.config.place());
+        edits["digest"] = review["digest"].clone();
+        app.post("/api/tabs/t/edits/apply", edits).await.ok();
+        assert_eq!(written(&db.client().await).await, 0);
+        assert_eq!(written(&copy.client().await).await, 1);
         copy.drop().await;
     })
     .await;
