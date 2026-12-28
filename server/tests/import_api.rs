@@ -6,7 +6,7 @@ use common::{
     both,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 /// A condition: Rustgres has no connection to this database.
 const NO_CONNECTION: &str = "NOT EXISTS (SELECT FROM pg_stat_activity
@@ -426,8 +426,13 @@ async fn an_import_ends_with_its_connection() {
 async fn deleting_the_connection_keeps_the_old_rows() {
     both(|db| async move {
         let client = db.client().await;
-        let slow = SLOW.replace("a int", "a int primary key, b text")
+        // Only this client can write. The import waits in its INSERT for as long as it takes to see
+        // it there, however slow the computer is.
+        let slow = SLOW
+            .replace("a int", "a int primary key, b text")
+            .replace("pg_sleep(1)", "pg_advisory_xact_lock(1)")
             + "create trigger later before update on t for each row execute function slow();
+               select pg_advisory_lock(1);
                insert into t values (1, 'old'), (2, 'old')";
         client.batch_execute(&slow).await.unwrap();
         let by_key = |update| json!({ "rows": "match", "key": ["a"], "update": update });
@@ -447,10 +452,13 @@ async fn deleting_the_connection_keeps_the_old_rows() {
                     let hold = "begin; lock table t in row exclusive mode";
                     writer.batch_execute(hold).await.unwrap();
                 }
-                let (finished, deleted) = tokio::join!(finish(&app, &import, 1), async {
-                    until(&client, &running(step)).await;
-                    app.delete(&format!("/api/connections/{id}")).await
-                });
+                let mut finished = pin!(finish(&app, &import, 1));
+                tokio::select! {
+                    end = &mut finished => panic!("{existing} {step}: it ended with {}", end.json()),
+                    () = until(&client, &running(step)) => {}
+                }
+                let path = format!("/api/connections/{id}");
+                let (finished, deleted) = tokio::join!(finished, app.delete(&path));
                 assert_eq!(deleted.status, 204);
                 let error = failed(&finished, 422, "postgres");
                 assert_eq!(error["error"]["pg"]["kind"], "cancelled", "{existing} {step}");
