@@ -121,7 +121,9 @@ pub async fn check_key(key: &Secret, passphrase: &Option<Secret>) -> Result<()> 
 /// Turns an unknown key into the question whether it is the right one. Whoever says yes sends the
 /// same request again, with this key as the approved one.
 pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
-    let TunnelFail::UnknownKey { key, message } = fail else { return PgFail::from(fail).into() };
+    let TunnelFail::UnknownKey { key, message, .. } = fail else {
+        return PgFail::from(fail).into();
+    };
     let shown = host_key::show(&key);
     let question = json!({
         "host": server.host,
@@ -149,5 +151,12 @@ pub fn server(ssh: SavedSsh, secrets: Secrets) -> SshServer {
             passphrase: secrets.passphrase.filter(|passphrase| !passphrase.expose().is_empty()),
         },
     };
-    SshServer { host: ssh.host, port: ssh.port, user: ssh.user, login, approved: ssh.approved }
+    SshServer {
+        host: ssh.host,
+        port: ssh.port,
+        user: ssh.user,
+        login,
+        approved: ssh.approved,
+        through: None,
+    }
 }

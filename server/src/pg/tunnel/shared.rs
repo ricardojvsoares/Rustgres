@@ -153,7 +153,7 @@ mod tests {
     use crate::{
         pg::{
             event::PgFail,
-            tunnel::{KEY_KINDS, LOGIN_TIMEOUT, Login, NO_ANSWER, Proof},
+            tunnel::{Hop, KEY_KINDS, LOGIN_TIMEOUT, Login, NO_ANSWER, Proof},
         },
         secret::Secret,
     };
@@ -252,6 +252,7 @@ mod tests {
             user: "ana".into(),
             login: Login::Password(password.clone()),
             approved: Some(key.public_key().clone()),
+            through: None,
         };
         let mut config = server::Config::default();
         config.keys = vec![key];
@@ -288,8 +289,8 @@ mod tests {
         let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
         let Ok((handle, cut)) = handle else { panic!("the server was not accepted") };
-        let tunnel =
-            Tunnel::log_in(&server, handle, cut, Proof::Password(&password)).await.unwrap();
+        let hop = Hop { server: &server, jump: None, before: None };
+        let tunnel = hop.log_in(handle, cut, Proof::Password(&password)).await.unwrap();
         (server, tunnel, serving.unwrap())
     }
 
@@ -300,6 +301,7 @@ mod tests {
             user: "ana".into(),
             login: Login::Password("secret".into()),
             approved: None,
+            through: None,
         }
     }
 

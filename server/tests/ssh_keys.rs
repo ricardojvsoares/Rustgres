@@ -250,6 +250,7 @@ fn a_slow_key_keeps_nobody_waiting() {
             passphrase: Some(file("passphrase").into()),
         },
         approved: None,
+        through: None,
     };
     // The program ends like this.
     let runtime = Runtime::new().unwrap();

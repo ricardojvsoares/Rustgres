@@ -21,6 +21,7 @@ use russh::{
 use std::{
     borrow::Cow,
     io::ErrorKind,
+    iter,
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -34,9 +35,9 @@ use tokio::{
     io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
     sync::{Semaphore, oneshot},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
-use wire::{Cut, wire};
+use wire::{Cut, Socket, wire};
 
 /// For the way from the first contact to the login.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +47,9 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 const GOODBYE: Duration = Duration::from_secs(5);
 /// How long the SSH server may be silent before it is asked for a sign of life.
 const SILENCE: Duration = Duration::from_secs(15);
+/// How much longer a server may be silent than the jump host before it. So a dead line is noticed
+/// where it is, and not by those behind it, which hear nothing any more either.
+const SILENCE_BEHIND: Duration = Duration::from_secs(2);
 /// How many signs of life may be missing.
 const MISSING: usize = 3;
 /// How often the server has to answer, even if it is not silent.
@@ -58,6 +62,8 @@ const OPENINGS: usize = 16;
 /// Longer than an SSH server tries to reach a database, even if it does nothing else meanwhile. Linux
 /// takes 130 seconds.
 const NO_ANSWER: Duration = Duration::from_secs(180);
+
+const TOO_OLD: &str = "The SSH server only offers methods that are no longer safe.";
 
 /// Private keys that may be opened at once. Each can take all of the memory in `key.rs`.
 static OPEN_KEYS: Semaphore = Semaphore::const_new(2);
@@ -96,6 +102,8 @@ pub struct SshServer {
     pub login: Login,
     /// The key that the user has confirmed. Without one, every login ends before it begins.
     pub approved: Option<PublicKey>,
+    /// The jump host before it, which has its own login and key.
+    pub through: Option<Box<SshServer>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +118,8 @@ pub enum TunnelFail {
     UnknownKey {
         key: Box<PublicKey>,
         message: String,
+        /// The number of the jump host, or `None` for the SSH server itself.
+        jump: Option<usize>,
     },
     Failed(PgFail),
 }
@@ -133,26 +143,33 @@ fn failed(message: impl Into<String>) -> PgFail {
     PgFail::new(FailKind::Connection, message)
 }
 
+/// Says which jump host the message is about. Without a number it is about the SSH server itself, as
+/// all of them are when there are no jump hosts.
+pub fn about(jump: Option<usize>, message: String) -> String {
+    match jump {
+        Some(number) => format!("Jump host {number}: {message}"),
+        None => message,
+    }
+}
+
 impl SshServer {
     fn address(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 
-    async fn dial(&self) -> Result<TcpStream, PgFail> {
-        let found = lookup_host((self.host.as_str(), self.port)).await;
-        let addresses: Vec<_> = found
-            .map_err(|_| failed(format!("The SSH server {} was not found.", self.host)))?
-            .collect();
-        let stream = TcpStream::connect(&*addresses).await.map_err(|e| {
-            let kind = match e.kind() {
-                ErrorKind::ConnectionRefused => FailKind::Refused,
-                _ => FailKind::Connection,
-            };
-            PgFail::new(kind, format!("Nothing answers at {}.", self.address()))
-        })?;
-        // Statements are small, and somebody waits for them. If it fails, they are only slower.
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+    /// This server, then the jump host before it, and so on.
+    fn back(&self) -> impl Iterator<Item = &SshServer> {
+        iter::successors(Some(self), |server| server.through.as_deref())
+    }
+
+    /// The servers in the order in which they are called. This one is the last. Each comes with its
+    /// number if it is a jump host.
+    pub fn way(&self) -> Vec<(Option<usize>, &SshServer)> {
+        let mut way: Vec<_> = self.back().collect();
+        way.reverse();
+        let jumps = way.len() - 1;
+        let number = |n| (n < jumps).then_some(n + 1);
+        way.into_iter().enumerate().map(|(n, server)| (number(n), server)).collect()
     }
 
     /// The kinds of keys to ask for. The approved one only, so that an update of either side, which
@@ -177,11 +194,12 @@ impl SshServer {
         let mut config = Config::default();
         config.client_id = SshId::Standard(Cow::Borrowed("SSH-2.0-Rustgres"));
         config.window_size = WINDOW;
-        config.keepalive_interval = Some(SILENCE);
+        let silence = SILENCE + SILENCE_BEHIND * (self.back().count() as u32 - 1);
+        config.keepalive_interval = Some(silence);
         config.keepalive_max = MISSING;
         // No sign of life is asked for while a write is stuck, as in an import on a dead line. This
         // ends it.
-        config.inactivity_timeout = Some(SILENCE * (MISSING as u32 + 1));
+        config.inactivity_timeout = Some(silence * (MISSING as u32 + 1));
         config.preferred.kex = Cow::Borrowed(KEY_EXCHANGES);
         config.preferred.key = Cow::Owned(key_kinds);
         let shown = Arc::new(OnceLock::new());
@@ -228,109 +246,45 @@ pub struct Tunnel {
     handle: Arc<Handle<KeyCheck>>,
     /// Tells `watch` to close the connection, and by its end that nobody uses the tunnel any more.
     end: Mutex<Option<oneshot::Sender<()>>>,
-    /// For messages.
+    /// For messages, with the number if it is a jump host.
     address: String,
+    jump: Option<usize>,
+    /// The tunnel to the jump host that this one goes through.
+    before: Option<Arc<Tunnel>>,
     openings: Arc<Semaphore>,
     /// The server no longer says what became of a channel.
     is_deaf: AtomicBool,
 }
 
 impl Tunnel {
+    /// Logs in to each server on the way, from the one before it.
     pub async fn open(server: &SshServer) -> Result<Arc<Tunnel>, TunnelFail> {
+        let way = server.way();
         // Before anything is sent, so that a wrong passphrase does not count as a failed login.
-        let proof = match &server.login {
-            Login::Password(password) => Proof::Password(password),
-            Login::Key { key, passphrase } => {
-                let key = read_key(key.clone(), passphrase.clone()).await?;
-                Proof::Key(Arc::new(key))
-            }
-        };
-        let work = async {
-            let (handle, cut) = Tunnel::greet(server).await?;
-            Ok(Tunnel::log_in(server, handle, cut, proof).await?)
-        };
-        timeout(LOGIN_TIMEOUT, work).await.unwrap_or_else(|_| {
-            let address = server.address();
-            Err(failed(format!("{address} did not answer in 10 seconds.")).into())
-        })
-    }
-
-    async fn greet(server: &SshServer) -> Result<(Handle<KeyCheck>, Cut), TunnelFail> {
-        let address = server.address();
-        let mut greeted = server.greet(server.dial().await?, server.key_kinds()).await;
-        if server.approved.is_some()
-            && let Err(Greeting::NothingInCommon(AlgorithmKind::Key)) = greeted
-        {
-            // The server no longer has the approved key. Ask which one it has instead.
-            greeted = server.greet(server.dial().await?, KEY_KINDS.to_vec()).await;
+        let mut proofs = Vec::new();
+        for (jump, server) in &way {
+            let named = |fail: PgFail| PgFail { message: about(*jump, fail.message), ..fail };
+            proofs.push(Proof::of(&server.login).await.map_err(named)?);
         }
-        greeted.map_err(|e| match e {
-            Greeting::UnknownKey(key) => {
-                let how = match server.approved {
-                    Some(_) => "has changed",
-                    None => "is not approved",
-                };
-                let message = format!("The key of {address} {how}. No login was sent.");
-                TunnelFail::UnknownKey { key, message }
-            }
-            Greeting::NothingInCommon(_) => {
-                failed("The SSH server only offers methods that are no longer safe.").into()
-            }
-            Greeting::Ended => {
-                failed(format!("{address} closed the connection. Is it an SSH server?")).into()
-            }
-        })
-    }
-
-    async fn log_in(
-        server: &SshServer,
-        mut handle: Handle<KeyCheck>,
-        cut: Cut,
-        proof: Proof<'_>,
-    ) -> Result<Arc<Tunnel>, PgFail> {
-        let result = match proof {
-            Proof::Password(password) => with_password(&mut handle, &server.user, password).await,
-            Proof::Key(key) => with_key(&mut handle, &server.user, key).await,
-        };
-        // When the connection ends, the library reports a refused login without any methods. A
-        // server may also refuse without naming any, and only then does the library end with this.
-        let was_refused = match &result {
-            Ok(Answer::Refused(methods)) if methods.is_empty() => {
-                matches!((&mut handle).await, Err(Error::NoAuthMethod))
-            }
-            _ => true,
-        };
-        let (handle, (end, ended)) = (Arc::new(handle), oneshot::channel());
-        tokio::spawn(watch(handle.clone(), cut, ended));
-        let tunnel = Tunnel {
-            handle,
-            end: Mutex::new(Some(end)),
-            address: server.address(),
-            openings: Arc::new(Semaphore::new(OPENINGS)),
-            is_deaf: AtomicBool::new(false),
-        };
-        match result {
-            Ok(Answer::Welcome) => Ok(Arc::new(tunnel)),
-            Ok(Answer::MoreWanted) => Err(failed(
-                "The SSH server asks for more than a key or a password. Rustgres does not support \
-                 that.",
-            )),
-            Ok(Answer::OldSignature) => {
-                Err(failed("The SSH server only offers methods that are no longer safe."))
-            }
-            Ok(Answer::Refused(methods)) if was_refused => Err(refused(&server.user, &methods)),
-            Ok(Answer::Refused(_)) | Err(_) => Err(tunnel.lost()),
+        let mut opened = Opened(None);
+        for ((jump, server), proof) in way.into_iter().zip(proofs) {
+            let hop = Hop { server, jump, before: opened.0.clone() };
+            opened.0 = Some(hop.open(proof).await?);
         }
+        opened.0.take().ok_or_else(|| failed("There is no SSH server.").into())
     }
 
     pub fn is_closed(&self) -> bool {
-        self.handle.is_closed()
+        self.handle.is_closed() || self.before.as_ref().is_some_and(|before| before.is_closed())
     }
 
-    /// Closes it for everybody who uses it, without a goodbye.
+    /// Closes it for everybody who uses it, without a goodbye, and all jump hosts before it.
     fn end(&self) {
         if let Some(end) = self.end.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = end.send(());
+        }
+        if let Some(before) = &self.before {
+            before.end();
         }
     }
 
@@ -370,7 +324,7 @@ impl Tunnel {
             Ok(Some(Err(Error::ChannelOpenFailure(reason)))) => reason,
             _ => return Err(self.lost()),
         };
-        Err(failed(match refused {
+        let message = match refused {
             ChannelOpenFailure::AdministrativelyProhibited => {
                 format!("The SSH server does not allow connections to {host}:{port}.")
             }
@@ -378,16 +332,177 @@ impl Tunnel {
                 "The SSH server could not reach {host}:{port}: the name is wrong, or nothing \
                  answers there."
             ),
-        }))
+        };
+        Err(failed(about(self.jump, message)))
     }
 
-    /// Names the tunnel as the reason, if it was lost. Postgres only sees that something ended.
+    /// Names the tunnel as the reason, if it was lost. Whatever goes through it only sees that
+    /// something ended.
     pub fn explain(&self, fail: PgFail) -> PgFail {
         if self.is_closed() && fail.sqlstate.is_none() { self.lost() } else { fail }
     }
 
     fn lost(&self) -> PgFail {
-        failed(format!("The SSH connection to {} was lost.", self.address))
+        match &self.before {
+            // It took this one along.
+            Some(before) if before.is_closed() => before.lost(),
+            _ => {
+                let message = format!("The SSH connection to {} was lost.", self.address);
+                failed(about(self.jump, message))
+            }
+        }
+    }
+}
+
+/// How far a login on several servers has come. Dropped before the end, it closes everything. The
+/// tunnels would close by themselves too, but a jump host that never says whether it reached the
+/// next server would keep its own open for `NO_ANSWER`.
+struct Opened(Option<Arc<Tunnel>>);
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        if let Some(tunnel) = &self.0 {
+            tunnel.end();
+        }
+    }
+}
+
+/// One server on the way.
+struct Hop<'a> {
+    server: &'a SshServer,
+    jump: Option<usize>,
+    /// The tunnel to the jump host before it.
+    before: Option<Arc<Tunnel>>,
+}
+
+impl Hop<'_> {
+    fn failed(&self, message: impl Into<String>) -> PgFail {
+        failed(about(self.jump, message.into()))
+    }
+
+    async fn open(&self, proof: Proof<'_>) -> Result<Arc<Tunnel>, TunnelFail> {
+        let end = Instant::now() + LOGIN_TIMEOUT;
+        let work = async {
+            let Ok(socket) = timeout_at(end, self.dial()).await else {
+                return Err(self.not_reached().into());
+            };
+            let work = async {
+                let (handle, cut) = self.greet(socket?).await?;
+                Ok(self.log_in(handle, cut, proof).await?)
+            };
+            timeout_at(end, work).await.unwrap_or_else(|_| Err(self.silent().into()))
+        };
+        work.await.map_err(|fail| match (fail, &self.before) {
+            // Seen from here, it looks as if this server had failed.
+            (TunnelFail::Failed(fail), Some(before)) => before.explain(fail).into(),
+            (fail, _) => fail,
+        })
+    }
+
+    fn silent(&self) -> PgFail {
+        self.failed(format!("{} did not answer in 10 seconds.", self.server.address()))
+    }
+
+    /// It may also be the jump host that does not answer.
+    fn not_reached(&self) -> PgFail {
+        let Some(before) = &self.before else { return self.silent() };
+        let address = self.server.address();
+        let message = format!("The SSH server did not reach {address} in 10 seconds.");
+        failed(about(before.jump, message))
+    }
+
+    async fn dial(&self) -> Result<Box<dyn Socket>, PgFail> {
+        let SshServer { host, port, .. } = self.server;
+        if let Some(before) = &self.before {
+            return Ok(Box::new(before.stream(host, *port).await?));
+        }
+        let found = lookup_host((host.as_str(), *port)).await;
+        let addresses: Vec<_> = found
+            .map_err(|_| self.failed(format!("The SSH server {host} was not found.")))?
+            .collect();
+        let stream = TcpStream::connect(&*addresses).await.map_err(|e| {
+            let kind = match e.kind() {
+                ErrorKind::ConnectionRefused => FailKind::Refused,
+                _ => FailKind::Connection,
+            };
+            let message = format!("Nothing answers at {}.", self.server.address());
+            PgFail::new(kind, about(self.jump, message))
+        })?;
+        // Statements are small, and somebody waits for them. If it fails, they are only slower.
+        let _ = stream.set_nodelay(true);
+        Ok(Box::new(stream))
+    }
+
+    async fn greet(&self, socket: Box<dyn Socket>) -> Result<(Handle<KeyCheck>, Cut), TunnelFail> {
+        let server = self.server;
+        let address = server.address();
+        let mut greeted = server.greet(socket, server.key_kinds()).await;
+        if server.approved.is_some()
+            && let Err(Greeting::NothingInCommon(AlgorithmKind::Key)) = greeted
+        {
+            // The server no longer has the approved key. Ask which one it has instead.
+            greeted = server.greet(self.dial().await?, KEY_KINDS.to_vec()).await;
+        }
+        greeted.map_err(|e| match e {
+            Greeting::UnknownKey(key) => {
+                let how = match server.approved {
+                    Some(_) => "has changed",
+                    None => "is not approved",
+                };
+                // The jump hosts before it got theirs.
+                let whom = if self.before.is_some() { " to it" } else { "" };
+                let message = format!("The key of {address} {how}. No login was sent{whom}.");
+                TunnelFail::UnknownKey { key, message: about(self.jump, message), jump: self.jump }
+            }
+            Greeting::NothingInCommon(_) => self.failed(TOO_OLD).into(),
+            Greeting::Ended => {
+                self.failed(format!("{address} closed the connection. Is it an SSH server?")).into()
+            }
+        })
+    }
+
+    async fn log_in(
+        &self,
+        mut handle: Handle<KeyCheck>,
+        cut: Cut,
+        proof: Proof<'_>,
+    ) -> Result<Arc<Tunnel>, PgFail> {
+        let user = &self.server.user;
+        let result = match proof {
+            Proof::Password(password) => with_password(&mut handle, user, password).await,
+            Proof::Key(key) => with_key(&mut handle, user, key).await,
+        };
+        // When the connection ends, the library reports a refused login without any methods. A
+        // server may also refuse without naming any, and only then does the library end with this.
+        let was_refused = match &result {
+            Ok(Answer::Refused(methods)) if methods.is_empty() => {
+                matches!((&mut handle).await, Err(Error::NoAuthMethod))
+            }
+            _ => true,
+        };
+        let (handle, (end, ended)) = (Arc::new(handle), oneshot::channel());
+        tokio::spawn(watch(handle.clone(), cut, ended));
+        let tunnel = Tunnel {
+            handle,
+            end: Mutex::new(Some(end)),
+            address: self.server.address(),
+            jump: self.jump,
+            before: self.before.clone(),
+            openings: Arc::new(Semaphore::new(OPENINGS)),
+            is_deaf: AtomicBool::new(false),
+        };
+        match result {
+            Ok(Answer::Welcome) => Ok(Arc::new(tunnel)),
+            Ok(Answer::MoreWanted) => Err(self.failed(
+                "The SSH server asks for more than a key or a password. Rustgres does not support \
+                 that.",
+            )),
+            Ok(Answer::OldSignature) => Err(self.failed(TOO_OLD)),
+            Ok(Answer::Refused(methods)) if was_refused => {
+                Err(self.failed(refusal(user, &methods)))
+            }
+            Ok(Answer::Refused(_)) | Err(_) => Err(tunnel.lost()),
+        }
     }
 }
 
@@ -440,6 +555,17 @@ enum Proof<'a> {
     Key(Arc<PrivateKey>),
 }
 
+impl Proof<'_> {
+    async fn of(login: &Login) -> Result<Proof<'_>, PgFail> {
+        Ok(match login {
+            Login::Password(password) => Proof::Password(password),
+            Login::Key { key, passphrase } => {
+                Proof::Key(Arc::new(read_key(key.clone(), passphrase.clone()).await?))
+            }
+        })
+    }
+}
+
 /// What the server said to a login.
 enum Answer {
     Welcome,
@@ -461,7 +587,7 @@ impl From<AuthResult> for Answer {
     }
 }
 
-fn refused(user: &str, methods: &MethodSet) -> PgFail {
+fn refusal(user: &str, methods: &MethodSet) -> String {
     let mut accepted = Vec::new();
     for method in methods.iter() {
         let name = match method {
@@ -478,7 +604,7 @@ fn refused(user: &str, methods: &MethodSet) -> PgFail {
     if !accepted.is_empty() {
         message += &format!(" It accepts: {}.", accepted.join(", "));
     }
-    failed(message)
+    message
 }
 
 async fn with_key(

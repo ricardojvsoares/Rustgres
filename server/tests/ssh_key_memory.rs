@@ -29,8 +29,14 @@ async fn only_two_keys_take_memory_at_once() {
     });
     let login =
         Login::Key { key: lines.collect::<String>().into(), passphrase: Some(word().into()) };
-    let server =
-        SshServer { host: "127.0.0.1".into(), port: 1, user: "ana".into(), login, approved: None };
+    let server = SshServer {
+        host: "127.0.0.1".into(),
+        port: 1,
+        user: "ana".into(),
+        login,
+        approved: None,
+        through: None,
+    };
     let before = peak();
     let mut attempts = JoinSet::new();
     for _ in 0..12 {
