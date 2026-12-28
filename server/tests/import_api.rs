@@ -454,7 +454,7 @@ async fn deleting_the_connection_keeps_the_old_rows() {
                 }
                 let mut finished = pin!(finish(&app, &import, 1));
                 tokio::select! {
-                    end = &mut finished => panic!("{existing} {step}: it ended with {}", end.json()),
+                    end = &mut finished => panic!("{existing} {step} ended: {}", end.json()),
                     () = until(&client, &running(step)) => {}
                 }
                 let path = format!("/api/connections/{id}");
