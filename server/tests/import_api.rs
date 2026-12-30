@@ -7,6 +7,7 @@ use common::{
 };
 use serde_json::{Value, json};
 use std::{pin::pin, time::Duration};
+use tokio_postgres::Client;
 
 /// A condition: Rustgres has no connection to this database.
 const NO_CONNECTION: &str = "NOT EXISTS (SELECT FROM pg_stat_activity
@@ -18,6 +19,11 @@ const SLOW: &str = "
     create function slow() returns trigger language plpgsql
         as $$ begin perform pg_sleep(1); return new; end $$;
     create trigger slow before insert on t for each row execute function slow();";
+
+/// The same, but every row waits for as long as another session holds the lock 1.
+fn held() -> String {
+    SLOW.replace("pg_sleep(1)", "pg_advisory_xact_lock(1)")
+}
 
 fn request(table: &str, columns: &[&str]) -> Value {
     let mapped: Vec<Value> =
@@ -39,6 +45,23 @@ async fn part(app: &App, import: &str, number: u64, text: &str) -> Response {
 
 async fn finish(app: &App, import: &str, parts: u64) -> Response {
     app.post(&format!("{import}/finish"), json!({ "parts": parts })).await
+}
+
+/// Finishes an import, and deletes its connection as soon as `step` runs. That has to wait for
+/// something, or a slow computer could miss it.
+async fn finish_and_delete(
+    app: &App,
+    import: &str,
+    client: &Client,
+    step: &str,
+    connection: &str,
+) -> (Response, Response) {
+    let mut finished = pin!(finish(app, import, 1));
+    tokio::select! {
+        end = &mut finished => panic!("it ended before {step}: {}", end.json()),
+        () = until(client, &running(step)) => {}
+    }
+    tokio::join!(finished, app.delete(connection))
 }
 
 async fn count(db: &TestDb) -> i64 {
@@ -367,7 +390,7 @@ async fn a_preview_shortens_long_values() {
 async fn an_import_ends_with_its_connection() {
     both(|db| async move {
         let client = db.client().await;
-        client.batch_execute(SLOW).await.unwrap();
+        client.batch_execute(&held()).await.unwrap();
         let (app, id) = connected(&db).await;
         let path = format!("/api/connections/{id}");
         let start = async || {
@@ -405,10 +428,9 @@ async fn an_import_ends_with_its_connection() {
         finish(&app, &saved, 1).await.ok();
         // One waits, and one is being written.
         let (waiting, writing) = (start().await, start().await);
-        let (finished, deleted) = tokio::join!(finish(&app, &writing, 1), async {
-            until(&client, &running("INSERT INTO")).await;
-            app.delete(&path).await
-        });
+        client.batch_execute("select pg_advisory_lock(1)").await.unwrap();
+        let (finished, deleted) =
+            finish_and_delete(&app, &writing, &client, "INSERT INTO", &path).await;
         assert_eq!(deleted.status, 204);
         assert_eq!(failed(&finished, 422, "postgres")["error"]["pg"]["kind"], "cancelled");
         until(&client, NO_CONNECTION).await;
@@ -426,15 +448,12 @@ async fn an_import_ends_with_its_connection() {
 async fn deleting_the_connection_keeps_the_old_rows() {
     both(|db| async move {
         let client = db.client().await;
-        // Only this client can write. The import waits in its INSERT for as long as it takes to see
-        // it there, however slow the computer is.
-        let slow = SLOW
-            .replace("a int", "a int primary key, b text")
-            .replace("pg_sleep(1)", "pg_advisory_xact_lock(1)")
+        // Only this client can write.
+        let held = held().replace("a int", "a int primary key, b text")
             + "create trigger later before update on t for each row execute function slow();
                select pg_advisory_lock(1);
                insert into t values (1, 'old'), (2, 'old')";
-        client.batch_execute(&slow).await.unwrap();
+        client.batch_execute(&held).await.unwrap();
         let by_key = |update| json!({ "rows": "match", "key": ["a"], "update": update });
         for existing in [json!({ "rows": "replace" }), by_key(true), by_key(false)] {
             // One waits for a lock, and one writes.
@@ -452,13 +471,9 @@ async fn deleting_the_connection_keeps_the_old_rows() {
                     let hold = "begin; lock table t in row exclusive mode";
                     writer.batch_execute(hold).await.unwrap();
                 }
-                let mut finished = pin!(finish(&app, &import, 1));
-                tokio::select! {
-                    end = &mut finished => panic!("{existing} {step} ended: {}", end.json()),
-                    () = until(&client, &running(step)) => {}
-                }
                 let path = format!("/api/connections/{id}");
-                let (finished, deleted) = tokio::join!(finished, app.delete(&path));
+                let (finished, deleted) =
+                    finish_and_delete(&app, &import, &client, step, &path).await;
                 assert_eq!(deleted.status, 204);
                 let error = failed(&finished, 422, "postgres");
                 assert_eq!(error["error"]["pg"]["kind"], "cancelled", "{existing} {step}");
