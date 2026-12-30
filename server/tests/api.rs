@@ -128,7 +128,12 @@ async fn results_are_paged_counted_and_cancelled() {
 
         let r = app.get("/api/tabs/t/results/0/count").await;
         assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("expired")));
-        assert_eq!(app.get("/api/tabs/none/results/0/count").await.status, 404);
+        // A tab without a session answers in the same way, because its result closed with it.
+        let r = app.get("/api/tabs/none/results/0/count").await;
+        assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("expired")));
+        let r = app.get("/api/tabs/none/results/0/rows?offset=500").await.ok().lines();
+        assert_eq!(r.one("failed")["error"]["kind"], "expired");
+        assert_eq!(r.one("tx")["state"], "auto");
 
         let (out, _) = tokio::join!(run(&app, "t", &id, "select pg_sleep(30)"), async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -344,6 +349,97 @@ async fn a_saved_password_goes_only_to_its_server() {
         app.put(&format!("/api/connections/{id}"), moved).await.ok();
     })
     .await;
+}
+
+/// The rule itself is tested in `connections/secrets.rs`. This is about who asks it.
+#[tokio::test]
+async fn a_saved_password_is_not_sent_in_a_less_safe_way() {
+    let url = "postgres://u:p@127.0.0.1:1/d?sslmode=verify-full".to_owned();
+    let app = App::with(|config| config.database_url = Some(url.into())).login().await;
+    let mut form = json!({ "name": "shop", "host": "127.0.0.1", "port": 1, "database": "d",
+        "user": "u", "password": "p", "sslMode": "verify-full", "caCert": null, "readOnly": false,
+        "color": null });
+    let saved = app.post("/api/connections", form.clone()).await.ok().json();
+    let path = format!("/api/connections/{}", saved["id"].as_str().unwrap());
+    form["password"] = json!(null);
+    let strict = form.clone();
+    form["sslMode"] = json!("prefer");
+    let message = "Enter the password again. The saved one was entered for a stricter SSL mode.";
+    let refused = json!({ "error": { "code": "invalid", "message": message, "pg": null },
+        "enterAgain": ["password"] });
+
+    let r = app.put(&path, form.clone()).await;
+    assert_eq!((r.status.as_u16(), r.json()), (400, refused.clone()));
+    assert_eq!(app.get("/api/connections").await.json()[1]["sslMode"], "verify-full");
+    for id in [&saved["id"], &json!("env")] {
+        form["id"] = id.clone();
+        let r = app.post("/api/connections/test", form.clone()).await;
+        assert_eq!((r.status.as_u16(), r.json()), (400, refused.clone()));
+        // Without the change it tries, and nothing is there.
+        let mut same = strict.clone();
+        same["id"] = id.clone();
+        let r = app.post("/api/connections/test", same).await;
+        assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("refused")));
+    }
+    form["password"] = json!("p");
+    assert_eq!(app.put(&path, form).await.ok().json()["sslMode"], "prefer");
+}
+
+/// The connection must be usable again without the old key.
+#[tokio::test]
+async fn a_password_can_be_entered_again_after_the_key_was_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().to_owned();
+    let app = |key: u8| {
+        let data = data.clone();
+        App::with(move |config| {
+            config.data_dir = data;
+            config.key = Some(rustgres::secret::Secret::new([key; 32]));
+        })
+    };
+    let mut form = json!({ "name": "shop", "host": "127.0.0.1", "port": 1, "database": "d",
+        "user": "u", "password": "p", "sslMode": "disable", "caCert": null, "readOnly": false,
+        "color": null });
+    let before = app(1).login().await;
+    let id = before.post("/api/connections", form.clone()).await.ok().json()["id"].clone();
+    drop(before);
+    let app = app(2).login().await;
+    form["id"] = id.clone();
+    let test = "/api/connections/test";
+    let answer = app.post(test, form.clone()).await;
+    assert_eq!(answer.json()["error"]["code"], "postgres", "it was entered, so none is needed");
+    form["password"] = json!(null);
+    let answer = app.post(test, form.clone()).await;
+    assert_eq!(
+        (answer.status.as_u16(), &answer.json()["error"]["code"]),
+        (422, &json!("wrong_key"))
+    );
+    form["password"] = json!("p");
+    app.put(&format!("/api/connections/{}", id.as_str().unwrap()), form.clone()).await.ok();
+    form["password"] = json!(null);
+    assert_eq!(app.post(test, form).await.json()["error"]["code"], "postgres");
+}
+
+/// One change moves the connection and brings a new password. The other keeps the password, and is
+/// only right for the old host.
+#[tokio::test]
+async fn two_changes_at_once_cannot_send_a_password_to_the_wrong_host() {
+    let app = App::new().login().await;
+    let form = |host: &str, password: Option<&str>| {
+        json!({ "name": "shop", "host": host, "port": 5432, "database": "d", "user": "u",
+            "password": password, "sslMode": "prefer", "caCert": null, "readOnly": false,
+            "color": null })
+    };
+    for _ in 0..100 {
+        let saved = app.post("/api/connections", form("old", Some("a"))).await.ok().json();
+        let path = format!("/api/connections/{}", saved["id"].as_str().unwrap());
+        let (moved, kept) =
+            tokio::join!(app.put(&path, form("new", Some("b"))), app.put(&path, form("old", None)));
+        assert_eq!(moved.status, 200);
+        let now = app.get("/api/connections").await.json()[0]["host"].clone();
+        assert_eq!(now, "new", "the other change was answered with {}", kept.status);
+        app.delete(&path).await.ok();
+    }
 }
 
 /// The first column of each row. Also checks that no session is left inside a transaction.

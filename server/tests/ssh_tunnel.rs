@@ -397,7 +397,7 @@ async fn a_lost_tunnel_is_named_in_every_tab() {
         let line = Line::new().await;
         let far = through(&db, line.server());
         let tabs = Registry::new(Limits::default());
-        let tab = async |id| tabs.get_or_open(id, &far.config).await;
+        let tab = async |id| tabs.get_or_open(id, "shop", &far.config).await;
         let (one, two) = (tab("one").await.unwrap(), tab("two").await.unwrap());
         run(&tab("three").await.unwrap(), "select 1").await.ok();
         run(&two, "create table t(a int)").await.ok();

@@ -8,7 +8,8 @@ use std::{io::Write, path::Path};
 const NONCE_BYTES: usize = 24;
 
 /// Encrypts short texts. Each ciphertext is valid only for the purpose it was made for: a saved
-/// password for the id of its connection, a device cookie for what `http/auth.rs` chooses.
+/// password for the id of its connection, a secret of an SSH server for what `connections.rs`
+/// chooses, and a device cookie for what `http/auth.rs` does.
 #[derive(Clone)]
 pub struct Cipher(XChaCha20Poly1305);
 

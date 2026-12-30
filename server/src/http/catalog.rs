@@ -1,9 +1,10 @@
-use super::connections::resolve;
+use super::connections::{follow, resolve};
 use crate::{
     AppState,
     error::ApiError,
     pg::{
         catalog::{self, Class, Completion, Details, Object, Schema, SchemaDetails},
+        connect::ConnConfig,
         diagram::{self, Diagram},
         template::{self, Action, SchemaAction},
     },
@@ -25,7 +26,18 @@ type Result<T> = std::result::Result<T, ApiError>;
 
 async fn client(app: &AppState, id: &str) -> Result<Arc<Client>> {
     let config = resolve(app, id).await?;
-    Ok(app.catalogs.client(id, &config).await?)
+    client_with(app, id, &config).await
+}
+
+/// The connection for catalog requests, opened with settings that were just read.
+pub(super) async fn client_with(
+    app: &AppState,
+    id: &str,
+    config: &ConnConfig,
+) -> Result<Arc<Client>> {
+    let client = app.catalogs.client(id, config).await?;
+    follow(app, id).await?;
+    Ok(client)
 }
 
 #[derive(Deserialize)]

@@ -11,6 +11,8 @@ use tokio::{sync::watch, time::Instant};
 
 /// How long a download has to begin.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(30);
+/// How long an export that has ended still counts as open when nobody has asked how it ended.
+const TELL_WITHIN: Duration = Duration::from_secs(5);
 /// How many ended exports of a tab can still be asked how they ended.
 const ENDS: usize = 16;
 
@@ -30,8 +32,33 @@ pub struct Exported {
     pub error: Option<String>,
 }
 
-type Ending = watch::Sender<Option<Exported>>;
-pub type End = watch::Receiver<Option<Exported>>;
+/// How an export ended, and when.
+pub type End = watch::Receiver<Option<(Exported, Instant)>>;
+
+/// Tells once how an export ends, at the latest when it is dropped.
+pub struct Ending(watch::Sender<Option<(Exported, Instant)>>);
+
+impl Ending {
+    pub fn tell(&self, exported: Exported) {
+        self.0.send_if_modified(|end| {
+            let first = end.is_none();
+            if first {
+                *end = Some((exported, Instant::now()));
+            }
+            first
+        });
+    }
+
+    pub fn subscribe(&self) -> End {
+        self.0.subscribe()
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.tell(stopped());
+    }
+}
 
 /// An export whose download has begun. It must say how it ended.
 pub struct Download {
@@ -58,6 +85,8 @@ struct Export {
     /// When it is too late to begin.
     until: Instant,
     end: End,
+    /// Whether somebody knows how it ended.
+    told: bool,
 }
 
 impl Export {
@@ -68,9 +97,15 @@ impl Export {
         goes_on && (self.waiting.is_none() || Instant::now() < self.until)
     }
 
+    /// Whether it has just ended, and somebody will probably ask how.
+    fn is_awaited(&self) -> bool {
+        let end = self.end.borrow();
+        !self.told && end.as_ref().is_some_and(|(_, at)| at.elapsed() < TELL_WITHIN)
+    }
+
     fn give_up(&mut self, reason: &str) {
         if let Some((_, ending)) = self.waiting.take() {
-            ending.send_replace(Some(Exported { rows: 0, error: Some(reason.to_owned()) }));
+            ending.tell(Exported { rows: 0, error: Some(reason.to_owned()) });
         }
     }
 }
@@ -111,11 +146,17 @@ impl Exports {
             too_many -= usize::from(forget);
             !forget
         });
-        let (ending, end) = watch::channel(None);
+        let ending = Ending(watch::Sender::new(None));
+        let end = ending.subscribe();
         let until = Instant::now() + self.begin_within;
         let waiting = Some((order, ending));
-        kept.exports.push_back(Export { key: key.clone(), waiting, until, end });
+        kept.exports.push_back(Export { key: key.clone(), waiting, until, end, told: false });
         Ok(key)
+    }
+
+    /// Whether one goes on, can still begin, or has just ended and nobody knows how.
+    pub fn any_open(&self) -> bool {
+        self.lock().exports.iter().any(|export| export.is_open() || export.is_awaited())
     }
 
     /// Takes the order, which only one download can have.
@@ -129,7 +170,7 @@ impl Exports {
         match export.waiting.take() {
             Some((order, ending)) => Ok(Download { order, ending, stops }),
             None => {
-                let error = export.end.borrow().as_ref().and_then(|end| end.error.clone());
+                let error = export.end.borrow().as_ref().and_then(|(end, _)| end.error.clone());
                 Err(error.map_or(NotBegun::Taken, NotBegun::Ended))
             }
         }
@@ -143,10 +184,9 @@ impl Exports {
         if Instant::now() >= export.until {
             export.give_up(&self.late());
         }
-        // In this order, because it can end in between.
-        let without_a_word = export.end.has_changed().is_err();
-        let ended = export.end.borrow().clone();
-        Ok(ended.or_else(|| without_a_word.then(stopped)))
+        let ended = export.end.borrow().as_ref().map(|(exported, _)| exported.clone());
+        export.told |= ended.is_some();
+        Ok(ended)
     }
 
     /// Ends the exports whose downloads have not begun, and counts one more stop.
@@ -176,12 +216,58 @@ impl Exports {
 
 /// Waits until the export has ended, also when it stopped without a word.
 pub async fn ended(mut end: End) -> Exported {
-    match end.wait_for(Option::is_some).await {
-        Ok(exported) => exported.clone().unwrap_or_else(stopped),
-        Err(_) => stopped(),
-    }
+    let end = end.wait_for(Option::is_some).await.ok();
+    end.and_then(|end| end.clone()).map_or_else(stopped, |(exported, _)| exported)
 }
 
 fn stopped() -> Exported {
     Exported { rows: 0, error: Some("The export stopped.".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::export::Format, *};
+    use tokio::time::advance;
+
+    fn order() -> Order {
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        Order { result_id: 1, name: "t".into(), choices }
+    }
+
+    /// Several that nobody asks about count no longer than one, and only from when they ended.
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_export_counts_for_five_seconds() {
+        let whole = Exported { rows: 1, error: None };
+        let ways: [fn(&Exports, &str, Exported); 3] = [
+            |exports, key, whole| {
+                exports.begin(key).unwrap().ending.tell(whole);
+            },
+            // It stops without a word.
+            |exports, key, _| drop(exports.begin(key).unwrap()),
+            |exports, _, _| exports.give_up("The export was cancelled."),
+        ];
+        for how in ways {
+            let exports = Exports::new(BEGIN_WITHIN);
+            for _ in 0..3 {
+                let key = exports.add(order()).unwrap();
+                how(&exports, &key, whole.clone());
+            }
+            assert!(exports.any_open());
+            advance(Duration::from_secs(4)).await;
+            assert!(exports.any_open());
+            advance(Duration::from_secs(2)).await;
+            assert!(!exports.any_open());
+
+            // Nobody looks until long after it has ended.
+            let key = exports.add(order()).unwrap();
+            how(&exports, &key, whole.clone());
+            advance(Duration::from_secs(3600)).await;
+            assert!(!exports.any_open());
+
+            let key = exports.add(order()).unwrap();
+            how(&exports, &key, whole.clone());
+            assert!(exports.end(&key).unwrap().is_some());
+            assert!(!exports.any_open());
+        }
+    }
 }

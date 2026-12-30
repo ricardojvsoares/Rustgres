@@ -330,6 +330,8 @@ pub enum FailKind {
     Connection,
     /// Nothing listens at the address.
     Refused,
+    /// The SSH server does not have the key that the user has confirmed.
+    SshKey,
     /// Rustgres does not support the statement.
     Rejected,
     /// The result is closed. Running the query again gives a new one.

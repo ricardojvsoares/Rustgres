@@ -73,6 +73,15 @@ impl Catalogs {
         Some(entry.client.clone())
     }
 
+    /// Closes the connection if it was opened with other settings than these. Requests that use it
+    /// keep it to their end.
+    pub fn follow(&self, id: &str, config: Option<&ConnConfig>) {
+        let mut entries = lock(&self.entries);
+        if entries.get(id).is_some_and(|entry| Some(&entry.config) != config) {
+            entries.remove(id);
+        }
+    }
+
     pub fn close(&self, id: &str) {
         lock(&self.entries).remove(id);
     }

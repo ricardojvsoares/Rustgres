@@ -1,14 +1,16 @@
 //! One SSH connection for everybody who uses the same saved connection.
 
-use super::{SshServer, Tunnel, TunnelFail};
+use super::{SshServer, Tunnel, TunnelFail, failed};
 use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared, WeakShared},
 };
 use std::{
+    collections::HashMap,
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
+use tokio::sync::watch;
 
 type Attempt = BoxFuture<'static, Result<Arc<Tunnel>, TunnelFail>>;
 
@@ -17,18 +19,26 @@ type Attempt = BoxFuture<'static, Result<Arc<Tunnel>, TunnelFail>>;
 pub struct SharedTunnel {
     server: SshServer,
     state: Arc<Mutex<State>>,
+    /// Whether it may not open any more. Only changed while `state` is locked.
+    ended: watch::Sender<bool>,
 }
 
 #[derive(Default)]
 struct State {
-    open: Weak<Tunnel>,
+    /// Only the last one gets new users. There are others while something still uses a tunnel whose
+    /// server no longer answers.
+    opened: Vec<Weak<Tunnel>>,
     /// Exists while somebody waits for it, so an attempt that nobody waits for any more ends.
     attempt: Option<WeakShared<Attempt>>,
 }
 
 impl SharedTunnel {
     pub fn new(server: SshServer) -> SharedTunnel {
-        SharedTunnel { server, state: Arc::default() }
+        SharedTunnel { server, state: Arc::default(), ended: watch::Sender::new(false) }
+    }
+
+    pub fn server(&self) -> &SshServer {
+        &self.server
     }
 
     /// Everybody who asks while a login is on its way gets the result of that one. Servers limit
@@ -36,7 +46,11 @@ impl SharedTunnel {
     pub async fn get(&self) -> Result<Arc<Tunnel>, TunnelFail> {
         let attempt = {
             let mut state = lock(&self.state);
-            if let Some(tunnel) = state.open.upgrade().filter(|tunnel| tunnel.is_usable()) {
+            if *self.ended.borrow() {
+                return Err(deleted());
+            }
+            let last = state.opened.last().and_then(Weak::upgrade);
+            if let Some(tunnel) = last.filter(|tunnel| tunnel.is_usable()) {
                 return Ok(tunnel);
             }
             // One that has failed is over, even if somebody has not picked up the result yet.
@@ -52,16 +66,69 @@ impl SharedTunnel {
 
     fn attempt(&self) -> Shared<Attempt> {
         let (server, state) = (self.server.clone(), self.state.clone());
+        let mut ended = self.ended.subscribe();
         let work = async move {
-            let tunnel = Tunnel::open(&server).await?;
-            lock(&state).open = Arc::downgrade(&tunnel);
+            let tunnel = tokio::select! {
+                tunnel = Tunnel::open(&server) => tunnel?,
+                _ = ended.wait_for(|ended| *ended) => return Err(deleted()),
+            };
+            let mut state = lock(&state);
+            if *ended.borrow() {
+                return Err(deleted());
+            }
+            state.opened.retain(|tunnel| tunnel.strong_count() > 0);
+            state.opened.push(Arc::downgrade(&tunnel));
             Ok(tunnel)
         };
         work.boxed().shared()
     }
+
+    /// Closes the tunnel for everybody who uses it, and never opens it again.
+    fn end(&self) {
+        let state = lock(&self.state);
+        self.ended.send_replace(true);
+        state.opened.iter().filter_map(Weak::upgrade).for_each(|tunnel| tunnel.end());
+    }
 }
 
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+fn deleted() -> TunnelFail {
+    failed("The connection was deleted.").into()
+}
+
+/// The tunnels of the saved connections, by the connection's id. It keeps none alive. Usually there
+/// is one for each connection, and more only while something still uses earlier settings.
+#[derive(Default)]
+pub struct Tunnels {
+    entries: Mutex<HashMap<String, Vec<Weak<SharedTunnel>>>>,
+}
+
+impl Tunnels {
+    /// Returns the connection's tunnel to this server, so that everybody shares it. Nobody may
+    /// delete the connection meanwhile, or `end` could miss it.
+    pub fn of(&self, connection: &str, server: SshServer) -> Arc<SharedTunnel> {
+        let mut entries = lock(&self.entries);
+        entries.retain(|_, tunnels| {
+            tunnels.retain(|tunnel| tunnel.strong_count() > 0);
+            !tunnels.is_empty()
+        });
+        let tunnels = entries.entry(connection.to_owned()).or_default();
+        let known = tunnels.iter().filter_map(Weak::upgrade).find(|known| known.server == server);
+        known.unwrap_or_else(|| {
+            let tunnel = Arc::new(SharedTunnel::new(server));
+            tunnels.push(Arc::downgrade(&tunnel));
+            tunnel
+        })
+    }
+
+    /// Ends every tunnel of a connection that was deleted. Even a request that has read the settings
+    /// before cannot use them any more.
+    pub fn end(&self, connection: &str) {
+        let tunnels = lock(&self.entries).remove(connection).unwrap_or_default();
+        tunnels.iter().filter_map(Weak::upgrade).for_each(|tunnel| tunnel.end());
+    }
+}
+
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -84,7 +151,10 @@ impl fmt::Debug for SharedTunnel {
 mod tests {
     use super::*;
     use crate::{
-        pg::tunnel::{KEY_KINDS, LOGIN_TIMEOUT, Login, NO_ANSWER, Proof},
+        pg::{
+            event::PgFail,
+            tunnel::{KEY_KINDS, LOGIN_TIMEOUT, Login, NO_ANSWER, Proof},
+        },
         secret::Secret,
     };
     use russh::{
@@ -97,7 +167,8 @@ mod tests {
         time::Duration,
     };
     use tokio::{
-        io::{self, AsyncWriteExt},
+        io::{self, AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
         sync::Notify,
         time::{Instant, sleep, timeout},
     };
@@ -222,6 +293,79 @@ mod tests {
         (server, tunnel, serving.unwrap())
     }
 
+    fn nowhere() -> SshServer {
+        SshServer {
+            host: "nowhere.invalid".into(),
+            port: 22,
+            user: "ana".into(),
+            login: Login::Password("secret".into()),
+            approved: None,
+        }
+    }
+
+    #[test]
+    fn a_connection_has_one_tunnel_to_each_server() {
+        let tunnels = Tunnels::default();
+        let first = tunnels.of("a", nowhere());
+        assert!(Arc::ptr_eq(&first, &tunnels.of("a", nowhere())));
+        assert!(!Arc::ptr_eq(&first, &tunnels.of("b", nowhere())));
+        let other = SshServer { login: Login::Password("new".into()), ..nowhere() };
+        let changed = tunnels.of("a", other);
+        assert!(!Arc::ptr_eq(&first, &changed));
+
+        // The secrets leave the memory with the last user.
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        drop(changed);
+        tunnels.of("c", nowhere());
+        assert!(!lock(&tunnels.entries).contains_key("a"), "nothing piles up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tunnels_of_a_deleted_connection_end_at_once() {
+        let (server, tunnel, serving) = tunnel(Manner::Quiet, Arc::default()).await;
+        let tunnels = Tunnels::default();
+        let shared = tunnels.of("a", server.clone());
+        lock(&shared.state).opened.push(Arc::downgrade(&tunnel));
+        // One that was opened after the first server had stopped answering.
+        let (_, second, serving_second) = self::tunnel(Manner::Quiet, Arc::default()).await;
+        lock(&shared.state).opened.push(Arc::downgrade(&second));
+        let other = tunnels.of("b", server);
+        let mut stream = tunnel.stream("db", 5432).await.unwrap();
+        tunnels.end("a");
+        for serving in [serving.boxed_local(), serving_second.boxed_local()] {
+            assert!(timeout(Duration::from_secs(1), serving).await.is_ok(), "it is still open");
+        }
+        // Its users still exist, but nothing works any more.
+        assert!(stream.write_all(b"x").await.is_err() || stream.flush().await.is_err());
+        assert!(tunnel.is_closed());
+        let fail = PgFail::from(shared.get().await.err().unwrap());
+        assert_eq!(fail.message, "The connection was deleted.");
+        let fail = PgFail::from(other.get().await.err().unwrap());
+        assert_eq!(fail.message, "The SSH server nowhere.invalid was not found.");
+    }
+
+    #[tokio::test]
+    async fn a_login_on_its_way_ends_with_its_connection() {
+        // It takes the call and says nothing.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let tunnels = Tunnels::default();
+        let shared = tunnels.of("a", SshServer { host: "127.0.0.1".into(), port, ..nowhere() });
+        let start = Instant::now();
+        let (result, mut call) = tokio::join!(shared.get(), async {
+            let (call, _) = silent.accept().await.unwrap();
+            tunnels.end("a");
+            call
+        });
+        assert_eq!(PgFail::from(result.err().unwrap()).message, "The connection was deleted.");
+        let mut heard = Vec::new();
+        // The line closes too.
+        let _ = call.read_to_end(&mut heard).await;
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
     // The other tests are in `server/tests`. These would take minutes there, but here the clock
     // jumps ahead whenever everybody waits.
 
@@ -230,7 +374,7 @@ mod tests {
         let (server, tunnel, serving) = tunnel(Manner::Mute, Arc::default()).await;
         assert!(timeout(LOGIN_TIMEOUT, tunnel.stream("db", 5432)).await.is_err());
         let shared = SharedTunnel::new(server);
-        lock(&shared.state).open = Arc::downgrade(&tunnel);
+        lock(&shared.state).opened.push(Arc::downgrade(&tunnel));
         assert!(shared.get().await.is_ok(), "the server may only be slow");
         sleep(NO_ANSWER).await;
         // It tries to open another one, but nobody is at this address.

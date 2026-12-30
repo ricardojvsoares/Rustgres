@@ -27,15 +27,25 @@ connection is running. Both give up after 10 seconds without an answer.
 
 - Each tab has its own, a `Session` in `pg/session.rs`. `pg/registry.rs` finds it
   by tab, and closes it 10 minutes after the browser's last sign of life, unless
-  a statement is still running.
+  a statement is still running. When its saved connection is changed, it closes as
+  soon as nothing uses it.
 - Each saved connection has one more for the schema tree, completion and
   details, in `pg/catalog.rs`. It has short timeouts and an empty `search_path`,
   and does not see a tab's uncommitted changes.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
-  saved connection is deleted. If the connection was changed, the next request
-  undoes it. When Postgres does not stop within 10 seconds, the import ends
-  without its answer.
+  saved connection is changed or deleted. When Postgres does not stop within 10
+  seconds, the import ends without its answer.
+
+Whoever changes a saved connection calls `follow` in `http/connections.rs`, which
+closes what has other settings. So does whoever has just opened something, because
+the connection may have been changed since its settings were read. If it was
+deleted, everything of it closes and the request fails. Results are closed each by
+itself, because a server that does not answer must not hold up the others.
+
+A request takes its turn from the registry before it reads the settings, so that
+an earlier one cannot end the session of a later one. A session that has ended
+knows why, and refuses whatever has not begun on it.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
@@ -43,7 +53,14 @@ sessions, imports and catalog of a saved connection share one SSH connection.
 `pg/tunnel.rs` checks the server's key before it sends anything about the user,
 and logs in. `pg/tunnel/shared.rs` gives everybody who waits the result of one
 login. The channels keep the SSH connection open, so it closes with the last one.
-No saved connection can have an SSH server yet.
+
+- `Tunnels` finds the tunnel of a saved connection by its id. `resolve` in
+  `http/connections.rs` asks it while the stored connection is locked. So when a
+  connection is deleted, no request can open a tunnel for it that nobody ends.
+- Testing a connection uses a tunnel of its own and saves nothing. Only a test can
+  ask the user about the server's key, with a 409. Everybody else gets a failure
+  of the kind `sshKey`.
+- The form has no fields for an SSH server yet.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -87,7 +104,11 @@ all of it. A preview goes the same way and always ends like that.
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.
 `store/upgrade.rs` brings older files up to date in one transaction.
-`store/crypto.rs` encrypts database passwords and the device cookie.
+`store/crypto.rs` encrypts saved passwords, private keys and the device cookie.
+Each text can only be decrypted for the purpose it was encrypted for: the secrets
+of an SSH server for its connection, host, port, user and kind.
+A connection is read and changed as a whole, with its SSH server and its secrets.
+What a change depends on is checked within the transaction that writes it.
 
 **Logging in.** `http/auth.rs` slows down wrong passwords. A login also sets a
 long-lived cookie, `rustgres_device`, that shows the browser has logged in
@@ -157,10 +178,12 @@ downloaded only when it is opened.
   texts needs a cast.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
+- A saved secret goes only where it was entered for, and never in a less safe way.
+  `http/connections/secrets.rs` decides that, for changing and for testing a
+  connection. A new setting that says who receives a secret, or how, belongs there.
 - What an export writes must be read back as it was, whatever the names and values
   are. In a script, a number stands without quotes only when `is_number` says so.
   `tests/export_back.rs` runs the scripts with the real `psql`.
-- A saved password goes only to the host and port it was saved for.
 - Every field that holds a password, a key, or a text with one in it, is a
   `Secret` from `secret.rs`. It prints as stars, so keep `derive(Debug)` on the
   type around it. Never put what `expose` returns, or a part of an address that

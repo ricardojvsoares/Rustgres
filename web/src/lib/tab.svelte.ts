@@ -347,7 +347,7 @@ export class Tab {
 
   /** An error's text. A lost connection takes an open transaction with it. */
   private explained(error: PgFail): string {
-    if (error.kind !== "connection" || this.tx === "auto") return error.message;
+    if (!["connection", "sshKey"].includes(error.kind) || this.tx === "auto") return error.message;
     this.tx = "auto";
     return `${error.message} The open transaction was lost.`;
   }

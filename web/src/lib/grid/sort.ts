@@ -17,7 +17,9 @@ export function sortBy(of: Shown, column: number, descending?: boolean) {
     const off = now && (descending === undefined ? now.descending : now.descending === descending);
     return report(tab.refine(result, { ...result.refinement, sort: off ? [] : [{ column, descending: next }] }));
   }
-  const name = result.columns[column]!.name;
+  const name = result.columns[column]?.name;
+  // A table can have rows but no columns, and the cursor is in the first one all the same.
+  if (name === undefined) return;
   const same = table.sort?.column === name && table.sort.descending === descending;
   if (descending === undefined) report(table.nextSort(name));
   else report(table.reload({ sort: same ? null : { column: name, descending } }));

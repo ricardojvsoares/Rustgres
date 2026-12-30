@@ -270,6 +270,13 @@
       </p>
     </div>
 
+    {#if editing}
+      <p class="full muted">
+        Any change but a new name or colour closes the connections of the open tabs. Statements that are
+        running end first, and open transactions are rolled back.
+      </p>
+    {/if}
+
     {#if failure}
       <div class="full message" role="alert">
         <p class="error">{failure.message}</p>

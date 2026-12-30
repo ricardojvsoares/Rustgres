@@ -17,11 +17,13 @@ pub struct ApiError {
     pub message: String,
     /// What Postgres reported, when it caused the failure.
     pub pg: Option<Box<PgFail>>,
+    /// One more field that some failures have beside `error`.
+    pub beside: Option<Box<(&'static str, Value)>>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        ApiError { status, code, message: message.into(), pg: None }
+        ApiError { status, code, message: message.into(), pg: None, beside: None }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -42,15 +44,18 @@ impl From<PgFail> for ApiError {
         let code = match fail.kind {
             FailKind::Rejected => "rejected",
             FailKind::Expired => "expired",
-            FailKind::Sql | FailKind::Cancelled | FailKind::Connection | FailKind::Refused => {
-                "postgres"
-            }
+            FailKind::Sql
+            | FailKind::Cancelled
+            | FailKind::Connection
+            | FailKind::Refused
+            | FailKind::SshKey => "postgres",
         };
         ApiError {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code,
             message: fail.message.clone(),
             pg: Some(Box::new(fail)),
+            beside: None,
         }
     }
 }
@@ -68,7 +73,12 @@ impl From<StoreError> for ApiError {
 
 impl ApiError {
     pub fn body(&self) -> Value {
-        json!({ "error": { "code": self.code, "message": self.message, "pg": self.pg } })
+        let error = json!({ "code": self.code, "message": self.message, "pg": self.pg });
+        let mut body = json!({ "error": error });
+        if let Some((name, value)) = self.beside.as_deref() {
+            body[*name] = value.clone();
+        }
+        body
     }
 }
 
