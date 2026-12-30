@@ -11,7 +11,7 @@ use common::{
     run,
     ssh::{
         Line, Network, Odd, Reaction, Running, file, key, password, public_key, right_password,
-        ssh, through,
+        ssh, through, way,
     },
     word,
 };
@@ -67,6 +67,82 @@ async fn a_statement_runs_behind_the_ssh_server() {
             let from = output.rows()[0][0].as_str().unwrap().to_owned();
             assert!(hosts.contains(&from), "Postgres was called by {from}, not by {hosts:?}");
         }
+    })
+    .await;
+}
+
+/// The usual server, then the one that only takes passwords, then the one with other keys. The last
+/// two are called from the server before them.
+fn far(first: SshServer) -> SshServer {
+    let near = |port, login| SshServer { host: "localhost".into(), ..ssh(port, login) };
+    let approved = Some(public_key("host-b-ed25519.pub"));
+    way([first, near(23, right_password()), SshServer { approved, ..near(26, key()) }])
+}
+
+#[tokio::test]
+async fn all_works_behind_two_jump_hosts() {
+    both_with_tls(|db| async move {
+        let mut db = through(&db, far(ssh(22, key())));
+        db.config.ca_cert = Some(file("pg/ca.crt"));
+        for mode in [Disable, VerifyFull] {
+            db.config.ssl_mode = mode;
+            let session = db.session().await;
+            // Far more than fits into a channel at once.
+            let text = "select n, repeat('x', 200) from generate_series(1, 100000) n";
+            let count = format!("select count(*), sum(length(repeat)) from ({text}) t(n, repeat)");
+            assert_eq!(*run(&session, &count).await.ok().rows()[0], json!(["100000", "20000000"]));
+            let connected = db.config.connect().await.unwrap();
+            assert_eq!(connected.client.query(text, &[]).await.unwrap().len(), 100_000);
+            assert_eq!(stop(&db, &session).await, "The statement was cancelled.", "{mode:?}");
+            assert_eq!(run(&session, "select 1").await.ok().rows()[0][0], "1");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_jump_host_that_leads_nowhere_is_named() {
+    both(|db| async move {
+        // It takes the login, but no connections to others.
+        let behind = SshServer { host: "localhost".into(), ..ssh(22, key()) };
+        let fail = refused(&through(&db, way([ssh(25, key()), behind]))).await;
+        assert_eq!(
+            fail.message,
+            "Jump host 1: The SSH server does not allow connections to localhost:22."
+        );
+        // Nothing listens there.
+        let behind = SshServer { host: "localhost".into(), ..ssh(1, key()) };
+        let fail = refused(&through(&db, way([ssh(22, key()), behind]))).await;
+        assert!(
+            fail.message.starts_with("Jump host 1: The SSH server could not reach localhost:1:")
+        );
+        // Only the second one does not know this login.
+        let behind = SshServer { host: "localhost".into(), ..ssh(23, password(&word())) };
+        let last = SshServer { host: "localhost".into(), ..ssh(22, key()) };
+        let fail = refused(&through(&db, way([ssh(22, key()), behind, last]))).await;
+        assert!(fail.message.starts_with("Jump host 2: "), "{}", fail.message);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_jump_host_is_named_and_dialled_again() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let far = through(&db, far(line.server()));
+        let tabs = Registry::new(Limits::default());
+        let session = tabs.get_or_open("one", "shop", &far.config).await.unwrap();
+        let (output, ()) = tokio::join!(run(&session, "select pg_sleep(60)"), async {
+            until(&db.client().await, &running("FETCH 10 ")).await;
+            line.set(Network::Cut);
+        });
+        assert_eq!(output.one("failed")["error"]["kind"], "connection");
+        assert_eq!(reason(&output), format!("Jump host 1: {}", line.lost()));
+        line.until_closed().await;
+        line.set(Network::Works);
+        let session = tabs.get_or_open("one", "shop", &far.config).await.unwrap();
+        assert_eq!(run(&session, "select 1").await.ok().rows()[0][0], "1");
+        assert_eq!(line.made(), 2);
     })
     .await;
 }

@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use russh::keys::PublicKey;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
+use std::iter;
 
 /// A stricter mode is greater.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -69,6 +70,8 @@ pub struct SavedSsh {
     pub has_password: bool,
     pub has_private_key: bool,
     pub has_passphrase: bool,
+    /// The jump host before it.
+    pub through: Option<Box<SavedSsh>>,
 }
 
 fn shown<S: Serializer>(key: &Option<PublicKey>, to: S) -> std::result::Result<S::Ok, S::Error> {
@@ -92,6 +95,11 @@ impl SshLogin {
 }
 
 impl SavedSsh {
+    /// This server, which has position 0, then the jump host before it, and so on.
+    pub fn back(&self) -> impl Iterator<Item = &SavedSsh> {
+        iter::successors(Some(self), |server| server.through.as_deref())
+    }
+
     /// Whether secrets that were entered for this server are for the other one too.
     pub fn is_same_login(&self, other: &SavedSsh) -> bool {
         (&self.host, self.port, &self.user) == (&other.host, other.port, &other.user)
@@ -108,10 +116,22 @@ impl SavedSsh {
 pub struct Secrets {
     /// The database's.
     pub password: Option<Secret>,
-    pub ssh_password: Option<Secret>,
+    /// Those of the SSH servers, by position. What is missing keeps the saved ones.
+    pub ssh: Vec<SshSecrets>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SshSecrets {
+    pub password: Option<Secret>,
     /// A new key also removes the saved passphrase.
     pub private_key: Option<Secret>,
     pub passphrase: Option<Secret>,
+}
+
+impl Secrets {
+    pub fn ssh(&self, position: usize) -> SshSecrets {
+        self.ssh.get(position).cloned().unwrap_or_default()
+    }
 }
 
 /// A saved connection as it was at one moment. Each secret is decrypted only when it is asked for.
@@ -125,10 +145,11 @@ pub struct Stored {
 #[derive(Default)]
 struct Encrypted {
     password: Option<Vec<u8>>,
-    ssh: EncryptedSsh,
+    /// By position.
+    ssh: Vec<EncryptedSsh>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct EncryptedSsh {
     password: Option<Vec<u8>>,
     private_key: Option<Vec<u8>>,
@@ -145,21 +166,34 @@ impl Stored {
         self.decrypt(&self.settings.id, &self.encrypted.password)
     }
 
-    pub fn ssh_password(&self) -> Result<Option<Secret>> {
-        self.decrypt_ssh(PASSWORD, &self.encrypted.ssh.password)
+    /// The password that was entered for this SSH server, if there is one.
+    pub fn ssh_password(&self, server: &SavedSsh) -> Result<Option<Secret>> {
+        self.decrypt_ssh(server, PASSWORD, self.encrypted_for(server).password)
     }
 
-    pub fn private_key(&self) -> Result<Option<Secret>> {
-        self.decrypt_ssh(PRIVATE_KEY, &self.encrypted.ssh.private_key)
+    pub fn private_key(&self, server: &SavedSsh) -> Result<Option<Secret>> {
+        self.decrypt_ssh(server, PRIVATE_KEY, self.encrypted_for(server).private_key)
     }
 
-    pub fn passphrase(&self) -> Result<Option<Secret>> {
-        self.decrypt_ssh(PASSPHRASE, &self.encrypted.ssh.passphrase)
+    pub fn passphrase(&self, server: &SavedSsh) -> Result<Option<Secret>> {
+        self.decrypt_ssh(server, PASSPHRASE, self.encrypted_for(server).passphrase)
     }
 
-    fn decrypt_ssh(&self, name: &str, secret: &Option<Vec<u8>>) -> Result<Option<Secret>> {
-        let Some(ssh) = &self.settings.ssh else { return Ok(None) };
-        self.decrypt(&ssh.purpose(&self.settings.id, name), secret)
+    /// What was encrypted for another server cannot be read for this one.
+    fn encrypted_for(&self, server: &SavedSsh) -> EncryptedSsh {
+        let servers = self.settings.ssh.iter().flat_map(SavedSsh::back);
+        let mut both = servers.zip(&self.encrypted.ssh);
+        let found = both.find(|(saved, _)| saved.is_same_login(server));
+        found.map(|(_, encrypted)| encrypted.clone()).unwrap_or_default()
+    }
+
+    fn decrypt_ssh(
+        &self,
+        server: &SavedSsh,
+        name: &str,
+        secret: Option<Vec<u8>>,
+    ) -> Result<Option<Secret>> {
+        self.decrypt(&server.purpose(&self.settings.id, name), &secret)
     }
 
     fn decrypt(&self, purpose: &str, secret: &Option<Vec<u8>>) -> Result<Option<Secret>> {
@@ -169,16 +203,19 @@ impl Stored {
 }
 
 const SELECT: &str =
-    "SELECT id, name, c.host, c.port, database, c.user, ssl_mode, ca_cert, read_only, color,
-            default_schema, c.password, s.host, s.port, s.user, login, approved_key, s.password,
-            private_key, passphrase
-     FROM connections c LEFT JOIN ssh_servers s ON connection_id = id AND position = 0";
+    "SELECT id, name, host, port, database, user, ssl_mode, ca_cert, read_only, color,
+            default_schema, password
+     FROM connections";
+
+const SELECT_SSH: &str =
+    "SELECT host, port, user, login, approved_key, password, private_key, passphrase
+     FROM ssh_servers WHERE connection_id = ?1 ORDER BY position";
 
 impl Store {
     pub fn list_connections(&self) -> Result<Vec<SavedConnection>> {
         let db = self.db();
         let mut query = db.prepare_cached(&format!("{SELECT} ORDER BY name COLLATE NOCASE, id"))?;
-        let rows = query.query_map([], |row| Ok(self.stored(row)?.settings))?;
+        let rows = query.query_map([], |row| Ok(self.stored(&db, row)?.settings))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -223,34 +260,16 @@ impl Store {
         Ok(changed.map(|changed| changed.settings))
     }
 
-    fn stored(&self, row: &Row) -> rusqlite::Result<Stored> {
-        let encrypted = Encrypted {
-            password: row.get(11)?,
-            ssh: EncryptedSsh {
-                password: row.get(17)?,
-                private_key: row.get(18)?,
-                passphrase: row.get(19)?,
-            },
-        };
-        let ssh = match row.get(12)? {
-            None => None,
-            Some(host) => Some(SavedSsh {
-                host,
-                port: row.get(13)?,
-                user: row.get(14)?,
-                // Fall back to the way that does not send a secret.
-                login: match row.get::<_, String>(15)?.as_str() {
-                    "password" => SshLogin::Password,
-                    _ => SshLogin::Key,
-                },
-                approved: host_key::read(&row.get::<_, String>(16)?).ok(),
-                has_password: encrypted.ssh.password.is_some(),
-                has_private_key: encrypted.ssh.private_key.is_some(),
-                has_passphrase: encrypted.ssh.passphrase.is_some(),
-            }),
-        };
+    fn stored(&self, db: &Connection, row: &Row) -> rusqlite::Result<Stored> {
+        let id: String = row.get(0)?;
+        let mut query = db.prepare_cached(SELECT_SSH)?;
+        let servers = query.query_map([&id], ssh_server)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let (servers, ssh): (Vec<_>, Vec<_>) = servers.into_iter().unzip();
+        // The last one is called first.
+        let join = |before, server| SavedSsh { through: Some(Box::new(before)), ..server };
+        let encrypted = Encrypted { password: row.get(11)?, ssh };
         let settings = SavedConnection {
-            id: row.get(0)?,
+            id,
             name: row.get(1)?,
             host: row.get(2)?,
             port: row.get(3)?,
@@ -263,24 +282,21 @@ impl Store {
             color: row.get(9)?,
             default_schema: row.get(10)?,
             has_password: encrypted.password.is_some(),
-            ssh,
+            ssh: servers.into_iter().rev().reduce(join),
         };
         Ok(Stored { settings, encrypted, cipher: self.cipher() })
     }
 
     fn read_connection(&self, db: &Connection, id: &str) -> Result<Option<Stored>> {
         let mut query = db.prepare_cached(&format!("{SELECT} WHERE id = ?1"))?;
-        Ok(query.query_row([id], |row| self.stored(row)).optional()?)
+        Ok(query.query_row([id], |row| self.stored(db, row)).optional()?)
     }
 
     /// Belongs into a transaction.
     fn write_connection(&self, db: &Connection, c: &SavedConnection, new: &Secrets) -> Result<()> {
         let saved = self.read_connection(db, &c.id)?;
-        let (saved_ssh, encrypted) = match saved {
-            Some(saved) => (saved.settings.ssh, saved.encrypted),
-            None => Default::default(),
-        };
-        let password = self.choose(&c.id, &new.password, encrypted.password)?;
+        let old_password = saved.as_ref().and_then(|saved| saved.encrypted.password.clone());
+        let password = self.choose(&c.id, &new.password, old_password)?;
         db.execute(
             "INSERT INTO connections (id, name, host, port, database, user, ssl_mode, ca_cert,
                                       read_only, color, default_schema, password)
@@ -304,42 +320,44 @@ impl Store {
             ],
         )?;
         db.execute("DELETE FROM ssh_servers WHERE connection_id = ?1", [&c.id])?;
-        let Some(ssh) = &c.ssh else { return Ok(()) };
-        // What was encrypted for another server cannot be read for this one.
-        let is_same = saved_ssh.is_some_and(|saved| saved.is_same_login(ssh));
-        let old = if is_same { encrypted.ssh } else { EncryptedSsh::default() };
-        let choose =
-            |name, new: &Option<Secret>, old| self.choose(&ssh.purpose(&c.id, name), new, old);
-        let secrets = match ssh.login {
-            SshLogin::Password => EncryptedSsh {
-                password: choose(PASSWORD, &new.ssh_password, old.password)?,
-                ..EncryptedSsh::default()
-            },
-            SshLogin::Key => EncryptedSsh {
-                password: None,
-                private_key: choose(PRIVATE_KEY, &new.private_key, old.private_key)?,
-                passphrase: {
-                    let old = old.passphrase.filter(|_| new.private_key.is_none());
-                    choose(PASSPHRASE, &new.passphrase, old)?
+        for (position, server) in c.ssh.iter().flat_map(SavedSsh::back).enumerate() {
+            let old = saved.as_ref().map(|saved| saved.encrypted_for(server)).unwrap_or_default();
+            let new = new.ssh(position);
+            let choose = |name, new: &Option<Secret>, old| {
+                self.choose(&server.purpose(&c.id, name), new, old)
+            };
+            let secrets = match server.login {
+                SshLogin::Password => EncryptedSsh {
+                    password: choose(PASSWORD, &new.password, old.password)?,
+                    ..EncryptedSsh::default()
                 },
-            },
-        };
-        db.execute(
-            "INSERT INTO ssh_servers (connection_id, position, host, port, user, login, password,
-                                      private_key, passphrase, approved_key)
-             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                c.id,
-                ssh.host,
-                ssh.port,
-                ssh.user,
-                ssh.login.as_str(),
-                secrets.password,
-                secrets.private_key,
-                secrets.passphrase,
-                ssh.approved.as_ref().map(host_key::write).unwrap_or_default(),
-            ],
-        )?;
+                SshLogin::Key => EncryptedSsh {
+                    password: None,
+                    private_key: choose(PRIVATE_KEY, &new.private_key, old.private_key)?,
+                    passphrase: {
+                        let old = old.passphrase.filter(|_| new.private_key.is_none());
+                        choose(PASSPHRASE, &new.passphrase, old)?
+                    },
+                },
+            };
+            db.execute(
+                "INSERT INTO ssh_servers (connection_id, position, host, port, user, login,
+                                          password, private_key, passphrase, approved_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    c.id,
+                    position as i64,
+                    server.host,
+                    server.port,
+                    server.user,
+                    server.login.as_str(),
+                    secrets.password,
+                    secrets.private_key,
+                    secrets.passphrase,
+                    server.approved.as_ref().map(host_key::write).unwrap_or_default(),
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -368,5 +386,54 @@ impl Store {
         tx.execute("DELETE FROM ssh_servers WHERE connection_id = ?1", [id])?;
         tx.execute("DELETE FROM connections WHERE id = ?1", [id])?;
         Ok(tx.commit()?)
+    }
+}
+
+fn ssh_server(row: &Row) -> rusqlite::Result<(SavedSsh, EncryptedSsh)> {
+    let encrypted =
+        EncryptedSsh { password: row.get(5)?, private_key: row.get(6)?, passphrase: row.get(7)? };
+    let server = SavedSsh {
+        host: row.get(0)?,
+        port: row.get(1)?,
+        user: row.get(2)?,
+        // Fall back to the way that does not send a secret.
+        login: match row.get::<_, String>(3)?.as_str() {
+            "password" => SshLogin::Password,
+            _ => SshLogin::Key,
+        },
+        approved: host_key::read(&row.get::<_, String>(4)?).ok(),
+        has_password: encrypted.password.is_some(),
+        has_private_key: encrypted.private_key.is_some(),
+        has_passphrase: encrypted.passphrase.is_some(),
+        through: None,
+    };
+    Ok((server, encrypted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was saved before there were jump hosts must stay readable.
+    #[test]
+    fn a_purpose_names_the_whole_way() {
+        let server = |host: &str, port, through| SavedSsh {
+            host: host.into(),
+            port,
+            user: "ana".into(),
+            login: SshLogin::Key,
+            approved: None,
+            has_password: false,
+            has_private_key: false,
+            has_passphrase: false,
+            through,
+        };
+        let first = server("a", 22, None);
+        assert_eq!(first.purpose("c1", PASSWORD), r#"["ssh","c1","password","a",22,"ana"]"#);
+        let second = server("b", 23, Some(Box::new(first)));
+        assert_eq!(
+            second.purpose("c1", PRIVATE_KEY),
+            r#"["ssh","c1","private_key","b",23,"ana","a",22,"ana"]"#
+        );
     }
 }

@@ -64,16 +64,19 @@ pub fn check(
 fn keeps_ssh_secret(saved: &SavedConnection, new: &SavedConnection, given: &Secrets) -> bool {
     let (Some(saved), Some(new)) = (&saved.ssh, &new.ssh) else { return false };
     match new.login {
-        SshLogin::Password => saved.has_password && given.ssh_password.is_none(),
+        SshLogin::Password => saved.has_password && given.ssh(0).password.is_none(),
         // A new key also replaces the passphrase.
-        SshLogin::Key => saved.has_private_key && given.private_key.is_none(),
+        SshLogin::Key => saved.has_private_key && given.ssh(0).private_key.is_none(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pg::tunnel::host_key, store::SavedSsh};
+    use crate::{
+        pg::tunnel::host_key,
+        store::{SavedSsh, SshSecrets},
+    };
 
     fn direct() -> SavedConnection {
         SavedConnection {
@@ -103,6 +106,7 @@ mod tests {
             has_password: login == SshLogin::Password,
             has_private_key: login == SshLogin::Key,
             has_passphrase: login == SshLogin::Key,
+            through: None,
         };
         SavedConnection { ssh: Some(ssh), ..direct() }
     }
@@ -199,9 +203,13 @@ mod tests {
         let new = with(&saved, &[BOTH[0]]);
         let password = || Some("p".into());
         let only_password = Secrets { password: password(), ..Secrets::default() };
-        let only_key = Secrets { private_key: password(), ..Secrets::default() };
-        let passphrase = Secrets { passphrase: password(), ..only_password.clone() };
-        let other = Secrets { ssh_password: password(), ..only_password.clone() };
+        let ssh = |secrets| vec![secrets];
+        let key = SshSecrets { private_key: password(), ..SshSecrets::default() };
+        let only_key = Secrets { ssh: ssh(key), ..Secrets::default() };
+        let passphrase = SshSecrets { passphrase: password(), ..SshSecrets::default() };
+        let passphrase = Secrets { ssh: ssh(passphrase), ..only_password.clone() };
+        let other = SshSecrets { password: password(), ..SshSecrets::default() };
+        let other = Secrets { ssh: ssh(other), ..only_password.clone() };
         let both = Secrets { password: password(), ..only_key.clone() };
         assert_eq!(fields(&saved, &new, &only_password), ["ssh"]);
         assert_eq!(fields(&saved, &new, &only_key), ["password"]);
@@ -209,7 +217,8 @@ mod tests {
         assert_eq!(fields(&saved, &new, &other), ["ssh"], "it logs in with a key");
         assert!(fields(&saved, &new, &both).is_empty());
         // An empty one is an answer too: there is none.
-        let none = Secrets { password: Some("".into()), private_key: Some("".into()), ..both };
+        let empty = SshSecrets { private_key: Some("".into()), ..SshSecrets::default() };
+        let none = Secrets { password: Some("".into()), ssh: ssh(empty) };
         assert!(fields(&saved, &new, &none).is_empty());
 
         let saved = tunnelled(SshLogin::Password);
@@ -220,7 +229,8 @@ mod tests {
 
     fn both_with_key() -> Secrets {
         let secret = || Some("p".into());
-        Secrets { password: secret(), private_key: secret(), ..Secrets::default() }
+        let key = SshSecrets { private_key: secret(), ..SshSecrets::default() };
+        Secrets { password: secret(), ssh: vec![key] }
     }
 
     #[test]
@@ -278,11 +288,60 @@ mod tests {
         }
     }
 
+    /// Behind these jump hosts, the first one that is called first. Each logs in with a password.
+    fn behind(jumps: &[&str]) -> SavedConnection {
+        let mut all = tunnelled(SshLogin::Key);
+        let last = all.ssh.take().unwrap();
+        let server = |host: &&str| SavedSsh {
+            host: (*host).into(),
+            ..tunnelled(SshLogin::Password).ssh.unwrap()
+        };
+        let join = |before, server| SavedSsh { through: Some(Box::new(before)), ..server };
+        let servers = jumps.iter().map(server).chain([last]);
+        SavedConnection { ssh: servers.reduce(join), ..all }
+    }
+
+    #[test]
+    fn a_changed_way_names_each_server_that_would_get_a_secret_of_another() {
+        let nothing = Secrets::default();
+        let from = |saved: &[&str], new: &[&str]| fields(&behind(saved), &behind(new), &nothing);
+        assert!(from(&["a", "b"], &["a", "b"]).is_empty());
+        assert_eq!(from(&["a", "b"], &["x", "b"]), ["password", "jump1", "jump2", "ssh"]);
+        assert_eq!(from(&["a", "b"], &["b", "a"]), ["password", "jump1", "jump2", "ssh"]);
+        assert_eq!(from(&["a", "b"], &["a", "x"]), ["password", "jump2", "ssh"]);
+        assert_eq!(from(&["a", "b"], &["a"]), ["password", "ssh"]);
+        assert_eq!(from(&["a", "b"], &["b"]), ["password", "jump1", "ssh"]);
+        assert_eq!(from(&["a", "b"], &[]), ["password", "ssh"]);
+        // A new one had no secret, so there is nothing to protect.
+        assert_eq!(from(&[], &["a", "b"]), ["password", "ssh"]);
+        assert_eq!(from(&["a"], &["a", "b"]), ["password", "ssh"]);
+
+        let given = |position| {
+            let mut ssh = vec![SshSecrets::default(); 3];
+            ssh[position] = SshSecrets {
+                password: Some("p".into()),
+                private_key: Some("k".into()),
+                ..SshSecrets::default()
+            };
+            Secrets { ssh, ..Secrets::default() }
+        };
+        let (saved, new) = (behind(&["a", "b"]), behind(&["x", "b"]));
+        assert_eq!(fields(&saved, &new, &given(0)), ["password", "jump1", "jump2"]);
+        assert_eq!(fields(&saved, &new, &given(1)), ["password", "jump1", "ssh"]);
+        assert_eq!(fields(&saved, &new, &given(2)), ["password", "jump2", "ssh"]);
+        assert_eq!(
+            asked(&saved, &new, &nothing).unwrap().1,
+            "Enter the secrets of jump host 1, jump host 2, the SSH server and the password again. \
+             The saved ones are only for the previous way to the SSH server."
+        );
+    }
+
     #[test]
     fn the_message_says_why() {
         let nothing = Secrets::default();
         let password = Secrets { password: Some("p".into()), ..Secrets::default() };
-        let key = Secrets { private_key: Some("k".into()), ..Secrets::default() };
+        let key = SshSecrets { private_key: Some("k".into()), ..SshSecrets::default() };
+        let key = Secrets { ssh: vec![key], ..Secrets::default() };
         let message = |changes: &[Change], given: &Secrets| {
             asked(&strict(), &with(&strict(), changes), given).unwrap().1
         };

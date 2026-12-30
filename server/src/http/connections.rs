@@ -10,7 +10,10 @@ use crate::{
         tunnel::{SharedTunnel, SshServer, Tunnels},
     },
     secret::Secret,
-    store::{SavedConnection, Secrets, SshLogin, SslMode, Store, StoreError, Stored},
+    store::{
+        SavedConnection, SavedSsh, Secrets, SshLogin, SshSecrets, SslMode, Store, StoreError,
+        Stored,
+    },
 };
 use axum::{
     Json,
@@ -93,14 +96,14 @@ impl Form {
     ) -> Result<(SavedConnection, Secrets)> {
         let saved_ssh = saved.and_then(|saved| saved.ssh.as_ref());
         let (ssh, secrets) = match &self.ssh {
-            None => (saved_ssh.cloned(), Secrets::default()),
-            Some(None) => (None, Secrets::default()),
+            None => (saved_ssh.cloned(), Vec::new()),
+            Some(None) => (None, Vec::new()),
             Some(Some(form)) => {
                 let (ssh, secrets) = form.apply(saved_ssh)?;
-                (Some(ssh), secrets)
+                (Some(ssh), vec![secrets])
             }
         };
-        let secrets = Secrets { password: self.password.clone(), ..secrets };
+        let secrets = Secrets { password: self.password.clone(), ssh: secrets };
         let settings = SavedConnection {
             id: id.to_owned(),
             name: self.name.clone(),
@@ -120,7 +123,7 @@ impl Form {
             secrets::check(saved, &settings, &secrets)?;
         }
         if let Some(ssh) = &settings.ssh {
-            ssh::check_complete(ssh, &secrets, saved_ssh)?;
+            ssh::check_complete(ssh, &secrets.ssh(0), saved_ssh)?;
         }
         Ok((settings, secrets))
     }
@@ -202,24 +205,30 @@ fn unknown() -> ApiError {
 /// Adds the saved secrets to those that were given. Only what is needed is decrypted, because the
 /// encryption key may have been lost. Whether they may be used for `new` is checked before.
 fn fill(given: Secrets, saved: &Stored, new: &SavedConnection) -> Result<Secrets> {
-    type Read = fn(&Stored) -> std::result::Result<Option<Secret>, StoreError>;
-    let or_saved = |given: Option<Secret>, read: Read| match given {
-        None => read(saved),
-        given => Ok(given),
+    let servers = new.ssh.iter().flat_map(SavedSsh::back).enumerate();
+    let ssh = servers.map(|(position, server)| fill_ssh(given.ssh(position), saved, server));
+    let ssh = ssh.collect::<Result<_>>()?;
+    let password = match given.password {
+        None => saved.password()?,
+        given => given,
     };
-    let password = or_saved(given.password, Stored::password)?;
-    let given = Secrets { password, ..given };
-    Ok(match new.ssh.as_ref().map(|ssh| ssh.login) {
-        None => given,
-        Some(SshLogin::Password) => {
-            let ssh_password = or_saved(given.ssh_password, Stored::ssh_password)?;
-            Secrets { ssh_password, ..given }
+    Ok(Secrets { password, ssh })
+}
+
+fn fill_ssh(given: SshSecrets, saved: &Stored, server: &SavedSsh) -> Result<SshSecrets> {
+    Ok(match server.login {
+        SshLogin::Password if given.password.is_none() => {
+            SshSecrets { password: saved.ssh_password(server)?, ..given }
         }
+        SshLogin::Password => given,
         // The saved passphrase belongs to the saved key.
-        Some(SshLogin::Key) if given.private_key.is_some() => given,
-        Some(SshLogin::Key) => {
-            let passphrase = or_saved(given.passphrase, Stored::passphrase)?;
-            Secrets { private_key: saved.private_key()?, passphrase, ..given }
+        SshLogin::Key if given.private_key.is_some() => given,
+        SshLogin::Key => {
+            let passphrase = match given.passphrase {
+                None => saved.passphrase(server)?,
+                given => given,
+            };
+            SshSecrets { password: None, private_key: saved.private_key(server)?, passphrase }
         }
     })
 }
@@ -241,7 +250,7 @@ fn config(
         ca_cert: c.ca_cert,
         read_only: c.read_only,
         default_schema: c.default_schema,
-        ssh: c.ssh.map(|ssh| tunnel(ssh::server(ssh, secrets))),
+        ssh: c.ssh.map(|ssh| tunnel(ssh::server(ssh, secrets.ssh))),
     }
 }
 
@@ -297,9 +306,7 @@ pub async fn create(
     getrandom::fill(&mut bytes).map_err(|e| ApiError::internal(e.to_string()))?;
     let id = format!("c{:016x}", u64::from_be_bytes(bytes));
     let (settings, secrets) = form.check()?.apply_approved(&id, None)?;
-    if let Some(key) = &secrets.private_key {
-        ssh::check_key(key, &secrets.passphrase).await?;
-    }
+    ssh::check_keys(&settings, &secrets.ssh).await?;
     app.with_store(move |store| {
         store.save_connection(&settings, &secrets)?;
         Ok(Json(store.connection(&settings.id)?.ok_or_else(unknown)?.settings))
@@ -314,13 +321,15 @@ pub async fn update(
 ) -> Result<Json<SavedConnection>> {
     refuse_env(&id)?;
     let form = form.check()?;
-    let key = checked_key(&app, &id, &form).await?;
+    let keys = checked_keys(&app, &id, &form).await?;
     let all = app.clone();
     app.with_store(move |store| {
         // Another change may have come since the key was read, so everything is checked again.
         let change = |saved: &SavedConnection| -> Result<_> {
             let (settings, secrets) = form.apply_approved(&saved.id, Some(saved))?;
-            Ok((settings, Secrets { private_key: key, ..secrets }))
+            let both = secrets.ssh.into_iter().zip(keys);
+            let ssh = both.map(|(given, private_key)| SshSecrets { private_key, ..given });
+            Ok((settings, Secrets { password: secrets.password, ssh: ssh.collect() }))
         };
         let changed = store.change_connection(&id, change)?.ok_or_else(unknown)?;
         follow_in(&all, store, &id)?;
@@ -329,25 +338,26 @@ pub async fn update(
     .await
 }
 
-/// Checks that a new private key or passphrase works, before anything is changed. Returns the key to
-/// save. With a new passphrase that is always the one that it opens, even if it was saved before.
-async fn checked_key(app: &AppState, id: &str, form: &Form) -> Result<Option<Secret>> {
+/// Checks that new private keys and passphrases work, before anything is changed. Returns the keys to
+/// save, by position. With a new passphrase that is always the one that it opens, even if it was
+/// saved before.
+async fn checked_keys(app: &AppState, id: &str, form: &Form) -> Result<Vec<Option<Secret>>> {
     let (id, form) = (id.to_owned(), form.clone());
-    let secrets = app
+    let (settings, secrets) = app
         .with_store(move |store| {
             let saved = store.connection(&id)?.ok_or_else(unknown)?;
             let (settings, given) = form.apply_approved(&id, Some(&saved.settings))?;
-            if given.private_key.is_none() && given.passphrase.is_none() {
-                return Ok(None);
-            }
-            // The password is not needed, and may be lost.
-            let given = Secrets { password: Some("".into()), ..given };
-            fill(given, &saved, &settings).map(Some)
+            let servers = settings.ssh.iter().flat_map(SavedSsh::back).enumerate();
+            let ssh = servers.map(|(position, server)| match given.ssh(position) {
+                SshSecrets { private_key: None, passphrase: None, .. } => Ok(SshSecrets::default()),
+                given => fill_ssh(given, &saved, server),
+            });
+            let ssh = ssh.collect::<Result<Vec<_>>>()?;
+            Ok((settings, ssh))
         })
         .await?;
-    let Some(Secrets { private_key: Some(key), passphrase, .. }) = secrets else { return Ok(None) };
-    ssh::check_key(&key, &passphrase).await?;
-    Ok(Some(key))
+    ssh::check_keys(&settings, &secrets).await?;
+    Ok(secrets.into_iter().map(|secrets| secrets.private_key).collect())
 }
 
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {

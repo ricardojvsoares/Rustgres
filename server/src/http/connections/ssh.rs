@@ -7,7 +7,7 @@ use crate::{
         tunnel::{self, Login, SshServer, TunnelFail, host_key},
     },
     secret::Secret,
-    store::{SavedSsh, Secrets, SshLogin},
+    store::{SavedConnection, SavedSsh, SshLogin, SshSecrets},
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
@@ -56,7 +56,7 @@ impl SshForm {
     }
 
     /// The new settings, and only those secrets that the chosen way to log in needs.
-    pub fn apply(&self, saved: Option<&SavedSsh>) -> Result<(SavedSsh, Secrets)> {
+    pub fn apply(&self, saved: Option<&SavedSsh>) -> Result<(SavedSsh, SshSecrets)> {
         let approved = match &self.approved_key {
             Some(key) => Some(host_key::read(key).map_err(ApiError::invalid)?),
             None => saved
@@ -72,15 +72,16 @@ impl SshForm {
             has_password: false,
             has_private_key: false,
             has_passphrase: false,
+            through: None,
         };
         let secrets = match self.login {
             SshLogin::Password => {
-                Secrets { ssh_password: self.password.clone(), ..Secrets::default() }
+                SshSecrets { password: self.password.clone(), ..SshSecrets::default() }
             }
-            SshLogin::Key => Secrets {
+            SshLogin::Key => SshSecrets {
+                password: None,
                 private_key: self.private_key.clone(),
                 passphrase: self.passphrase.clone(),
-                ..Secrets::default()
             },
         };
         Ok((ssh, secrets))
@@ -93,11 +94,11 @@ fn is_given(secret: &Option<Secret>) -> bool {
 
 /// Checks that there is something to log in with. Whether a saved secret may be used is checked
 /// before.
-pub fn check_complete(new: &SavedSsh, given: &Secrets, saved: Option<&SavedSsh>) -> Result<()> {
+pub fn check_complete(new: &SavedSsh, given: &SshSecrets, saved: Option<&SavedSsh>) -> Result<()> {
     let saved = saved.filter(|saved| new.is_same_login(saved));
     let (given, is_saved, message) = match new.login {
         SshLogin::Password => (
-            &given.ssh_password,
+            &given.password,
             saved.is_some_and(|saved| saved.has_password),
             "Enter the password of the SSH server.",
         ),
@@ -111,11 +112,23 @@ pub fn check_complete(new: &SavedSsh, given: &Secrets, saved: Option<&SavedSsh>)
     if is_there { Ok(()) } else { Err(ApiError::invalid(message)) }
 }
 
-/// Opens a private key, only to see that this works.
-pub async fn check_key(key: &Secret, passphrase: &Option<Secret>) -> Result<()> {
-    let passphrase = passphrase.clone().filter(|_| is_given(passphrase));
-    let read = tunnel::read_key(key.clone(), passphrase).await;
-    read.map(|_| ()).map_err(|fail| ApiError::invalid(fail.message))
+/// Opens the private keys, by position, only to see that this works.
+pub async fn check_keys(settings: &SavedConnection, secrets: &[SshSecrets]) -> Result<()> {
+    let servers = settings.ssh.iter().flat_map(SavedSsh::back).enumerate();
+    for ((position, server), secrets) in servers.zip(secrets) {
+        let Some(key) = &secrets.private_key else { continue };
+        let passphrase = secrets.passphrase.clone().filter(|_| is_given(&secrets.passphrase));
+        let read = tunnel::read_key(key.clone(), passphrase).await;
+        read.map_err(|fail| {
+            ApiError::invalid(tunnel::about(jump(position, server), fail.message))
+        })?;
+    }
+    Ok(())
+}
+
+/// The number of a jump host, counted from the first one that is called.
+fn jump(position: usize, server: &SavedSsh) -> Option<usize> {
+    (position > 0).then(|| server.back().count())
 }
 
 /// Turns an unknown key into the question whether it is the right one. Whoever says yes sends the
@@ -141,11 +154,16 @@ pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
     ApiError { beside, ..ApiError::new(StatusCode::CONFLICT, code, message) }
 }
 
-/// The way to a server whose secrets are all there.
-pub fn server(ssh: SavedSsh, secrets: Secrets) -> SshServer {
+/// The way to a server whose secrets are all there, by position.
+pub fn server(ssh: SavedSsh, secrets: Vec<SshSecrets>) -> SshServer {
+    reached_with(ssh, &mut secrets.into_iter())
+}
+
+fn reached_with(ssh: SavedSsh, all: &mut impl Iterator<Item = SshSecrets>) -> SshServer {
+    let secrets = all.next().unwrap_or_default();
     let or_empty = |secret: Option<Secret>| secret.unwrap_or_else(|| "".into());
     let login = match ssh.login {
-        SshLogin::Password => Login::Password(or_empty(secrets.ssh_password)),
+        SshLogin::Password => Login::Password(or_empty(secrets.password)),
         SshLogin::Key => Login::Key {
             key: or_empty(secrets.private_key),
             passphrase: secrets.passphrase.filter(|passphrase| !passphrase.expose().is_empty()),
@@ -157,6 +175,6 @@ pub fn server(ssh: SavedSsh, secrets: Secrets) -> SshServer {
         user: ssh.user,
         login,
         approved: ssh.approved,
-        through: None,
+        through: ssh.through.map(|before| Box::new(reached_with(*before, all))),
     }
 }

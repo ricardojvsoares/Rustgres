@@ -9,7 +9,7 @@ mod saved;
 mod upgrade;
 
 use crate::secret::{Secret, reveal};
-pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Stored};
+pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SshSecrets, SslMode, Stored};
 pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
 use rusqlite::{Connection, OptionalExtension, Row, params};
