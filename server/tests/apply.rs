@@ -25,7 +25,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_postgres::Client;
 
@@ -379,28 +379,83 @@ async fn an_open_end_is_told_over_http() {
     .await;
 }
 
+/// The ways in which a session ends while something still uses it.
+async fn end_session(app: &App, how: &str, connection: &Value) {
+    match how {
+        "close the tab" => app.delete("/api/tabs/t").await.ok(),
+        "disconnect" => app.post("/api/tabs/t/disconnect", json!({})).await.ok(),
+        _ => {
+            let id = connection.as_str().unwrap();
+            app.delete(&format!("/api/connections/{id}")).await.ok()
+        }
+    };
+}
+
+const ENDS: [&str; 3] = ["close the tab", "disconnect", "delete the connection"];
+
 #[tokio::test]
-async fn closing_the_tab_undoes_what_was_applied() {
+async fn the_end_of_the_session_undoes_what_was_applied() {
     both(|db| async move {
         let client = db.client().await;
         client.batch_execute(ROWS).await.unwrap();
-        let between = Between::new(db.clone()).await;
-        let app = App::new().login().await;
-        let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
-        between.deaf.store(usize::MAX, Ordering::SeqCst);
-        lock(&client, 1).await;
-        let applying = {
-            let app = app.clone();
-            tokio::spawn(async move { app.post("/api/tabs/t/edits/apply", edits).await })
-        };
-        until(&db.client().await, &running("new 1")).await;
-        app.delete("/api/tabs/t").await.ok();
-        client.batch_execute("commit").await.unwrap();
-        let reply = timeout(SOON, applying).await.unwrap();
-        let body = reply.unwrap().json();
-        assert_eq!((&body["error"]["message"], &body["index"]), (&json!(STOPPED), &json!(null)));
-        assert_eq!(body["error"]["pg"]["kind"], "cancelled");
-        assert_eq!(written(&client).await, 0);
+        for how in ENDS {
+            let between = Between::new(db.clone()).await;
+            let app = App::new().login().await;
+            let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
+            let connection = edits["connectionId"].clone();
+            between.deaf.store(usize::MAX, Ordering::SeqCst);
+            lock(&client, 1).await;
+            let applying = {
+                let app = app.clone();
+                tokio::spawn(async move { app.post("/api/tabs/t/edits/apply", edits).await })
+            };
+            until(&db.client().await, &running("new 1")).await;
+            end_session(&app, how, &connection).await;
+            client.batch_execute("commit").await.unwrap();
+            let body = timeout(SOON, applying).await.unwrap().unwrap().json();
+            let told = (&body["error"]["message"], &body["index"]);
+            assert_eq!(told, (&json!(STOPPED), &json!(null)), "{how}");
+            assert_eq!(body["error"]["pg"]["kind"], "cancelled");
+            assert_eq!(written(&client).await, 0, "{how}");
+        }
+    })
+    .await;
+}
+
+/// They wait for a statement of their tab, and get the session only when that has ended.
+#[tokio::test]
+async fn changes_that_wait_are_not_applied_after_the_end_of_the_session() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        for how in ENDS {
+            let between = Between::new(db.clone()).await;
+            let app = App::new().login().await;
+            let edits = reviewed(&app, &between, &db, &[1]).await;
+            let connection = edits["connectionId"].clone();
+            let script = "do $$ begin perform pg_sleep(60); end $$";
+            let script = json!({ "connectionId": connection, "script": script });
+            let end = async {
+                until(&client, &running("pg_sleep(60)")).await;
+                let apply = app.post("/api/tabs/t/edits/apply", edits);
+                let end = async {
+                    sleep(Duration::from_millis(500)).await;
+                    end_session(&app, how, &connection).await;
+                };
+                tokio::join!(apply, end).0
+            };
+            let (_, reply) = tokio::join!(app.post("/api/tabs/t/run", script), end);
+            let why = match how {
+                "delete the connection" => "The connection was deleted, so nothing was run.",
+                _ => "This tab's connection was closed, so nothing was run.",
+            };
+            assert_eq!(reply.status, 422);
+            let body = reply.json();
+            // Not `apply_unknown`, because it has not begun.
+            let told = (&body["error"]["code"], &body["error"]["message"], &body["index"]);
+            assert_eq!(told, (&json!("postgres"), &json!(why), &json!(null)), "{how}");
+            assert_eq!(written(&client).await, 0, "{how}");
+        }
     })
     .await;
 }
@@ -460,6 +515,9 @@ async fn changes_go_only_where_they_were_reviewed() {
         assert_eq!(refused.status, 409);
         let error = refused.json()["error"].clone();
         assert_eq!(error["code"], "target_changed");
+        let place = |db: &TestDb| db.config.place();
+        assert_eq!(review["place"], place(&db));
+        assert!(error["message"].as_str().unwrap().contains(&place(&copy)), "{error}");
         let count = async |db: &TestDb| written(&db.client().await).await;
         assert_eq!((count(&db).await, count(&copy).await), (0, 0));
 
@@ -469,6 +527,32 @@ async fn changes_go_only_where_they_were_reviewed() {
         app.put(&connection, same).await.ok();
         app.post("/api/tabs/t/edits/apply", edits).await.ok();
         assert_eq!((count(&db).await, count(&copy).await), (1, 0));
+        copy.drop().await;
+    })
+    .await;
+}
+
+/// Such a copy has the same versions of the rows, so those do not tell it from the original. What does is
+/// the review, which names the database.
+#[tokio::test]
+async fn a_copy_of_the_database_takes_changes_after_another_review() {
+    both(|db| async move {
+        db.client().await.batch_execute(ROWS).await.unwrap();
+        let statements = updates(&db, &[1]).await;
+        let copy = db.duplicate().await;
+        assert_eq!(updates(&copy, &[1]).await, statements);
+        let app = App::new().login().await;
+        let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
+        let mut edits =
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": changes(&db, &[1]).await });
+        let connection = format!("/api/connections/{}", id.as_str().unwrap());
+        app.put(&connection, form(&copy)).await.ok();
+        let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+        assert_eq!(review["place"], copy.config.place());
+        edits["digest"] = review["digest"].clone();
+        app.post("/api/tabs/t/edits/apply", edits).await.ok();
+        assert_eq!(written(&db.client().await).await, 0);
+        assert_eq!(written(&copy.client().await).await, 1);
         copy.drop().await;
     })
     .await;

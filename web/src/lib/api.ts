@@ -5,7 +5,7 @@ export type End = "all" | "more" | "discarded" | "firstPage";
 export type Cell = string | null | { short: string; bytes: number };
 
 export interface PgFail {
-  kind: "sql" | "connection" | "refused" | "rejected" | "expired" | "cancelled";
+  kind: "sql" | "connection" | "refused" | "sshKey" | "rejected" | "expired" | "cancelled";
   message: string;
   detail: string | null;
   hint: string | null;

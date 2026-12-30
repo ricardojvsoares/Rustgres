@@ -1,11 +1,18 @@
-use rustgres::store::{
-    EditorTab, HistoryFilter, HistoryStatus, NewHistory, NewSavedQuery, SaveTab, SavedConnection,
-    SslMode, Store, StoreError,
+mod common;
+
+use common::word;
+use rustgres::{
+    pg::tunnel::host_key,
+    store::{
+        EditorTab, HistoryFilter, HistoryStatus, NewHistory, NewSavedQuery, SaveTab,
+        SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Store, StoreError,
+    },
 };
 use std::path::Path;
 
 const KEY: Option<[u8; 32]> = Some([7; 32]);
-const PASSWORD: &str = "correct-horse-battery";
+const HOST_KEY: &str = "ssh-ed25519 \
+    AAAAC3NzaC1lZDI1NTE5AAAAIK8xbCeNe2XJ8HXTPB/Gar95nRcc+NeRsltOoEnWjjXS";
 
 fn connection(id: &str) -> SavedConnection {
     SavedConnection {
@@ -21,6 +28,35 @@ fn connection(id: &str) -> SavedConnection {
         color: Some("green".into()),
         default_schema: Some("sales".into()),
         has_password: false,
+        ssh: None,
+    }
+}
+
+/// The connection behind an SSH server.
+fn tunnelled(id: &str, login: SshLogin) -> SavedConnection {
+    let ssh = SavedSsh {
+        host: "bastion".into(),
+        port: 22,
+        user: "ana".into(),
+        login,
+        approved: Some(host_key::read(HOST_KEY).unwrap()),
+        has_password: false,
+        has_private_key: false,
+        has_passphrase: false,
+    };
+    SavedConnection { ssh: Some(ssh), ..connection(id) }
+}
+
+/// Only the database's password.
+fn just(password: &str) -> Secrets {
+    Secrets { password: Some(password.into()), ..Secrets::default() }
+}
+
+fn key(private_key: &str, passphrase: Option<&str>) -> Secrets {
+    Secrets {
+        private_key: Some(private_key.into()),
+        passphrase: passphrase.map(Into::into),
+        ..Secrets::default()
     }
 }
 
@@ -55,6 +91,28 @@ fn search(connection: &str, query: &str) -> HistoryFilter {
     }
 }
 
+/// The password that would be used now.
+fn password(store: &Store, id: &str) -> Result<Option<String>, StoreError> {
+    let secret = store.connection(id)?.expect("it is not saved").password()?;
+    Ok(secret.map(|secret| secret.expose().clone()))
+}
+
+/// The secrets of the SSH server that would be used now: password, private key and passphrase.
+fn ssh_secrets(store: &Store, id: &str) -> Result<[Option<String>; 3], StoreError> {
+    let stored = store.connection(id)?.expect("it is not saved");
+    let secrets = [stored.ssh_password()?, stored.private_key()?, stored.passphrase()?];
+    Ok(secrets.map(|secret| secret.map(|secret| secret.expose().clone())))
+}
+
+fn has(ssh: &SavedConnection) -> [bool; 3] {
+    let ssh = ssh.ssh.as_ref().unwrap();
+    [ssh.has_password, ssh.has_private_key, ssh.has_passphrase]
+}
+
+fn some(texts: [&str; 3]) -> [Option<String>; 3] {
+    texts.map(|text| (!text.is_empty()).then(|| text.into()))
+}
+
 fn contains(dir: &Path, needle: &str) -> bool {
     std::fs::read_dir(dir).unwrap().any(|file| {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
@@ -64,46 +122,54 @@ fn contains(dir: &Path, needle: &str) -> bool {
 
 #[test]
 fn password_round_trips_and_is_not_on_disk_in_clear() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), Some(PASSWORD)).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some(PASSWORD));
+    store.save_connection(&connection("a"), &just(&secret)).unwrap();
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(secret.as_str()));
     assert!(contains(dir.path(), "name a"), "the scan must see stored data");
-    assert!(!contains(dir.path(), PASSWORD));
+    assert!(!contains(dir.path(), &secret));
 }
 
 #[test]
 fn connection_fields_round_trip_and_none_keeps_the_password() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), Some(PASSWORD)).unwrap();
+    store.save_connection(&connection("a"), &just(&secret)).unwrap();
     let mut changed = connection("a");
     changed.name = "new".into();
-    store.save_connection(&changed, None).unwrap();
+    store.save_connection(&changed, &Secrets::default()).unwrap();
     changed.has_password = true;
     assert_eq!(store.list_connections().unwrap(), [changed]);
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some(PASSWORD));
-    store.save_connection(&connection("a"), Some("")).unwrap();
-    assert_eq!(store.connection_password("a").unwrap(), None);
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(secret.as_str()));
+    let nothing = String::new();
+    store.save_connection(&connection("a"), &just(&nothing)).unwrap();
+    assert_eq!(password(&store, "a").unwrap(), None);
     assert!(!store.list_connections().unwrap()[0].has_password);
 }
 
 #[test]
 fn list_never_contains_password() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), Some(PASSWORD)).unwrap();
+    store.save_connection(&connection("a"), &just(&secret)).unwrap();
     let json = serde_json::to_string(&store.list_connections().unwrap()).unwrap();
     assert!(json.contains("\"hasPassword\":true"), "{json}");
-    assert!(!json.contains(PASSWORD));
+    assert!(!json.contains(&secret));
 }
 
 #[test]
 fn generated_key_survives_a_restart() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
-    Store::open(dir.path(), None).unwrap().save_connection(&connection("a"), Some("p")).unwrap();
+    Store::open(dir.path(), None)
+        .unwrap()
+        .save_connection(&connection("a"), &just(&secret))
+        .unwrap();
     let store = Store::open(dir.path(), None).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some("p"));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(secret.as_str()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -114,19 +180,28 @@ fn generated_key_survives_a_restart() {
 
 #[test]
 fn wrong_key_gives_clear_error() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
-    Store::open(dir.path(), KEY).unwrap().save_connection(&connection("a"), Some("p")).unwrap();
+    Store::open(dir.path(), KEY)
+        .unwrap()
+        .save_connection(&connection("a"), &just(&secret))
+        .unwrap();
     let store = Store::open(dir.path(), Some([8; 32])).unwrap();
-    assert!(matches!(store.connection_password("a"), Err(StoreError::WrongKey)));
+    let error = password(&store, "a").unwrap_err();
+    assert!(matches!(error, StoreError::WrongKey));
+    let message = "The saved secrets cannot be decrypted, because the encryption key has changed. \
+                   Restore the original key, or enter them again.";
+    assert_eq!(error.to_string(), message);
     assert_eq!(store.list_connections().unwrap().len(), 1);
 }
 
 #[test]
 fn ciphertext_is_bound_to_its_connection() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), Some("p")).unwrap();
-    store.save_connection(&connection("b"), Some("q")).unwrap();
+    store.save_connection(&connection("a"), &just(&secret)).unwrap();
+    store.save_connection(&connection("b"), &just(&word())).unwrap();
     drop(store);
     rusqlite::Connection::open(dir.path().join("rustgres.db"))
         .unwrap()
@@ -137,8 +212,188 @@ fn ciphertext_is_bound_to_its_connection() {
         )
         .unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some("p"));
-    assert!(store.connection_password("b").is_err());
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(secret.as_str()));
+    assert!(password(&store, "b").is_err());
+}
+
+#[test]
+fn an_ssh_server_round_trips_and_its_secrets_are_not_on_disk_in_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let secrets =
+        Secrets { password: Some("db".into()), ..key("the-private-key", Some("open-it")) };
+    let mut saved = tunnelled("a", SshLogin::Key);
+    store.save_connection(&saved, &secrets).unwrap();
+    store.save_connection(&connection("b"), &just(&word())).unwrap();
+    assert_eq!(ssh_secrets(&store, "a").unwrap(), some(["", "the-private-key", "open-it"]));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some("db"));
+    assert!(contains(dir.path(), "bastion"), "the scan must see stored data");
+    assert!(!contains(dir.path(), "the-private-key") && !contains(dir.path(), "open-it"));
+
+    saved.has_password = true;
+    let ssh = saved.ssh.as_mut().unwrap();
+    (ssh.has_private_key, ssh.has_passphrase) = (true, true);
+    let list = store.list_connections().unwrap();
+    assert_eq!(list[0], saved);
+    assert_eq!(list[1].ssh, None);
+    let json = serde_json::to_value(&list).unwrap();
+    assert_eq!(json[1]["ssh"], serde_json::Value::Null);
+    assert_eq!(
+        json[0]["ssh"],
+        serde_json::json!({
+            "host": "bastion", "port": 22, "user": "ana", "login": "key", "hasPassword": false,
+            "hasPrivateKey": true, "hasPassphrase": true, "approved": {
+                "kind": "ED25519",
+                "fingerprint": "SHA256:gpKMtHtloNvXkoRe/gRs8MpoPIkVz98u4Pv4R6awwx8",
+            },
+        })
+    );
+
+    // Without it, nothing about it stays.
+    store.save_connection(&connection("a"), &Secrets::default()).unwrap();
+    assert_eq!(store.list_connections().unwrap()[0].ssh, None);
+    assert_eq!(count(store, dir.path(), "ssh_servers"), 0);
+}
+
+/// How many rows a table has. Only one program can use the file, so the store has to go.
+fn count(store: Store, dir: &Path, table: &str) -> i64 {
+    drop(store);
+    let db = rusqlite::Connection::open(dir.join("rustgres.db")).unwrap();
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn secrets_of_the_ssh_server_are_kept_replaced_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let nothing = Secrets::default();
+    let save = |login: SshLogin, secrets: &Secrets| {
+        store.save_connection(&tunnelled("a", login), secrets).unwrap();
+        ssh_secrets(&store, "a").unwrap()
+    };
+    let only =
+        |passphrase: &str| Secrets { passphrase: Some(passphrase.into()), ..Secrets::default() };
+    assert_eq!(save(SshLogin::Key, &key("k", Some("p"))), some(["", "k", "p"]));
+    assert_eq!(save(SshLogin::Key, &nothing), some(["", "k", "p"]));
+    assert_eq!(save(SshLogin::Key, &only("q")), some(["", "k", "q"]));
+    assert_eq!(save(SshLogin::Key, &only("")), some(["", "k", ""]));
+    assert_eq!(save(SshLogin::Key, &key("k", Some("p"))), some(["", "k", "p"]));
+    // The passphrase belongs to the key before this one.
+    assert_eq!(save(SshLogin::Key, &key("l", None)), some(["", "l", ""]));
+
+    // Only what the chosen way to log in needs is saved, whatever comes with it.
+    let all = Secrets { ssh_password: Some("w".into()), ..key("k", Some("p")) };
+    assert_eq!(save(SshLogin::Password, &all), some(["w", "", ""]));
+    assert_eq!(has(&store.list_connections().unwrap()[0]), [true, false, false]);
+    assert_eq!(save(SshLogin::Password, &nothing), some(["w", "", ""]));
+    assert_eq!(save(SshLogin::Key, &all), some(["", "k", "p"]));
+    assert_eq!(save(SshLogin::Password, &nothing), some(["", "", ""]));
+}
+
+/// Whoever calls the store has to ask for them again. It must not keep them if that is forgotten.
+#[test]
+fn secrets_of_the_ssh_server_do_not_move_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let moves: [fn(&mut SavedSsh); 3] =
+        [|ssh| ssh.host = "other".into(), |ssh| ssh.port = 23, |ssh| ssh.user = "eva".into()];
+    for change in moves {
+        store.save_connection(&tunnelled("a", SshLogin::Key), &key("k", Some("p"))).unwrap();
+        let mut moved = tunnelled("a", SshLogin::Key);
+        change(moved.ssh.as_mut().unwrap());
+        store.save_connection(&moved, &Secrets::default()).unwrap();
+        assert_eq!(ssh_secrets(&store, "a").unwrap(), some(["", "", ""]));
+        assert_eq!(has(&store.list_connections().unwrap()[0]), [false; 3]);
+    }
+}
+
+#[test]
+fn a_secret_of_an_ssh_server_is_bound_to_its_place() {
+    // Each of these moves a ciphertext to where it was not made for.
+    let connection = "UPDATE ssh_servers SET private_key =
+        (SELECT private_key FROM ssh_servers WHERE connection_id = 'b') WHERE connection_id = 'a'";
+    let kind = "UPDATE ssh_servers SET private_key = passphrase";
+    let database = "UPDATE ssh_servers SET private_key =
+        (SELECT password FROM connections WHERE id = 'a') WHERE connection_id = 'a'";
+    let host = "UPDATE ssh_servers SET host = 'other'";
+    let port = "UPDATE ssh_servers SET port = 23";
+    let user = "UPDATE ssh_servers SET user = 'eva'";
+    for change in [connection, kind, database, host, port, user] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), KEY).unwrap();
+        for id in ["a", "b"] {
+            let secrets = Secrets { password: Some("db".into()), ..key("k", Some("p")) };
+            store.save_connection(&tunnelled(id, SshLogin::Key), &secrets).unwrap();
+        }
+        assert_eq!(ssh_secrets(&store, "a").unwrap(), some(["", "k", "p"]));
+        drop(store);
+        let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+        assert!(db.execute(change, []).unwrap() > 0);
+        drop(db);
+        let store = Store::open(dir.path(), KEY).unwrap();
+        assert!(matches!(ssh_secrets(&store, "a"), Err(StoreError::WrongKey)), "{change}");
+        assert_eq!(password(&store, "a").unwrap().as_deref(), Some("db"));
+    }
+}
+
+/// Without an approved key, every login ends before it begins.
+#[test]
+fn an_approved_key_that_cannot_be_read_approves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    store.save_connection(&tunnelled("a", SshLogin::Key), &key("k", None)).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+    db.execute("UPDATE ssh_servers SET approved_key = 'ssh-dss AAAA'", []).unwrap();
+    drop(db);
+    let store = Store::open(dir.path(), KEY).unwrap();
+    assert_eq!(store.list_connections().unwrap()[0].ssh.as_ref().unwrap().approved, None);
+}
+
+/// Otherwise a password could go to a host that it was not entered for.
+#[test]
+fn settings_and_password_always_belong_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let pairs = [("one", word()), ("two", word())];
+    let save = |(host, secret): &(&str, String)| {
+        let moved = SavedConnection { host: (*host).into(), ..connection("a") };
+        store.save_connection(&moved, &just(secret)).unwrap();
+    };
+    save(&pairs[0]);
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| (0..300).for_each(|n| save(&pairs[n % 2])));
+        while !writer.is_finished() {
+            let stored = store.connection("a").unwrap().unwrap();
+            let password = stored.password().unwrap().unwrap();
+            let (_, own) = pairs.iter().find(|(host, _)| *host == stored.settings.host).unwrap();
+            assert!(password.expose() == own, "the password of the other host");
+        }
+    });
+}
+
+#[test]
+fn a_change_sees_what_is_saved_and_can_refuse_it() {
+    let secret = word();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    store.save_connection(&connection("a"), &just(&secret)).unwrap();
+    let rename = |saved: &SavedConnection| {
+        assert!(saved.has_password);
+        let name = saved.name.clone() + "!";
+        Ok::<_, StoreError>((SavedConnection { name, ..saved.clone() }, Secrets::default()))
+    };
+    let changed = store.change_connection("a", rename).unwrap().unwrap();
+    assert_eq!((changed.name.as_str(), changed.has_password), ("name a!", true));
+    assert_eq!(store.list_connections().unwrap(), std::slice::from_ref(&changed));
+
+    let refuse = |_: &SavedConnection| Err(StoreError::Other("no".into()));
+    assert_eq!(store.change_connection("a", refuse).unwrap_err().to_string(), "no");
+    assert_eq!(store.list_connections().unwrap(), [changed]);
+    // It may have been deleted meanwhile, and must not come back.
+    let changed = store.change_connection("b", |_| -> Result<_, StoreError> { unreachable!() });
+    assert_eq!(changed.unwrap(), None);
+    assert!(store.connection("b").unwrap().is_none());
 }
 
 #[test]
@@ -212,11 +467,12 @@ fn history_is_filtered_by_connection_status_and_pin_and_read_in_parts() {
 
 #[test]
 fn history_never_holds_a_password() {
+    let secret = word();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
     let entry = NewHistory {
-        error: Some(format!("syntax error at or near \"{PASSWORD}\"").into()),
-        ..ran("a", &format!("alter role me password '{PASSWORD}'"))
+        error: Some(format!("syntax error at or near \"{secret}\"").into()),
+        ..ran("a", &format!("alter role me password '{secret}'"))
     };
     store.add_history(&entry).unwrap();
     let item = &store.history(&search("a", "")).unwrap()[0];
@@ -230,7 +486,7 @@ fn history_never_holds_a_password() {
     assert!(!store.history(&search("a", "")).unwrap()[0].masked);
     assert_eq!(store.history(&search("a", "SYNTAX")).unwrap().len(), 1, "errors are searched");
     assert!(contains(dir.path(), "alter role me"), "the scan must see stored data");
-    assert!(!contains(dir.path(), PASSWORD));
+    assert!(!contains(dir.path(), &secret));
 }
 
 #[test]
@@ -262,7 +518,7 @@ fn statistics_come_from_finished_runs() {
 fn saved_queries_round_trip_and_outlive_their_connection() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), None).unwrap();
+    store.save_connection(&connection("a"), &Secrets::default()).unwrap();
     let query = NewSavedQuery {
         name: "Late orders".into(),
         folder: "Reports".into(),
@@ -341,6 +597,51 @@ fn data_from_the_first_release_is_upgraded() {
     }
 }
 
+/// What the release 0.2.0 made of them.
+const VERSION_2: &str = "
+ALTER TABLE connections ADD COLUMN default_schema TEXT;
+ALTER TABLE history ADD COLUMN rows INTEGER;
+ALTER TABLE history ADD COLUMN rows_partial INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE history ADD COLUMN status TEXT NOT NULL DEFAULT 'ok';
+ALTER TABLE history ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE history ADD COLUMN masked INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE saved_queries (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, sql TEXT NOT NULL,
+    favorite INTEGER NOT NULL, connection_id TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+) STRICT;
+PRAGMA user_version = 2;
+INSERT INTO saved_queries (name, folder, sql, favorite, connection_id)
+    VALUES ('Orders', 'Shop', 'select 3', 1, 'a');
+UPDATE connections SET default_schema = 'sales',
+    password = x'D175130ECC626C7D6C47357AF5DF01E20392ED0A26A10A910DA25F331F76A40A4E572E85499E0CF4F38110B8';
+";
+
+#[test]
+fn data_from_the_second_release_is_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+    old.execute_batch(VERSION_1).unwrap();
+    old.execute_batch(VERSION_2).unwrap();
+    drop(old);
+
+    for _ in 0..2 {
+        let store = Store::open(dir.path(), KEY).unwrap();
+        let list = store.list_connections().unwrap();
+        assert_eq!((list[0].name.as_str(), &list[0].ssh), ("shop", &None));
+        assert_eq!(list[0].default_schema.as_deref(), Some("sales"));
+        assert_eq!(password(&store, "a").unwrap().as_deref(), Some("kept"));
+        assert_eq!(store.list_tabs().unwrap()[0].revision, 3);
+        assert_eq!(store.history(&search("a", "")).unwrap().len(), 5);
+        assert_eq!(store.saved_queries().unwrap()[0].name, "Orders");
+    }
+    let store = Store::open(dir.path(), KEY).unwrap();
+    store.save_connection(&tunnelled("a", SshLogin::Key), &key("k", None)).unwrap();
+    assert_eq!(ssh_secrets(&store, "a").unwrap(), some(["", "k", ""]));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some("kept"));
+}
+
 #[test]
 fn data_from_a_newer_release_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -385,20 +686,22 @@ fn stale_revision_is_a_conflict() {
 }
 
 #[test]
-fn deleting_a_connection_deletes_its_tabs_and_history() {
+fn deleting_a_connection_deletes_its_tabs_history_and_ssh_server() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    store.save_connection(&connection("a"), None).unwrap();
+    store.save_connection(&tunnelled("a", SshLogin::Key), &key("k", None)).unwrap();
+    store.save_connection(&tunnelled("b", SshLogin::Key), &key("k", None)).unwrap();
     store.save_tab(&tab("t", "one", 0)).unwrap();
     store.add_history(&ran("a", "x")).unwrap();
     store.set_setting("diagram.a.public", "{}").unwrap();
     store.set_setting("diagram.ab.public", "{}").unwrap();
     store.delete_connection("a").unwrap();
-    assert!(store.list_connections().unwrap().is_empty());
+    assert_eq!(store.list_connections().unwrap().len(), 1);
     assert!(store.list_tabs().unwrap().is_empty());
     assert!(store.history(&search("a", "")).unwrap().is_empty());
     assert_eq!(store.setting("diagram.a.public").unwrap(), None);
     assert!(store.setting("diagram.ab.public").unwrap().is_some());
+    assert_eq!(count(store, dir.path(), "ssh_servers"), 1);
 }
 
 #[test]

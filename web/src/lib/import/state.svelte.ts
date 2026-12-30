@@ -2,6 +2,7 @@ import { untrack } from "svelte";
 import { api, ApiFail, errorText, request, wordless, type Cell, type Connection } from "../api";
 import { app, ask } from "../app.svelte";
 import { catalog, type CatalogObject } from "../catalog.svelte";
+import { tellToo } from "../farewell";
 import type { Importing, Tab, View } from "../tab.svelte";
 import { tabs } from "../tabs.svelte";
 import { drafted, nameFrom, type Draft, type Kind } from "./create";
@@ -148,7 +149,6 @@ export class ImportState implements Importing {
   private transfer?: Transfer;
   /** The import that `transfer` sends. */
   private id?: string;
-  private left = false;
   private stopWatching = () => {};
 
   /**
@@ -611,7 +611,7 @@ export class ImportState implements Importing {
         this.undo(begun.id).catch(() => {});
         throw e;
       });
-      if (this.step === step && !this.left) this.step = { name: "review", ...begun };
+      if (this.step === step) this.step = { name: "review", ...begun };
       else this.undo(begun.id).catch(() => {});
     } catch (e) {
       if (this.step !== step) return;
@@ -811,11 +811,11 @@ export class ImportState implements Importing {
 
   /** Says how an import ended that has no screen any more. When it was stopped, that is what was asked for. */
   private say(end: End) {
-    if (end.kind === "saved") app.notice = `It was too late to stop the import into ${this.into}. Its rows were saved.`;
+    if (end.kind === "saved") tellToo(`It was too late to stop the import into ${this.into}. Its rows were saved.`);
     if (end.kind === "unknown") {
-      app.notice = this.creating
+      tellToo(this.creating
         ? `Nobody can tell whether ${this.into} was created. Look before you import the file again.`
-        : `Nobody can tell whether the rows of the import into ${this.into} were saved. Look before you import them again.`;
+        : `Nobody can tell whether the rows of the import into ${this.into} were saved. Look before you import them again.`);
     }
   }
 
@@ -827,10 +827,24 @@ export class ImportState implements Importing {
       if (id) this.undo(id, true).catch(() => {});
       return;
     }
-    this.left = true;
+    this.end();
+    await this.stop();
+  }
+
+  /** Ends what waits only in the browser. The screen does not work any more. */
+  end() {
     this.stopPreview.abort();
     this.stopWatching();
-    if (step.name === "review" && step.id) await this.undo(step.id).catch(() => {});
+  }
+
+  /** Stops what the server does for it. The choices stay as they are. */
+  async stop() {
+    const { step, transfer } = this;
+    if (step.name === "review") {
+      this.step = { name: "choose" };
+      this.refused = new Error("The import has to be reviewed again, because it was stopped to log out.");
+      if (step.id) await this.undo(step.id).catch(() => {});
+    }
     if (step.name !== "run") return;
     const stopped = transfer!.cancel(true).then((end) => {
       this.say(end);

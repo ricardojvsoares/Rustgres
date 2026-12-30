@@ -21,7 +21,11 @@ Only the latest release gets security fixes.
   further attempts.
 - Other sites cannot make your browser send requests to Rustgres.
 - Saved database passwords are encrypted, never sent to the browser, and only
-  used for the host and port they were saved for.
+  used for the host and port they were saved for. A less strict SSL mode, another
+  CA certificate or another SSH server needs the password again.
+- The passwords, private keys and passphrases of SSH servers are encrypted and
+  never sent to the browser. They are only used for the host, port and user they
+  were saved for, and only after the server has shown the key that you confirmed.
 - Data in your tables cannot run as code in the page.
 
 Reports that break one of these are the most valuable.
@@ -34,6 +38,12 @@ to deal with them:
 - Rustgres does not speak HTTPS. Use it on your own computer or behind an HTTPS
   proxy.
 - Anyone who is logged in can run any SQL that the database user may run.
+- Anyone who is logged in can use a saved SSH login to try to reach any host and
+  port behind that SSH server, without knowing its key or password. The database
+  password does not go along. Only the SSH server can limit this, with
+  `permitopen`.
+- The passphrase of a private key is stored beside it. Whoever has the data and
+  the encryption key can use both.
 - The generated encryption key is stored beside the data, unless you supply
   `RUSTGRES_KEY`.
 - History, saved queries and open tabs are stored unencrypted. Passwords in

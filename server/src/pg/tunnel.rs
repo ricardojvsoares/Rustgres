@@ -1,10 +1,11 @@
 //! Reaches Postgres through an SSH server.
 
+pub mod host_key;
 pub mod key;
 mod shared;
 mod wire;
 
-pub use shared::SharedTunnel;
+pub use shared::{SharedTunnel, Tunnels};
 
 use super::event::{FailKind, PgFail};
 use crate::secret::Secret;
@@ -22,7 +23,7 @@ use std::{
     io::ErrorKind,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -122,7 +123,7 @@ impl From<PgFail> for TunnelFail {
 impl From<TunnelFail> for PgFail {
     fn from(fail: TunnelFail) -> Self {
         match fail {
-            TunnelFail::UnknownKey { message, .. } => failed(message),
+            TunnelFail::UnknownKey { message, .. } => PgFail::new(FailKind::SshKey, message),
             TunnelFail::Failed(fail) => fail,
         }
     }
@@ -225,8 +226,8 @@ impl client::Handler for KeyCheck {
 /// An open SSH connection. It closes when the last user is gone.
 pub struct Tunnel {
     handle: Arc<Handle<KeyCheck>>,
-    /// Tells `watch` when nobody uses the tunnel any more.
-    _in_use: oneshot::Sender<()>,
+    /// Tells `watch` to close the connection, and by its end that nobody uses the tunnel any more.
+    end: Mutex<Option<oneshot::Sender<()>>>,
     /// For messages.
     address: String,
     openings: Arc<Semaphore>,
@@ -299,11 +300,11 @@ impl Tunnel {
             }
             _ => true,
         };
-        let (handle, (in_use, unused)) = (Arc::new(handle), oneshot::channel());
-        tokio::spawn(watch(handle.clone(), cut, unused));
+        let (handle, (end, ended)) = (Arc::new(handle), oneshot::channel());
+        tokio::spawn(watch(handle.clone(), cut, ended));
         let tunnel = Tunnel {
             handle,
-            _in_use: in_use,
+            end: Mutex::new(Some(end)),
             address: server.address(),
             openings: Arc::new(Semaphore::new(OPENINGS)),
             is_deaf: AtomicBool::new(false),
@@ -324,6 +325,13 @@ impl Tunnel {
 
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    /// Closes it for everybody who uses it, without a goodbye.
+    fn end(&self) {
+        if let Some(end) = self.end.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = end.send(());
+        }
     }
 
     /// Whether new channels may be opened in it.
@@ -386,7 +394,7 @@ impl Tunnel {
 /// Closes the connection when the library cannot. A server that never finishes an exchange of keys
 /// gets nothing from us any more. But the library takes it for alive as long as anything arrives, and
 /// would wait for ever.
-async fn watch(handle: Arc<Handle<KeyCheck>>, mut cut: Cut, unused: oneshot::Receiver<()>) {
+async fn watch(handle: Arc<Handle<KeyCheck>>, mut cut: Cut, ended: oneshot::Receiver<()>) {
     let silent = async move {
         loop {
             sleep(CHECK).await;
@@ -398,14 +406,18 @@ async fn watch(handle: Arc<Handle<KeyCheck>>, mut cut: Cut, unused: oneshot::Rec
     tokio::select! {
         _ = cut.ended() => return,
         _ = silent => return,
-        _ = unused => {}
+        ended = ended => {
+            if ended.is_ok() {
+                return;
+            }
+        }
     }
     // Without a handle, the library sends what is left and closes the connection.
     let _ = timeout(GOODBYE, cut.ended()).await;
 }
 
 /// Opens a private key, which is slow on purpose for some.
-async fn read_key(key: Secret, passphrase: Option<Secret>) -> Result<PrivateKey, PgFail> {
+pub async fn read_key(key: Secret, passphrase: Option<Secret>) -> Result<PrivateKey, PgFail> {
     let work = async {
         let place = OPEN_KEYS.acquire().await;
         let (done, result) = oneshot::channel();

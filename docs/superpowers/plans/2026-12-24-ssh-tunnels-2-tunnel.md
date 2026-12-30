@@ -60,7 +60,7 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | scrypt (PEM) | 64 MB, gone through 16 times | 2.8 to 5.0 s | 16 MB once, 0.04 s |
 | Argon2 (PuTTY) | 64 MB, gone through 32 times | 3.4 to 6.8 s | 8 MB 13 times, 0.2 s |
 
-A key at these limits took 70 MB at most, and two at once 138 MB. scrypt also takes memory for its lanes, which could be as much again. So that part may have 1 MB.
+A process with one key at these limits took 72 MB at most, and with two at once 140 MB. scrypt also takes memory for its lanes, which could be as much again. So that part may have 1 MB.
 
 A file may have 64 KB, and the key in it 16 KB. Two keys are opened at once, and whoever waits for that gives up after 10 seconds. A key that nobody waits for any more is still opened to the end, in a thread of its own, because it cannot be stopped. The program does not wait for it when it ends.
 

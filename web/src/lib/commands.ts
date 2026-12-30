@@ -4,6 +4,7 @@ import {
 } from "./app.svelte";
 import { catalog } from "./catalog.svelte";
 import { exportResult, openExportPanel } from "./export";
+import { Farewell } from "./farewell";
 import { history } from "./history.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
@@ -51,8 +52,8 @@ export async function deleteConnection(connection: Connection | undefined = curr
   if (!connection) return;
   const theirs = tabs.list.filter((tab) => tab.connectionId === connection.id);
   const running = theirs.flatMap(({ importing }) => (importing?.busy ? [importing.into] : []));
-  const applying = () => theirs.filter((tab) => tab.table?.applying);
-  const changed = applying().map((tab) => tab.table!.object.name);
+  const changed = theirs.flatMap(({ table }) => (table?.applying ? [table.object.name] : []));
+  const farewell = new Farewell(theirs);
   const sure = await ask({
     title: `Delete ${connection.name}?`,
     text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched."
@@ -61,9 +62,12 @@ export async function deleteConnection(connection: Connection | undefined = curr
     confirm: "Delete connection",
   });
   if (!sure) return;
-  await Promise.all(applying().map((tab) => tab.stopApplying()));
-  await api("DELETE", `/connections/${connection.id}`);
-  tabs.forget(connection.id);
+  farewell.watch();
+  await Promise.all(theirs.map((tab) => tab.stopApplying()));
+  await api("DELETE", `/connections/${connection.id}`).catch((e) => {
+    throw farewell.with(e);
+  });
+  tabs.forget(connection.id, farewell);
   await refreshConnections();
 }
 

@@ -87,6 +87,9 @@ fn a_target_is_one_database_and_holds_no_secret() {
     let digests: HashSet<_> = targets.iter().map(|config| digest(&config.target())).collect();
     assert_eq!(digests.len(), targets.len());
 
+    assert_eq!(base.place(), "the database shop on db:5432 as the user ana");
+    assert_eq!(targets[5].place(), "the database shop on db:5432 as the user ana, through gate");
+
     // A new password, or another way to encrypt, leads to the same place.
     let same = ConnConfig { password: None, ssl_mode: SslMode::Prefer, ..base.clone() };
     assert_eq!(same.target(), base.target());

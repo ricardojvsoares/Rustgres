@@ -60,6 +60,16 @@ impl ConnConfig {
         }
         target
     }
+
+    /// The same for the user, in a sentence such as "This is …".
+    pub fn place(&self) -> String {
+        let ConnConfig { host, port, database, user, .. } = self;
+        let place = format!("the database {database} on {host}:{port} as the user {user}");
+        match &self.ssh {
+            Some(ssh) => format!("{place}, through {}", ssh.server().host),
+            None => place,
+        }
+    }
 }
 
 /// An open connection. `lost` holds the reason once Postgres has ended it.
