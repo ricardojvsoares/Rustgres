@@ -2,6 +2,7 @@ import { report } from "../app.svelte";
 import { openMenu, type MenuEntry } from "../menu.svelte";
 import { takesRows } from "../table.svelte";
 import { copy } from "./copy";
+import { pasteClipboard } from "./paste";
 import { sortBy } from "./sort";
 import type { GridState } from "./state.svelte";
 
@@ -39,6 +40,7 @@ export function cellMenu(grid: GridState, at: { x: number; y: number } | Element
     entries.push(
       null,
       { label: "Edit value", icon: "edit", shortcut: "F2", run: () => report(editing.edit()) },
+      { label: "Paste", icon: "paste", shortcut: "Ctrl+V", run: () => report(pasteClipboard(grid)) },
       { label: "Set NULL", icon: "ban", run: () => report(editing.setNull()) },
       { label: "Delete row", icon: "trash", danger: true, run: () => report(editing.deleteRows()) },
     );

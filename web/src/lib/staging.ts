@@ -3,6 +3,8 @@ import type { Cell } from "./api";
 // What is staged is never changed in place, so whoever holds it has a moment of the past: a copy that waits, or a review.
 
 export type Values = Readonly<Record<string, string | null>>;
+/** What is written to a row. `undefined` takes back what was staged for that column. */
+export type Line = Readonly<Record<string, string | null | undefined>>;
 
 /** A new row. The `id` is only for the page. */
 export interface Insert {
@@ -50,10 +52,16 @@ export function replace(staged: Staged, { rows, inserts = staged.inserts }: Patc
   return { inserts, rows: next };
 }
 
-/** The change to a row once these values are written to it. Those that Postgres has already need none. */
-export function written(before: RowChange | undefined, row: StoredRow, values: Values): RowChange | undefined {
+/** The values of a new row once a line is written to it. */
+export function filled(before: Values, line: Line): Values {
+  const kept = Object.entries({ ...before, ...line }).filter(([, value]) => value !== undefined);
+  return Object.fromEntries(kept) as Values;
+}
+
+/** The change to a row once a line is written to it. Values that Postgres has already need none. */
+export function written(before: RowChange | undefined, row: StoredRow, line: Line): RowChange | undefined {
   if (before?.type === "delete") return before;
-  const set: Record<string, string | null> = { ...before?.set, ...values };
-  for (const name of Object.keys(values)) if (set[name] === row.value(name)) delete set[name];
+  const set = { ...filled(before?.set ?? {}, line) } as Record<string, string | null>;
+  for (const name of Object.keys(line)) if (set[name] === row.value(name)) delete set[name];
   return Object.keys(set).length ? { type: "update", key: row.key, xmin: row.xmin, set } : undefined;
 }

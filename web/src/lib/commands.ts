@@ -114,6 +114,7 @@ const WORKSPACE: Command[] = [
   { id: "copy-csv", title: "Copy as CSV", enabled: () => !!grid(), run: () => grid()!.copyAs("csv") },
   { id: "copy-json", title: "Copy as JSON", enabled: () => !!grid(), run: () => grid()!.copyAs("json") },
   { id: "copy-insert", title: "Copy as INSERT", enabled: () => !!grid() && !!tabs.active?.table && takesRows(tabs.active.table.object), run: () => grid()!.copyAs("insert") },
+  { id: "paste", title: "Paste", shortcut: "Ctrl+V", within: "grid", enabled: () => !!editing(), run: () => editing()!.paste() },
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },
@@ -168,10 +169,6 @@ export function commands(): Command[] {
     })),
   ];
 }
-
-const isMac = navigator.platform.startsWith("Mac");
-export const shortcutText = (shortcut: string) =>
-  isMac ? shortcut.replace("Ctrl", "⌘").replace("Alt", "⌥").replace("Shift", "⇧").replaceAll("+", "") : shortcut;
 
 /** Runs the command for a key that works anywhere on the page. */
 export function handleShortcut(event: KeyboardEvent) {

@@ -4,7 +4,7 @@ import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
 import type { Result } from "./result.svelte";
-import { replace, valueIn, written, type Patch, type RowChange, type Staged, type StoredRow, type Values } from "./staging";
+import { filled, replace, valueIn, written, type Line, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
 import type { Tab } from "./tab.svelte";
 
 export type RowState = "added" | "changed" | "removed" | undefined;
@@ -217,16 +217,22 @@ export class Table {
     if (patch.rows.has(id) || insert(before) !== insert(this.changes)) this.failed = null;
   }
 
-  /** Stages new values in the rows from `top` on, which must be loaded. A row that is to be deleted stays so. */
-  write(result: Result, top: number, lines: readonly Values[]) {
+  /**
+   * Stages new values in the rows from `top` on, which must be loaded. A row that is to be deleted stays so.
+   * The `added` lines become new rows, below those that are there.
+   */
+  write(result: Result, top: number, lines: readonly Line[], added: readonly Line[] = []) {
     const lead = this.inserts.length;
     const rows: [string, RowChange | undefined][] = [];
     for (let i = Math.max(0, lead - top); i < lines.length; i++) {
       const row = this.stored(result, top + i)!;
       rows.push([row.id, written(this.changes.rows.get(row.id), row, lines[i]!)]);
     }
-    const inserts = this.inserts.map((insert, i) => (lines[i - top] ? { ...insert, values: { ...insert.values, ...lines[i - top] } } : insert));
-    this.stage({ rows: new Map(rows), inserts: top < lead ? inserts : undefined });
+    const inserts = [
+      ...this.inserts.map((insert, i) => (lines[i - top] ? { ...insert, values: filled(insert.values, lines[i - top]!) } : insert)),
+      ...added.map((line) => ({ id: newId(), values: filled({}, line) })),
+    ];
+    this.stage({ rows: new Map(rows), inserts: top < lead || added.length ? inserts : undefined });
   }
 
   /** Stages a new value for one cell. */

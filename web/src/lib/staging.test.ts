@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Cell } from "./api";
-import { replace, valueIn, written, type Insert, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
+import { filled, replace, valueIn, written, type Insert, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
 
 /** A row as Postgres has it. */
 const stored = (id: string, cells: Record<string, Cell>): StoredRow => ({ key: [id], xmin: "7", value: (name) => cells[name] });
@@ -22,6 +22,13 @@ test("the value that Postgres has takes back what was staged before", () => {
   expect(written(before, row, { a: "x", b: null })).toBeUndefined();
   expect(written(before, row, { a: "again" })).toEqual(update({ a: "again", b: "z" }));
   expect(before).toEqual(update({ a: "y", b: "z" }));
+});
+
+test("a line can take back what a new row had", () => {
+  const before = { a: "1", b: "2" };
+  expect(filled(before, { a: undefined, c: null })).toStrictEqual({ b: "2", c: null });
+  expect(before).toStrictEqual({ a: "1", b: "2" });
+  expect(written(update({ a: "y", b: "z" }), row, { a: undefined })).toStrictEqual(update({ b: "z" }));
 });
 
 test("a value that is here only in part counts as another one", () => {

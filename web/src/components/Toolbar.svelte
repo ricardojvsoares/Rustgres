@@ -1,11 +1,12 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
-  import { explain, shortcutText } from "../lib/commands";
+  import { explain } from "../lib/commands";
   import { ignoreHeldKey } from "../lib/dialog";
   import { resting, wayBack } from "../lib/focus.svelte";
   import { openMenu } from "../lib/menu.svelte";
   import { focusEditor, format, run, runAll } from "../lib/run.svelte";
   import { saved } from "../lib/saved.svelte";
+  import { shortcutText } from "../lib/shortcut";
   import type { Tab } from "../lib/tab.svelte";
   import Icon from "./Icon.svelte";
 

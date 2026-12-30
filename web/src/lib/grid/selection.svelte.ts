@@ -36,6 +36,13 @@ export class Selection {
     this.view.reveal(row, column);
   }
 
+  /** Selects these cells, with the cursor at the first one. */
+  select({ top, left, height, width }: { top: number; left: number; height: number; width: number }) {
+    this.cursor = { row: top, column: left };
+    this.anchor = { row: top + height - 1, column: left + width - 1 };
+    this.view.reveal(top, left);
+  }
+
   /** Selects a whole row, or all from the cursor to it. */
   selectRow(row: number, extend: boolean) {
     this.cursor = { row, column: 0 };
