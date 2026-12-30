@@ -718,8 +718,8 @@ test("a review of rows that were read again does not open", async ({ workspace: 
 const SLOW_ROWS = SLOW.replace("before update", "before insert or update");
 const NOBODY = "Nobody knows whether the changes to people were applied. Look into the table.";
 
-/** Begins to apply a new row with a request that takes 7 seconds to arrive, and finds no session then. */
-async function arrivingLate(page: Page, backend: Backend) {
+/** Begins to apply a new row with a request that arrives after `late`, and finds no session then. */
+async function arrivingLate(page: Page, backend: Backend, late: () => Promise<unknown>) {
   await open(page, backend, PEOPLE + SLOW_ROWS);
   await addRow(page, "9");
   await reviewButton(page).click();
@@ -728,7 +728,7 @@ async function arrivingLate(page: Page, backend: Backend) {
   await page.route(APPLY, async (route) => {
     const tab = route.request().url().split("/").at(-3)!;
     expect((await backend.api.delete(`/api/tabs/${tab}`)).ok()).toBe(true);
-    await new Promise((done) => setTimeout(done, 7_000));
+    await late();
     end.arrived = true;
     // The page may have given it up by now.
     await route.continue().catch(() => {});
@@ -741,7 +741,7 @@ const working = (backend: Backend) =>
 
 test("changes that arrive after their tab was closed are stopped", async ({ workspace: page, backend }) => {
   test.setTimeout(40_000);
-  const end = await arrivingLate(page, backend);
+  const end = await arrivingLate(page, backend, () => page.waitForTimeout(7_000));
   await page.keyboard.press("Alt+w");
   await button(page, "Stop and discard").click();
   await expect(alert(page)).toContainText(NOBODY, { timeout: 7_000 });
@@ -755,8 +755,9 @@ test("changes that arrive after their tab was closed are stopped", async ({ work
 
 test("changes that are still on their way when the user logs out do not arrive", async ({ workspace: page, backend }) => {
   test.setTimeout(40_000);
-  const end = await arrivingLate(page, backend);
+  // Not after some seconds, because the page can be slow to give it up.
   const given = page.waitForEvent("requestfailed", (request) => request.url().endsWith("/apply"));
+  const end = await arrivingLate(page, backend, () => given);
   await command(page, "Log out");
   await button(page, "Stop and discard").click();
   await given;
