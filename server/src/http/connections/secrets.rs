@@ -3,9 +3,10 @@
 //! A secret goes only where the user has entered it for, and never in a less safe way. Otherwise
 //! anybody at a browser that is logged in could send it to a server of their own.
 
+use super::ssh::{self, Hop};
 use crate::{
     error::ApiError,
-    store::{SavedConnection, Secrets, SshLogin, SslMode},
+    store::{SavedConnection, SavedSsh, Secrets, SshLogin, SslMode},
 };
 use serde_json::json;
 
@@ -16,67 +17,91 @@ pub fn check(
     new: &SavedConnection,
     given: &Secrets,
 ) -> Result<(), ApiError> {
-    let other_ssh = match (&saved.ssh, &new.ssh) {
-        (Some(old), Some(new)) => !new.is_same_login(old),
-        _ => false,
+    let is_other = |one: &SavedSsh, two: &SavedSsh| !one.is_same_login(two);
+    let previous = match (&saved.ssh, &new.ssh) {
+        (Some(old), Some(new)) if is_other(old, new) => {
+            let is_same = (&old.host, old.port, &old.user) == (&new.host, new.port, &new.user);
+            Some(if is_same { "way to the SSH server" } else { "SSH server" })
+        }
+        _ => None,
     };
-    let ssh = other_ssh && keeps_ssh_secret(saved, new, given);
-    let reason = if other_ssh {
-        Some("is only for the previous SSH server")
+    let again = ssh_again(saved, new, given);
+    let reason = if let Some(previous) = previous {
+        Some(format!("is only for the previous {previous}"))
     } else if (&saved.host, saved.port) != (&new.host, new.port) {
-        Some("is only for the previous host and port")
+        Some("is only for the previous host and port".into())
     } else if saved.ssh.is_some() != new.ssh.is_some() {
-        Some("is only for the previous way to the database")
+        Some("is only for the previous way to the database".into())
     } else if new.ssl_mode < saved.ssl_mode {
-        Some("was entered for a stricter SSL mode")
+        Some("was entered for a stricter SSL mode".into())
     } else if new.ssl_mode == SslMode::VerifyFull
         && saved.ssl_mode == SslMode::VerifyFull
         && new.ca_cert != saved.ca_cert
     {
-        Some("was entered for another CA certificate")
+        Some("was entered for another CA certificate".into())
     } else {
         None
     };
     let reason = reason.filter(|_| saved.has_password && given.password.is_none());
-    let (fields, message) = match (reason, ssh) {
-        (None, false) => return Ok(()),
-        (Some(reason), false) => {
-            (json!(["password"]), format!("Enter the password again. The saved one {reason}."))
-        }
-        (None, true) => (
-            json!(["ssh"]),
-            "Enter the secrets of the SSH server again. The saved ones are only for the previous \
-             SSH server."
-                .into(),
-        ),
-        (Some(_), true) => (
-            json!(["password", "ssh"]),
-            "Enter the secrets of the SSH server and the password again. The saved ones are only \
-             for the previous SSH server."
-                .into(),
-        ),
+    let mut names: Vec<_> = again.iter().map(Hop::name).collect();
+    if reason.is_some() {
+        names.push("the password".into());
+    }
+    let previous =
+        format!("only for the previous {}.", previous.unwrap_or("way to the SSH server"));
+    let message = match (&reason, again.is_empty()) {
+        (None, true) => return Ok(()),
+        (Some(reason), true) => format!("Enter the password again. The saved one {reason}."),
+        _ => format!("Enter the secrets of {} again. The saved ones are {previous}", list(&names)),
     };
-    let beside = Some(Box::new(("enterAgain", fields)));
+    let mut fields: Vec<_> = again.iter().map(field).collect();
+    if reason.is_some() {
+        fields.insert(0, "password".into());
+    }
+    let beside = Some(Box::new(("enterAgain", json!(fields))));
     Err(ApiError { beside, ..ApiError::invalid(message) })
 }
 
-/// Whether the new way to log in would use a saved secret.
-fn keeps_ssh_secret(saved: &SavedConnection, new: &SavedConnection, given: &Secrets) -> bool {
-    let (Some(saved), Some(new)) = (&saved.ssh, &new.ssh) else { return false };
-    match new.login {
-        SshLogin::Password => saved.has_password && given.ssh(0).password.is_none(),
-        // A new key also replaces the passphrase.
-        SshLogin::Key => saved.has_private_key && given.ssh(0).private_key.is_none(),
+fn list(names: &[String]) -> String {
+    match names {
+        [before @ .., last] if !before.is_empty() => format!("{} and {last}", before.join(", ")),
+        names => names.concat(),
     }
+}
+
+/// What the page calls the fields of this server.
+fn field(hop: &Hop) -> String {
+    hop.jump.map_or("ssh".into(), |number| format!("jump{number}"))
+}
+
+/// The servers that would get a secret of another one. The one with the same name before tells whether
+/// there was a secret at all.
+fn ssh_again<'a>(
+    saved: &SavedConnection,
+    new: &'a SavedConnection,
+    given: &Secrets,
+) -> Vec<Hop<'a>> {
+    let saved = ssh::way(saved);
+    let mut way = ssh::way(new);
+    way.retain(|hop| {
+        if saved.iter().any(|saved| hop.server.is_same_login(saved.server)) {
+            return false;
+        }
+        let Some(before) = saved.iter().find(|saved| saved.jump == hop.jump) else { return false };
+        let (before, given) = (before.server, given.ssh(hop.position));
+        match hop.server.login {
+            SshLogin::Password => before.has_password && given.password.is_none(),
+            // A new key also replaces the passphrase.
+            SshLogin::Key => before.has_private_key && given.private_key.is_none(),
+        }
+    });
+    way
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        pg::tunnel::host_key,
-        store::{SavedSsh, SshSecrets},
-    };
+    use crate::{pg::tunnel::host_key, store::SshSecrets};
 
     fn direct() -> SavedConnection {
         SavedConnection {

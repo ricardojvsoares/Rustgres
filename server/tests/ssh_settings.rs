@@ -209,7 +209,7 @@ async fn a_tunnel_is_removed_and_added_only_with_the_password() {
     assert_eq!(saved.list().await[0]["ssh"]["host"], "bastion");
     direct["password"] = json!("again");
     assert_eq!(saved.update(&id, &direct).await.ok().json()["ssh"], json!(null));
-    assert_eq!(saved.secrets().await, some(["again", "", "", ""]));
+    assert_eq!(saved.secrets().await, some(["again"]));
 
     let mut back = form();
     back["password"] = json!(null);

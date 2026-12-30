@@ -100,14 +100,32 @@ impl SavedSsh {
         iter::successors(Some(self), |server| server.through.as_deref())
     }
 
-    /// Whether secrets that were entered for this server are for the other one too.
+    /// Whether secrets that were entered for this server are for the other one too. The way to it
+    /// counts as well, because the same address can be another machine behind another server.
     pub fn is_same_login(&self, other: &SavedSsh) -> bool {
-        (&self.host, self.port, &self.user) == (&other.host, other.port, &other.user)
+        let logins = |server: &SavedSsh| -> Vec<_> {
+            server.back().map(|ssh| (ssh.host.clone(), ssh.port, ssh.user.clone())).collect()
+        };
+        logins(self) == logins(other)
     }
 
-    /// Two different ones never read the same, and none reads like the id of a connection.
+    /// Whether the key that was confirmed for this server is for the other one too. Who logs in on
+    /// the way does not matter for that.
+    pub fn is_same_place(&self, other: &SavedSsh) -> bool {
+        let places = |server: &SavedSsh| -> Vec<_> {
+            server.back().map(|ssh| (ssh.host.clone(), ssh.port)).collect()
+        };
+        places(self) == places(other)
+    }
+
+    /// Two different ones never read the same, and none reads like the id of a connection. The way
+    /// to the server is part of it, so that no secret can be moved to another place on the way.
     fn purpose(&self, connection: &str, secret: &str) -> String {
-        json!(["ssh", connection, secret, self.host, self.port, self.user]).to_string()
+        let mut all = vec![json!("ssh"), json!(connection), json!(secret)];
+        for server in self.back() {
+            all.extend([json!(server.host), json!(server.port), json!(server.user)]);
+        }
+        json!(all).to_string()
     }
 }
 

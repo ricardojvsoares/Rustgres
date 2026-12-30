@@ -100,7 +100,7 @@ impl Form {
             Some(None) => (None, Vec::new()),
             Some(Some(form)) => {
                 let (ssh, secrets) = form.apply(saved_ssh)?;
-                (Some(ssh), vec![secrets])
+                (Some(ssh), secrets)
             }
         };
         let secrets = Secrets { password: self.password.clone(), ssh: secrets };
@@ -122,24 +122,19 @@ impl Form {
         if let Some(saved) = saved {
             secrets::check(saved, &settings, &secrets)?;
         }
-        if let Some(ssh) = &settings.ssh {
-            ssh::check_complete(ssh, &secrets.ssh(0), saved_ssh)?;
-        }
+        ssh::check_complete(&settings, &secrets, saved)?;
         Ok((settings, secrets))
     }
 
     /// Like `apply`, for a connection that will be saved. Every part of the program may then log in
-    /// to its SSH server, so somebody must have confirmed who that is.
+    /// to its SSH servers, so somebody must have confirmed who they are.
     fn apply_approved(
         &self,
         id: &str,
         saved: Option<&SavedConnection>,
     ) -> Result<(SavedConnection, Secrets)> {
         let (settings, secrets) = self.apply(id, saved)?;
-        if settings.ssh.as_ref().is_some_and(|ssh| ssh.approved.is_none()) {
-            let message = "Test the connection first, and confirm the key of the SSH server.";
-            return Err(ApiError::invalid(message));
-        }
+        ssh::check_approved(&settings)?;
         Ok((settings, secrets))
     }
 }
