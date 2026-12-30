@@ -3,6 +3,7 @@ import { nextAct } from "./acts";
 import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
+import { leaving } from "./leaving.svelte";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
@@ -209,6 +210,11 @@ export class Table {
     return { inserts: this.inserts, staged: this.staged };
   }
 
+  /** Why nothing can be applied at the moment, if that is so. */
+  get held() {
+    return leaving.why(this.connectionId);
+  }
+
   /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
   value(result: Result, row: number, column: number, { inserts, staged }: Changes = this.changes): string | null | undefined {
     const name = this.column(column)?.name;
@@ -356,6 +362,7 @@ export class Table {
 
   /** Applies the changes under review. Until that has ended nothing else can be staged, so nothing gets lost. */
   async apply() {
+    if (this.held) throw new Error(this.held);
     let end = () => {};
     this.ended = new Promise((done) => (end = done));
     this.applying = true;

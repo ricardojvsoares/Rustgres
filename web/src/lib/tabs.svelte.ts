@@ -3,6 +3,7 @@ import { app, ask, report } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { Farewell } from "./farewell";
 import { newId } from "./ids";
+import { leaving } from "./leaving.svelte";
 import { PATIENCE, Tab, type View } from "./tab.svelte";
 
 const PING_INTERVAL = 60_000;
@@ -203,6 +204,10 @@ class Tabs {
       if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return;
       if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return;
     }
+    await leaving.during(() => this.end(farewell, logOut));
+  }
+
+  private async end(farewell: Farewell, logOut: () => Promise<void>) {
     const still = new Error("You are still logged in, because Rustgres does not answer. Try again.");
     // First, because this can fail, and nothing should have been stopped then.
     if (!(await patiently(Promise.all(this.list.map((tab) => tab.save()))))) throw still;

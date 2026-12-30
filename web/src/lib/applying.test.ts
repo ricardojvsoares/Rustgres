@@ -356,6 +356,42 @@ const drops: [string, () => Promise<void>][] = [
   ["deleting the connection", () => deleteConnection({ id: "c", name: "shop" } as never)],
 ];
 for (const [how, drop] of drops) {
+  test(`nothing new is applied while ${how} waits, and all works again when it fails`, async () => {
+    vi.useFakeTimers();
+    await applying("a");
+    const b = open("b");
+    let fail!: () => void;
+    const held = new Promise<never>((_, no) => (fail = () => no(new TypeError("failed to fetch"))));
+    logOut = () => held;
+    answers.DELETE = () => held;
+    const failed = expect(drop()).rejects.toThrow();
+    const attempt = async (table: Table) => {
+      const before = since(0, "POST apply");
+      table.add();
+      answers.apply = saved;
+      await table.preview();
+      const why = await table.apply().then(() => null, (e: Error) => e.message);
+      expect(table.held ?? null).toBe(why);
+      return [why, since(0, "POST apply") - before, table.count];
+    };
+    const HELD = expect.stringMatching(/^Nothing can be applied now, because /);
+    await pass(1_000);
+    expect(await attempt(b.table)).toEqual([HELD, 0, 1]);
+    // The request itself is on its way now. A tab that was opened meanwhile goes away as well.
+    await pass(4_500);
+    expect(await attempt(open("late").table)).toEqual([HELD, 0, 1]);
+    // Another connection stays, unless the user logs out.
+    const other = open("other");
+    other.tab.connectionId = "d";
+    expect(await attempt(other.table)).toEqual(how === "logging out" ? [HELD, 0, 1] : [null, 1, 0]);
+
+    fail();
+    await failed;
+    expect(b.table.held).toBeUndefined();
+    b.table.undo({} as Result, 0, 0);
+    expect(await attempt(b.table)).toEqual([null, 1, 0]);
+  });
+
   test(`all ends are told after ${how}`, async () => {
     for (const [first, second, said] of [
       [saved, lost, "The changes to a were applied before they could be stopped.\n\nNobody knows whether the changes to b were applied. Look into the table."],
@@ -463,19 +499,32 @@ test("changes are stopped again after a logout that failed", async () => {
   expect([first.table.applying, app.notice]).toEqual([false, null]);
 });
 
-test("changes that are applied while texts are saved for a logout are told too", async () => {
+test("nothing new is applied while texts are saved for a logout", async () => {
   const { table } = open();
-  table.add();
-  await table.preview();
-  answers.apply = never;
   let release!: (answer: Response) => void;
   answers.o = () => new Promise((resolve) => (release = resolve));
   tabs.add(new Tab({ id: "o", connectionId: "c", title: "query1", sql: "select 1", revision: 0 }));
   const left = tabs.leave(logOut);
   await vi.waitFor(() => expect(sent).toContain("PUT o"));
-  answers.apply = lost;
-  void table.apply();
+  table.add();
+  await table.preview();
+  await expect(table.apply()).rejects.toThrow("because you are being logged out");
   release(Response.json({ revision: 1 }));
   await left;
-  expect(app.notice).toBe(NOBODY);
+  expect([app.notice, sent.includes("POST apply")]).toEqual([null, false]);
+});
+
+test("changes that are applied behind the question are told too", async () => {
+  const { ask } = await import("./app.svelte");
+  for (const drop of [() => tabs.leave(logOut), () => deleteConnection({ id: "c", name: "shop" } as never)]) {
+    const { table } = open();
+    table.add();
+    await table.preview();
+    answers.apply = lost;
+    vi.mocked(ask).mockImplementationOnce(async () => (void table.apply(), true));
+    await drop();
+    await vi.waitFor(() => expect(app.notice).toBe(NOBODY));
+    app.notice = null;
+    tabs.list = [];
+  }
 });
