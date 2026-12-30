@@ -49,6 +49,8 @@ beforeEach(() => {
     const path = url.split("/").at(-1)!;
     sent.push(`${method} ${path}`);
     const answer = answers[method === "DELETE" ? "DELETE" : path];
+    // As a real one does.
+    if (signal?.aborted) throw signal.reason;
     const givenUp = new Promise<never>((_, fail) => signal?.addEventListener("abort", () => (sent.push("gave up"), fail(signal.reason))));
     if (answer) return Promise.race([answer(), givenUp]);
     if (path === "preview") return Response.json({ sql: ["x"], digest: "d" });
@@ -335,6 +337,11 @@ test("after a logout that failed, the review says that the end is unknown", asyn
   await pass(5_100);
   await failed;
   expect([table.unsure?.message, table.review, tab.closed, tabs.list.length]).toEqual([expect.stringContaining(MAYBE), ["x"], false, 1]);
+
+  // Giving up that request does not give up the next one.
+  answers.apply = saved;
+  await table.apply();
+  expect([table.saved, since(0, "POST apply")]).toEqual([true, 2]);
 });
 
 test("a tab that was left by logging out asks for nothing any more", async () => {
