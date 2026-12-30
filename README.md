@@ -96,7 +96,7 @@ that prints it on the server. Trust the key only if both are the same. If the ke
 changes later, every connection is refused until you have compared the new one
 under **Edit connection**, **Test**.
 
-Make a key that only Rustgres uses, and let it reach one database and nothing else:
+Make a key that only Rustgres uses, and let it open connections to one database only:
 
 ```sh
 ssh-keygen -t ed25519 -f rustgres_key -C rustgres
@@ -104,12 +104,16 @@ ssh-keygen -t ed25519 -f rustgres_key -C rustgres
 
 Paste `rustgres_key` into the form. On the SSH server, add the text of
 `rustgres_key.pub` to `~/.ssh/authorized_keys`, with this in front of it on the
-same line. The address is the one that you enter as the host and port of the
+same line. The first address is the one that you enter as the host and port of the
 database:
 
 ```
-restrict,port-forwarding,permitopen="db.internal:5432",command="/bin/false" ssh-ed25519 AAAA… rustgres
+restrict,port-forwarding,permitopen="db.internal:5432",permitlisten="localhost:1",command="/bin/false" ssh-ed25519 AAAA… rustgres
 ```
+
+Without `permitlisten`, whoever has the key could also listen on ports of the SSH
+server. It cannot be turned off, but on Linux only root may listen on port 1. So
+use a login that is not root. The line needs OpenSSH 7.8 or later.
 
 Rustgres supports Postgres 15 to 19. Each tab keeps its own connection, so
 poolers in transaction mode, such as PgBouncer with `pool_mode = transaction`,
@@ -333,7 +337,13 @@ other sites.
   committed at once, as in `psql`. Rustgres goes by the function's volatility.
   Postgres treats functions as `VOLATILE` unless they are declared otherwise, so
   declare read-only ones `STABLE` to see the first rows of a large result
-  sooner. Functions called only through operators or casts are not noticed.
+  sooner. Functions called only through operators or casts are not noticed here.
+- **Going back in a result works out its rows again**, and so does an export.
+  The rows are kept instead when the query calls a `VOLATILE` function, also
+  through an operator or a cast that you wrote. A function that is declared
+  `STABLE` or `IMMUTABLE` by mistake, although it calls `random()` for example,
+  shows other values then. So does a `VOLATILE` cast that Postgres adds by
+  itself in a few places, such as a `UNION`.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that

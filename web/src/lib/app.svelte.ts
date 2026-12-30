@@ -109,6 +109,7 @@ export async function enter() {
   }
   await Promise.all(whenEntering.map((load) => load()));
   setConnections(connections);
+  app.form = connections.length ? null : "new";
   app.loggedIn = true;
   for (const work of whenEntered) work();
 }
@@ -118,12 +119,16 @@ function setConnections(connections: Connection[]) {
   const wanted = app.connectionId ?? localStorage.getItem("connection");
   const found = connections.find((c) => c.id === wanted) ?? connections[0];
   app.connectionId = found?.id ?? null;
-  app.form = found ? null : "new";
 }
 
+/** A form that is open stays, with what was written in it, unless its connection is gone. */
 export async function refreshConnections(select?: string) {
   if (select) selectConnection(select);
-  setConnections(await api<Connection[]>("GET", "/connections"));
+  const connections = await api<Connection[]>("GET", "/connections");
+  setConnections(connections);
+  const { form } = app;
+  const stays = form === "new" || (form && form !== "choose" && connections.some(({ id }) => id === form.id));
+  if (!stays) app.form = connections.length ? null : "new";
 }
 
 export function selectConnection(id: string) {

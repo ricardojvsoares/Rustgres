@@ -104,7 +104,6 @@
   button :global(svg) { color: var(--muted); }
   button:focus { outline: none; background: var(--selected); color: var(--on-selected); }
   button:focus :global(svg), button:focus .muted { color: inherit; }
-  button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
   .destructive, .destructive :global(svg) { color: var(--danger-text); }
   .destructive:focus { background: var(--danger-soft); color: var(--danger-text); }
   .gap { width: 16px; }

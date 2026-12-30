@@ -12,6 +12,7 @@
     arrange, bounds, connect, fit, HEAD, heightOf, readSaved, ROW, SCALE, WIDTH,
     type Key, type Places, type Table,
   } from "../lib/diagram";
+  import { resting } from "../lib/focus.svelte";
   import { readSetting, saveSoon } from "../lib/settings";
   import type { Tab, View } from "../lib/tab.svelte";
   import DiagramTables from "./DiagramTables.svelte";
@@ -191,7 +192,7 @@
     <span class="space"></span>
     <button class="quiet" disabled={!all.length} onclick={() => (choosing = true)}><Icon name="table" />Choose tables</button>
     <button class="quiet" disabled={!tables?.length} onclick={again}><Icon name="diagram" />Arrange again</button>
-    <button class="icon" aria-label="Refresh diagram" title="Refresh diagram" disabled={loading} onclick={() => report(load())}><Icon name="refresh" /></button>
+    <button class="icon" aria-label="Refresh diagram" title="Refresh diagram" {...resting(loading, () => report(load()))}><Icon name="refresh" /></button>
   </header>
 
   <div class="stage" bind:clientWidth={width} bind:clientHeight={height}>

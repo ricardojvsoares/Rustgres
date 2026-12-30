@@ -37,6 +37,13 @@ export const sshUser = (page: Page) => page.getByLabel("SSH user");
 export const privateKey = (page: Page) => page.getByLabel("Private key", { exact: true }).and(page.locator("textarea"));
 export const dbPassword = (page: Page) => page.getByLabel("Password", { exact: true }).and(page.locator("input[type=password]"));
 export const question = (page: Page) => page.getByRole("dialog");
+/** The box that has to be ticked before a key can be accepted. */
+export const compared = (page: Page) => question(page).getByRole("checkbox");
+/** Accepts the key as somebody does who has compared it. */
+export async function accept(page: Page, name = "Trust this key") {
+  await compared(page).check();
+  await button(page, name).click();
+}
 export const no = (page: Page) => question(page).getByRole("button", { name: "Cancel" });
 
 /** Fills in the database, as the SSH server sees it. */

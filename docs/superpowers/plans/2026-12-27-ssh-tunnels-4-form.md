@@ -31,10 +31,12 @@
 | Private key, passphrase, or password | Only those of the chosen way. Empty is sent as `null` | Needed, unless one is saved for the same host, port, user and way |
 | The confirmed key | `approvedKey`, only while host and port are those that showed it. Otherwise `null` | |
 
-- The private key is covered like a password, because it is one. It is pasted, or read from a file in the browser. A file over 64 KB is refused there.
+- The private key is covered on the screen. That helps against somebody who looks at the screen, and no further: a screen reader gets it as text, because a field of several lines cannot be a password field. It is pasted, or read from a file in the browser. A file over 64 KB is refused there.
 - The database's host says "As seen from the SSH server" while a tunnel is on. The advice about `host.docker.internal` is then about the SSH host.
 - The server decides which secrets have to be entered again. Its `enterAgain` marks the fields and moves the focus to the first of them.
 - Turning the switch off and on again keeps what was written.
+- While a test or a save runs, nothing in the form can be changed, and the focus stays where it is. What is saved is what was tested.
+- Cancel ends what is running. An answer that comes later saves nothing, and closes no other form.
 
 ## The key
 
@@ -47,7 +49,9 @@
 | Cancel | Nothing is confirmed, and the form says that no login was sent |
 
 - The question shows the server, the kind of key, its fingerprint and the command that prints it there. A changed key is shown beside the one confirmed before.
-- Cancel has the focus, as in other questions.
+- Cancel has the focus, as in other questions. The question begins at its top, also where it does not fit into the window.
+- The question can come while somebody is typing or clicking in the form. So the key can be accepted only after a box was ticked, which stands before Cancel, while Tab leads from Cancel to the button. A delay would not do: somebody who looks away can pause for longer. The fingerprints must have been on the screen, too.
+- The question is not part of the form on the page. There, Enter would save the connection.
 - After "Use the new key", the test says that the connection still has to be saved.
 
 ## Elsewhere

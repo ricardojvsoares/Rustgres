@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { app, report } from "../lib/app.svelte";
   import { errorText } from "../lib/api";
+  import { followTab } from "../lib/focus.svelte";
   import { layout, setLayout } from "../lib/layout.svelte";
   import { load } from "../lib/load";
   import type { View } from "../lib/tab.svelte";
@@ -19,6 +20,7 @@
   import Toolbar from "./Toolbar.svelte";
 
   const tab = $derived(tabs.active);
+  followTab(() => tab, () => tabs.visible.length);
 
   $effect(() => {
     if (app.connectionId) tabs.ensure();

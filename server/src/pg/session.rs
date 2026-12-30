@@ -52,6 +52,20 @@ const REFINE: &str = "rustgres_r";
 const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
     timeofday,pg_sleep,pg_sleep_for,pg_sleep_until}'";
 
+/// What a plan shows instead of the names of volatile functions: the user's operators, and the types
+/// that the user's casts lead to. Postgres has no such operators and casts of its own.
+///
+/// A plan does not show an implicit cast that is a whole output column, nor the operator that
+/// `NULLIF`, `IS DISTINCT FROM` and `CASE x WHEN` compare with.
+///
+/// This is asked for every query. Joins would take Postgres twice as long to plan.
+const UNNAMED: &str = "
+    SELECT oprname::text FROM pg_catalog.pg_operator WHERE oid >= 16384
+        AND (SELECT provolatile FROM pg_catalog.pg_proc f WHERE f.oid = oprcode) = 'v'
+    UNION ALL
+    SELECT pg_catalog.format_type(casttarget, NULL) FROM pg_catalog.pg_cast WHERE oid >= 16384
+        AND (SELECT provolatile FROM pg_catalog.pg_proc f WHERE f.oid = castfunc) = 'v'";
+
 /// All types that a type consists of. Before Postgres 14 there is no `rngmultitypid`, and a query
 /// that names it would fail the user's transaction.
 const PARTS: &str = "WITH RECURSIVE part(id) AS (
@@ -361,7 +375,8 @@ impl Session {
     async fn checked(&self, text: &str, how: &Refinement) -> Result<String, PgFail> {
         let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
         let prepared = prepared.map_err(|e| self.fail(e))?;
-        if self.side_effects(plan).await.map_err(|e| self.fail(e))? == Some(true) {
+        let plan = plan.map_err(|e| self.fail(e))?;
+        if self.side_effects(&plan).await.map_err(|e| self.fail(e))? == Some(true) {
             return Err(not_again("calls a function that may change data", how));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
@@ -591,10 +606,11 @@ impl Session {
         }
 
         // The requests are sent at once, so that they cost one round trip.
-        let (rounded, prepared, plan) = tokio::join!(
+        let (rounded, prepared, plan, unnamed) = tokio::join!(
             self.rounds_floats(),
             self.client.prepare(text),
-            self.plan(text, use_cursor)
+            self.plan(text, use_cursor),
+            self.unnamed(use_cursor)
         );
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -631,7 +647,7 @@ impl Session {
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
         if use_cursor {
-            match self.declare(text, plan, owns_tx, limit).await {
+            match self.declare(text, plan, unnamed, owns_tx, limit).await {
                 Ok(found) => {
                     side_effects = found;
                     limit = limit.filter(|_| !found);
@@ -739,13 +755,18 @@ impl Session {
         self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
     }
 
-    /// Whether a planned query may change data. Absent when it calls no volatile function.
-    async fn side_effects(
-        &self,
-        plan: Result<Vec<Row>, tokio_postgres::Error>,
-    ) -> Result<Option<bool>, tokio_postgres::Error> {
+    /// See `UNNAMED`.
+    async fn unnamed(&self, wanted: bool) -> Result<Vec<Row>, tokio_postgres::Error> {
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        self.client.query_typed(UNNAMED, &[]).await
+    }
+
+    /// Whether a planned query may change data. Absent when it calls no volatile function by name.
+    async fn side_effects(&self, plan: &[Row]) -> Result<Option<bool>, tokio_postgres::Error> {
         let mut names = Vec::new();
-        for line in plan? {
+        for line in plan {
             names.extend(sql::called_functions(line.try_get(0)?));
         }
         if names.is_empty() {
@@ -765,16 +786,23 @@ impl Session {
     /// Moving a cursor back makes Postgres work out the rows again. With volatile functions that
     /// would change values the user has seen, or repeat side effects, so those rows are kept.
     ///
+    /// For operators and casts, the rows are only kept. That does little harm when it was not needed.
+    ///
     /// Side effects must happen for every row and must last, as they do in `psql`. Such a query is
     /// declared to outlive its transaction, so that ending the transaction runs all of it.
     async fn declare(
         &self,
         text: &str,
         plan: Result<Vec<Row>, tokio_postgres::Error>,
+        unnamed: Result<Vec<Row>, tokio_postgres::Error>,
         owns_tx: bool,
         limit: Option<u64>,
     ) -> Result<bool, tokio_postgres::Error> {
-        let side_effects = self.side_effects(plan).await?;
+        let (plan, unnamed) = (plan?, unnamed?);
+        let side_effects = match self.side_effects(&plan).await? {
+            None if shows_any(&plan, &unnamed)? => Some(false),
+            found => found,
+        };
         let hold = if side_effects == Some(true) && owns_tx { "WITH HOLD " } else { "" };
         // Side effects must happen for every row, so a limit cannot apply to them.
         let limit = limit.filter(|_| side_effects != Some(true));
@@ -1383,6 +1411,23 @@ fn tell_rounded(columns: &mut [ColumnInfo], floats: &[bool], rounded: bool) {
             column.depends = rounded.then_some(Depends::Floats);
         }
     }
+}
+
+/// Whether a plan shows one of these operators or casts. It also finds others of the same name,
+/// which cannot be told apart here.
+fn shows_any(plan: &[Row], unnamed: &[Row]) -> Result<bool, tokio_postgres::Error> {
+    for name in unnamed {
+        let name: &str = name.try_get(0)?;
+        let shown =
+            [format!(" {name} "), format!("({name} "), format!(".{name})"), format!("::{name}")];
+        for line in plan {
+            let line: &str = line.try_get(0)?;
+            if shown.iter().any(|text| line.contains(text)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a statement starts a transaction when auto-commit is off, as it does in `psql`.

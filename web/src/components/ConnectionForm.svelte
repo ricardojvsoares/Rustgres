@@ -27,7 +27,9 @@
   let errors = $state<Partial<Record<"host" | "port" | "database" | "user" | "password", string>>>({});
   let failure = $state<ApiFail | null>(null);
   let success = $state("");
-  let busy = $state(false);
+  /** What goes on, or nothing. Until it is over, nothing in the form may change. */
+  let work = $state("");
+  const busy = $derived(!!work);
   let form: HTMLFormElement;
   let first = $state<HTMLInputElement>();
 
@@ -49,7 +51,38 @@
     return tunnel ? load(() => import("./SshFields.svelte")) : null;
   });
 
-  const sent = () => ({ ...fields, ssh: tunnel ? sshBody(ssh, confirmed) : null });
+  /** All that is sent about the connection. What is saved has to be the same that was tested. */
+  const content = () => ({ ...fields, ssh: tunnel ? sshBody(ssh, confirmed) : null });
+  type Content = ReturnType<typeof content>;
+
+  /** Aborted once the form is closed. What arrives later must not save anything. */
+  const closed = new AbortController();
+  $effect(() => () => closed.abort());
+
+  async function call<T = void>(method: string, path: string, body: unknown): Promise<T> {
+    const reply = await api<T>(method, path, body, { signal: closed.signal });
+    closed.signal.throwIfAborted();
+    return reply;
+  }
+
+  function close() {
+    closed.abort();
+    app.form = null;
+  }
+
+  /**
+   * Keeps the choices as they are while something goes on, whether by mouse or by key, which clicks too. The
+   * text fields are read-only then. With `disabled` or `inert`, the field that was used would lose the focus.
+   */
+  function keepChoices(event: Event) {
+    const { type, target } = event;
+    if (!busy) return;
+    const isChoice = type === "click" ? target instanceof HTMLInputElement : target instanceof HTMLSelectElement;
+    if (isChoice && !(event instanceof KeyboardEvent && event.key === "Tab")) event.preventDefault();
+  }
+
+  /** The file of a private key that is still being read. */
+  let file: Promise<void> | undefined;
   /** A key that was confirmed here and not saved yet, or else the saved one. */
   const known = $derived(confirmedKey(ssh, confirmed) ?? (needsKey(ssh, savedSsh, null) ? null : savedSsh!.approved));
 
@@ -88,10 +121,9 @@
     }
   }
 
-  /** Waits for the address, which may change meanwhile. If it is wrong, the form still holds the one before it. */
+  /** Waits for the address. If it is wrong, the form still holds the one before it. */
   async function addressIsRead() {
-    let read = true;
-    while (reading) read = await reading;
+    const read = (await reading) ?? true;
     if (!read) await focusProblem();
     return read;
   }
@@ -109,34 +141,35 @@
     if (!fields.user.trim()) errors.user = "Enter the user.";
     sshErrors = tunnel ? sshProblems(ssh, savedSsh) : {};
     if (Object.keys({ ...errors, ...sshErrors }).length === 0) return true;
+    // These fields are downloaded, and until then nobody can see what is wrong with them.
+    if (Object.keys(sshErrors).length && !form.querySelector("#ssh-host")) {
+      throw new Error("Nothing was sent, because the fields of the SSH server are not loaded yet.");
+    }
     await focusProblem();
     return false;
   }
 
-  async function attempt(work: () => Promise<void>) {
+  async function attempt(job: (content: Content) => Promise<void>) {
+    if (busy) return;
     failure = null;
     success = "";
-    if (busy) return;
-    const pressed = document.activeElement as HTMLElement | null;
-    busy = true;
+    work = "Connecting…";
     try {
-      if ((await addressIsRead()) && (await isComplete())) await work();
+      await file;
+      if ((await addressIsRead()) && (await isComplete())) await job(content());
     } catch (e) {
+      if (closed.signal.aborted) return;
       const error = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
       const key = keyQuestion(error);
       // It is asked beside the fields. If they could not be downloaded, the message says enough.
       if (key && (await part?.then(() => true, () => false))) {
-        // The dialog gives the focus back to what has it now. A button that is disabled cannot have it.
-        busy = false;
-        await tick();
-        pressed?.focus();
-        asked = { key, error, again: () => void attempt(work) };
+        asked = { key, error, again: () => void attempt(job) };
         return;
       }
       failure = error;
       await enterAgain(error);
     } finally {
-      busy = false;
+      work = "";
     }
   }
 
@@ -156,34 +189,42 @@
     again();
   }
 
-  async function check() {
-    const body = { ...sent(), id: editing?.id };
-    const { version } = await api<{ version: string }>("POST", "/connections/test", body);
-    const unsaved = editing && tunnel && confirmedKey(ssh, confirmed);
+  async function check(content: Content) {
+    const { version } = await call<{ version: string }>("POST", "/connections/test", { ...content, id: editing?.id });
+    const unsaved = editing && content.ssh?.approvedKey;
     success = `Connected to Postgres ${version}${unsaved ? ". Save the connection to keep the new key." : ""}`;
   }
 
   const save = () =>
-    attempt(async () => {
+    attempt(async (content) => {
       if (editing) {
+        const change = () => call("PUT", `/connections/${editing.id}`, content);
         // Only a test can ask whether the key of an SSH server is the right one.
-        if (tunnel && needsKey(ssh, savedSsh, confirmed)) await check();
-        await api("PUT", `/connections/${editing.id}`, sent());
+        if (tunnel && needsKey(ssh, savedSsh, confirmed)) await check(content);
+        try {
+          await change();
+        } catch (e) {
+          // Another window has saved another server since this form was opened.
+          if (!(e instanceof ApiFail && e.code === "test_first")) throw e;
+          await check(content);
+          await change();
+        }
         await refreshConnections();
         // What kept the schema tree from being read may be gone now.
         if (catalog.error && editing.id === app.connectionId) void catalog.refresh();
       } else {
-        await check();
-        const { id } = await api<Connection>("POST", "/connections", sent());
+        await check(content);
+        const { id } = await call<Connection>("POST", "/connections", content);
         await refreshConnections(id);
       }
-      app.form = null;
+      // Another form may be open by now.
+      if (!closed.signal.aborted) close();
     });
 
   function cancel(event: KeyboardEvent) {
     // What is written here must not get lost with an Escape that is meant for a dialog above it.
     if (app.settings || document.querySelector("dialog[open]")) return;
-    if (event.key === "Escape" && app.connections.length) app.form = null;
+    if (event.key === "Escape" && app.connections.length) close();
   }
 </script>
 
@@ -193,6 +234,7 @@
     <input
       id={key}
       bind:value={fields[key]}
+      readonly={busy}
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
@@ -210,7 +252,11 @@
 <main>
   <form
     bind:this={form}
+    class={{ busy }}
     novalidate
+    onclickcapture={keepChoices}
+    onmousedowncapture={keepChoices}
+    onkeydowncapture={keepChoices}
     onsubmit={(event) => {
       event.preventDefault();
       save();
@@ -227,6 +273,7 @@
           bind:this={first}
           bind:value={address}
           oninput={addressChanged}
+          readonly={busy}
           placeholder="postgres://user:password@host:5432/database"
           autocomplete="off"
           spellcheck="false"
@@ -248,6 +295,7 @@
         min="1"
         max="65535"
         bind:value={fields.port}
+        readonly={busy}
         aria-invalid={!!errors.port}
         aria-describedby="port-error"
       />
@@ -262,6 +310,7 @@
         type="password"
         autocomplete="off"
         bind:value={() => fields.password ?? "", (value) => (fields.password = value)}
+        readonly={busy}
         aria-invalid={!!errors.password}
         aria-describedby="password-help"
       />
@@ -271,7 +320,7 @@
     </div>
     <div class="field half">
       <label for="ssl">SSL mode</label>
-      <select id="ssl" bind:value={fields.sslMode}>
+      <select id="ssl" bind:value={fields.sslMode} aria-disabled={busy}>
         <option value="disable">disable</option>
         <option value="prefer">prefer</option>
         <option value="require">require</option>
@@ -281,9 +330,9 @@
     <div class="field half">
       <label for="name">Name</label>
       {#if editing}
-        <input id="name" bind:this={first} bind:value={fields.name} autocomplete="off" />
+        <input id="name" bind:this={first} bind:value={fields.name} readonly={busy} autocomplete="off" />
       {:else}
-        <input id="name" bind:value={fields.name} autocomplete="off" placeholder="Optional" />
+        <input id="name" bind:value={fields.name} readonly={busy} autocomplete="off" placeholder="Optional" />
       {/if}
     </div>
     <div class="field full">
@@ -291,6 +340,7 @@
       <input
         id="default-schema"
         bind:value={() => fields.defaultSchema ?? "", (value) => (fields.defaultSchema = value.trim() || null)}
+        readonly={busy}
         placeholder="Optional"
         autocomplete="off"
         autocapitalize="off"
@@ -306,6 +356,7 @@
           id="ca"
           rows="4"
           bind:value={fields.caCert}
+          readonly={busy}
           placeholder="Optional PEM text. Public certificate authorities are trusted without it."
           spellcheck="false"
         ></textarea>
@@ -314,7 +365,7 @@
 
     <div class="full">
       <label class="choice">
-        <input type="checkbox" bind:this={switched} bind:checked={tunnel} aria-describedby="tunnel-help" />
+        <input type="checkbox" bind:this={switched} bind:checked={tunnel} aria-disabled={busy} aria-describedby="tunnel-help" />
         Connect through SSH
       </label>
       <p id="tunnel-help" class="muted">For a database that only an SSH server can reach.</p>
@@ -322,7 +373,7 @@
         {#await part}
           <p class="muted">Loading…</p>
         {:then { default: SshFields }}
-          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} asked={asked?.key ?? null} {answer} />
+          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} {busy} reading={(work) => (file = work)} />
         {:catch error}
           <div class="message" role="alert">
             <p class="error">{errorText(error)}</p>
@@ -342,7 +393,7 @@
       <legend>Colour</legend>
       {#each [null, ...COLORS] as color (color)}
         <label class="choice" data-color={color}>
-          <input type="radio" name="color" value={color} bind:group={fields.color} />
+          <input type="radio" name="color" value={color} bind:group={fields.color} aria-disabled={busy} />
           {#if color}<span class="mark"></span>{/if}
           {color ? color[0]!.toUpperCase() + color.slice(1) : "None"}
         </label>
@@ -351,7 +402,7 @@
 
     <div class="full">
       <label class="choice">
-        <input type="checkbox" bind:checked={fields.readOnly} aria-describedby="read-only-help" />
+        <input type="checkbox" bind:checked={fields.readOnly} aria-disabled={busy} aria-describedby="read-only-help" />
         Read-only
       </label>
       <p id="read-only-help" class="muted">
@@ -389,20 +440,26 @@
     {/if}
 
     <div class="full actions">
-      <button type="button" disabled={busy} onclick={() => attempt(check)}>Test</button>
-      <button class="primary" disabled={busy}>{editing ? "Save" : "Save and connect"}</button>
+      <button type="button" aria-disabled={busy} onclick={() => attempt(check)}>Test</button>
+      <button class="primary" aria-disabled={busy}>{editing ? "Save" : "Save and connect"}</button>
       {#if app.connections.length}
-        <button type="button" class="quiet" onclick={() => (app.form = null)}>Cancel</button>
+        <button type="button" class="quiet" onclick={close}>Cancel</button>
       {/if}
-      <span role="status">{busy ? "Connecting…" : success}</span>
+      <span role="status">{work || success}</span>
     </div>
   </form>
+  <!-- Not in the form, where Enter and every button would save the connection. -->
+  {#if part && asked}
+    {#await part then { KeyDialog }}<KeyDialog question={asked.key} {answer} />{/await}
+  {/if}
 </main>
 
 <style>
   main { height: 100%; overflow: auto; padding: 32px 16px; background: var(--bg); }
   form > :global(svg) { grid-column: 1 / -1; }
   form { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; max-width: 560px; margin: 0 auto; }
+  /* Most answers come before this is seen. */
+  .busy :global(:is(input, select, textarea)) { opacity: 0.6; cursor: default; transition: opacity 0s 0.3s; }
   h1, .full { grid-column: 1 / -1; }
   .wide { grid-column: span 4; }
   .field { grid-column: span 2; }

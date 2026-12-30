@@ -184,13 +184,11 @@ pub fn check_complete(
 
 /// Checks that somebody has confirmed who each server is.
 pub fn check_approved(settings: &SavedConnection) -> Result<()> {
-    match way(settings).iter().find(|hop| hop.server.approved.is_none()) {
-        None => Ok(()),
-        Some(hop) => Err(ApiError::invalid(format!(
-            "Test the connection first, and confirm the key of {}.",
-            hop.name()
-        ))),
-    }
+    let way = way(settings);
+    let Some(hop) = way.iter().find(|hop| hop.server.approved.is_none()) else { return Ok(()) };
+    let name = hop.name();
+    let message = format!("Test the connection first, and confirm the key of {name}.");
+    Err(ApiError::new(StatusCode::BAD_REQUEST, "test_first", message))
 }
 
 /// Opens the private keys, by position, only to see that this works.

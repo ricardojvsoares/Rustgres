@@ -119,7 +119,9 @@ fn some<const N: usize>(texts: [&str; N]) -> Vec<Option<String>> {
 #[track_caller]
 fn refused(answer: &Response) -> String {
     let text = String::from_utf8_lossy(&answer.body);
-    assert_eq!((answer.status.as_u16(), &answer.json()["error"]["code"]), (400, &json!("invalid")));
+    // The page tests the connection when it gets the second one.
+    let code = if text.contains("Test the connection first") { "test_first" } else { "invalid" };
+    assert_eq!((answer.status.as_u16(), &answer.json()["error"]["code"]), (400, &json!(code)));
     for secret in ["db-secret", "ssh-secret", "open-it", "PRIVATE KEY"] {
         assert!(!text.contains(secret), "the answer has a secret");
     }

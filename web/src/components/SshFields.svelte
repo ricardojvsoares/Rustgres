@@ -1,7 +1,11 @@
+<script lang="ts" module>
+  // Downloaded together with the fields.
+  export { default as KeyDialog } from "./KeyDialog.svelte";
+</script>
+
 <script lang="ts">
   import type { SavedSsh, ServerKey } from "../lib/api";
-  import { keepsSecret, type KeyQuestion, type SshFields, type SshProblems } from "../lib/ssh";
-  import KeyDialog from "./KeyDialog.svelte";
+  import { keepsSecret, type SshFields, type SshProblems } from "../lib/ssh";
 
   interface Props {
     ssh: SshFields;
@@ -10,11 +14,12 @@
     problems: SshProblems;
     /** The confirmed key of this server, if there is one. */
     confirmed: ServerKey | null;
-    /** The key that somebody has to confirm, or not. */
-    asked: KeyQuestion | null;
-    answer: (yes: boolean) => void;
+    /** Whether something goes on, and nothing may change. */
+    busy: boolean;
+    /** Told about a file that is being read. */
+    reading: (work: Promise<void>) => void;
   }
-  let { ssh = $bindable(), saved, problems, confirmed, asked, answer }: Props = $props();
+  let { ssh = $bindable(), saved, problems, confirmed, busy, reading }: Props = $props();
 
   /** Private keys are much smaller. */
   const LARGEST = 64 * 1024;
@@ -50,6 +55,7 @@
     <input
       id="ssh-{key}"
       bind:value={ssh[key]}
+      readonly={busy}
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
@@ -70,6 +76,7 @@
       min="1"
       max="65535"
       bind:value={ssh.port}
+      readonly={busy}
       aria-invalid={!!problems.port}
       aria-describedby="ssh-port-help"
     />
@@ -78,8 +85,8 @@
   {@render text("SSH user", "user", "")}
   <fieldset>
     <legend>Log in with</legend>
-    <label class="choice"><input type="radio" name="ssh-login" value="key" bind:group={ssh.login} />Private key</label>
-    <label class="choice"><input type="radio" name="ssh-login" value="password" bind:group={ssh.login} />Password</label>
+    <label class="choice"><input type="radio" name="ssh-login" value="key" bind:group={ssh.login} aria-disabled={busy} />Private key</label>
+    <label class="choice"><input type="radio" name="ssh-login" value="password" bind:group={ssh.login} aria-disabled={busy} />Password</label>
   </fieldset>
 
   {#if ssh.login === "key"}
@@ -89,27 +96,27 @@
         id="ssh-key"
         rows="4"
         bind:value={ssh.privateKey}
+        readonly={busy}
         oninput={() => (file = undefined)}
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        aria-invalid={!!problems.secret}
-        aria-describedby="ssh-key-help"
+        aria-invalid={!!(problems.secret || file?.problem)}
+        aria-describedby="ssh-key-help ssh-key-file"
       ></textarea>
       <p id="ssh-key-help">
         {#if problems.secret}<span class="error">{problems.secret}</span>{/if}
-        {#if file?.problem}<span class="error">{file.problem}</span>{/if}
         {keeps ? "Leave it empty to keep the saved key." : "Paste the whole file. It is stored encrypted and never shown again."}
       </p>
       <div class="file">
-        <input bind:this={input} type="file" hidden onchange={read} />
-        <button type="button" onclick={() => input!.click()}>Read from a file…</button>
-        <span aria-live="polite">{file && !file.problem ? `Read from ${file.name}.` : ""}</span>
+        <input bind:this={input} type="file" hidden onchange={() => reading(read())} />
+        <button type="button" aria-disabled={busy} onclick={() => input!.click()}>Read from a file…</button>
+        <span id="ssh-key-file" class={{ error: file?.problem }} aria-live="polite">{file ? (file.problem ?? `Read from ${file.name}.`) : ""}</span>
       </div>
     </div>
     <div class="full">
       <label for="ssh-passphrase">Passphrase</label>
-      <input id="ssh-passphrase" type="password" autocomplete="off" bind:value={ssh.passphrase} aria-describedby="ssh-passphrase-help" />
+      <input id="ssh-passphrase" type="password" autocomplete="off" readonly={busy} bind:value={ssh.passphrase} aria-describedby="ssh-passphrase-help" />
       <p id="ssh-passphrase-help">
         {keepsPassphrase ? "Leave it empty to keep the saved one." : "Only for a key that is encrypted."}
       </p>
@@ -122,6 +129,7 @@
         type="password"
         autocomplete="off"
         bind:value={ssh.password}
+        readonly={busy}
         aria-invalid={!!problems.secret}
         aria-describedby="ssh-password-help"
       />
@@ -137,8 +145,6 @@
   {/if}
 </div>
 
-{#if asked}<KeyDialog question={asked} {answer} />{/if}
-
 <style>
   .ssh { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-top: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   .field { grid-column: span 2; }
@@ -148,7 +154,7 @@
   label { display: block; margin-bottom: 4px; font-weight: 500; }
   p { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .error { color: var(--danger-text); }
-  /* A private key is covered like a password. */
+  /* Covered for those who look at the screen only. A screen reader still reads the key as text. */
   textarea { -webkit-text-security: disc; font-family: var(--mono); font-size: 12px; resize: vertical; }
   fieldset { display: flex; flex-wrap: wrap; align-content: start; gap: 0 16px; margin: 0; padding: 0; border: 0; }
   legend { margin-bottom: 4px; padding: 0; font-weight: 500; }

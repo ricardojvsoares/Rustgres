@@ -5,7 +5,7 @@ import { button, expire, exportPanel, menuItem, run, treeItem } from "./helpers"
 import {
   ended, field, forget, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
-import { connectThrough, fillDatabase, fillServer, made, no, privateKey, question, tunnel } from "./tunnel";
+import { compared, connectThrough, fillDatabase, fillServer, made, no, privateKey, question, tunnel } from "./tunnel";
 
 // Colours are measured once nothing fades in any more.
 test.use({ contextOptions: { reducedMotion: "reduce" } });
@@ -251,6 +251,8 @@ for (const theme of ["dark", "light"] as const) {
     await button(page, "Test").click();
     await expect(question(page)).toBeVisible();
     await check(page, "question about a key");
+    await compared(page).check();
+    await check(page, "question about a key that was compared");
     await no(page).click();
     await page.getByRole("radio", { name: "Password" }).check();
     await check(page, "SSH server with a password");
