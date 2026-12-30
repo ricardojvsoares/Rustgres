@@ -376,6 +376,8 @@ export class Table {
       // Rustgres says it with this one. Anything else is the answer of something in between.
       if (reply.status !== 204) throw wordless(reply.status);
       this.saved = true;
+      // These are in the table now. That an earlier attempt could have added new rows too was said before this one.
+      this.unsure = null;
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;

@@ -482,8 +482,8 @@ export class Tab {
   async stopApplying() {
     const { table } = this;
     if (!table?.applying) return;
+    table.stop(false);
     if (!this.stopping) {
-      table.stop(false);
       const late = new Promise<void>((done) => setTimeout(done, PATIENCE));
       this.stopping = Promise.race([table.ended, late]);
       void table.ended.then(() => (this.stopping = undefined));

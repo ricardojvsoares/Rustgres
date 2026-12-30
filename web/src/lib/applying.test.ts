@@ -528,3 +528,49 @@ test("changes that are applied behind the question are told too", async () => {
     tabs.list = [];
   }
 });
+
+test("changes that are saved after a deletion that failed are told", async () => {
+  vi.useFakeTimers();
+  const { tab, table, answer } = await applying();
+  answers.DELETE = refused("internal", "disk full", 500);
+  const failed = expect(deleteConnection({ id: "c", name: "shop" } as never)).rejects.toThrow(/^disk full$/);
+  await pass(5_100);
+  await failed;
+  expect([table.applying, tab.closed, app.notice]).toEqual([true, false, null]);
+  answer(saved);
+  await pass(100);
+  expect([table.count, app.notice]).toEqual([0, SAVED]);
+});
+
+test("changes of a deletion that failed are told once when their tab is closed", async () => {
+  vi.useFakeTimers();
+  const { tab, answer } = await applying();
+  answers.DELETE = refused("internal", "disk full", 500);
+  const failed = expect(deleteConnection({ id: "c", name: "shop" } as never)).rejects.toThrow();
+  await pass(5_100);
+  await failed;
+  app.notice = "Something else.";
+  delete answers.DELETE;
+  await tabs.close(tab);
+  answer(saved);
+  await pass(100);
+  expect(app.notice).toBe(`Something else.\n\n${SAVED}`);
+});
+
+test("an attempt that is saved ends the doubt about the one before, also in a closed tab", async () => {
+  vi.useFakeTimers();
+  const { tab, table, apply } = open();
+  table.add();
+  await apply(lost);
+  let arrive!: () => void;
+  const held = new Promise<void>((done) => (arrive = done));
+  answers.apply = async () => (await held, saved());
+  void table.apply();
+  const closed = tabs.close(tab);
+  await pass(5_100);
+  await closed;
+  expect(app.notice).toBe(NOBODY);
+  arrive();
+  await pass(100);
+  expect(app.notice).toBe(SAVED);
+});
