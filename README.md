@@ -301,7 +301,13 @@ other sites.
   committed at once, as in `psql`. Rustgres goes by the function's volatility.
   Postgres treats functions as `VOLATILE` unless they are declared otherwise, so
   declare read-only ones `STABLE` to see the first rows of a large result
-  sooner. Functions called only through operators or casts are not noticed.
+  sooner. Functions called only through operators or casts are not noticed here.
+- **Going back in a result works out its rows again**, and so does an export.
+  The rows are kept instead when the query calls a `VOLATILE` function, also
+  through an operator or a cast that you wrote. A function that is declared
+  `STABLE` or `IMMUTABLE` by mistake, although it calls `random()` for example,
+  shows other values then. So does a `VOLATILE` cast that Postgres adds by
+  itself in a few places, such as a `UNION`.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { currentConnection, report } from "../lib/app.svelte";
   import { takesFiles } from "../lib/files";
   import type { IconName } from "../lib/icons";
@@ -13,13 +14,15 @@
   const icon = (tab: Tab): IconName =>
     tab.view ? VIEWS[tab.view.kind] : tab.object ? (tab.object.kind.includes("view") ? "view" : tab.table ? "table" : "info") : "code";
 
-  function move(event: KeyboardEvent, tab: Tab) {
+  async function move(event: KeyboardEvent, tab: Tab) {
     const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
     if (!step) return;
     event.preventDefault();
     const visible = tabs.visible;
     const next = visible[(visible.indexOf(tab) + step + visible.length) % visible.length]!;
     tabs.select(next);
+    // The SQL editor takes the focus when its tab is shown. Here it stays with the tabs.
+    await tick();
     document.getElementById(`tab-${next.id}`)?.focus();
   }
 

@@ -160,6 +160,72 @@ async fn functions_run_once_for_each_row() {
     .await;
 }
 
+/// A plan shows an operator or a cast without the name of its function.
+#[tokio::test]
+async fn volatile_operators_and_casts_run_once_for_each_row() {
+    both(|db| async move {
+        let s = db.session().await;
+        run(
+            &s,
+            r#"create function noisy(int, int) returns float8 language plpgsql
+                   as 'begin return random(); end';
+               create function noisy(int) returns float8 language plpgsql
+                   as 'begin return random(); end';
+               create operator <~> (leftarg = int, rightarg = int, function = noisy);
+               create operator @# (rightarg = int, function = noisy);
+               create schema other;
+               create operator other.<~> (leftarg = int, rightarg = int, function = public.noisy);
+               create type drawn as (v float8);
+               create function boxed(int) returns drawn language plpgsql
+                   as 'begin return row(random())::drawn; end';
+               create cast (int as drawn) with function boxed(int);
+               create type num as (v int);
+               create function plus(num, num) returns float8 language plpgsql
+                   as 'begin return random(); end';
+               create operator + (leftarg = num, rightarg = num, function = plus);
+               create view chance as select g <~> 1 from generate_series(1, 1200) g;
+               create function same(int, int) returns int language plpgsql stable
+                   as 'begin return $1; end';
+               create operator <@@> (leftarg = int, rightarg = int, function = same)"#,
+        )
+        .await
+        .ok();
+        for value in [
+            "g <~> 1",
+            "@# g",
+            "g operator(other.<~>) 1",
+            "g::drawn",
+            "1 - (@# g)",
+            "row(g)::num + row(g)::num",
+        ] {
+            let sql = format!("select g, {value} from generate_series(1, 1200) g");
+            stays_the_same(&s, &sql).await;
+            stays_the_same(&s, &format!("begin; {sql}")).await;
+            run(&s, "rollback").await.ok();
+        }
+        stays_the_same(&s, "select * from chance").await;
+
+        // Rows that need not be kept are not, as the query of the cursor tells.
+        for (value, kept) in [("g - 1", "f"), ("g <@@> 1", "f"), ("g::text", "f"), ("g <~> 1", "t")] {
+            let sql = format!(
+                "select statement like '%MATERIAL' || 'IZED%', {value} from pg_cursors, generate_series(1, 2) g"
+            );
+            assert_eq!(run(&s, &sql).await.ok().rows()[0][0], kept, "{value}");
+        }
+        // They are still worked out only when they are read, or this would fail.
+        run(&s, "select g <~> 1, 1 / (601 - g) from generate_series(1, 1200) g").await.ok();
+    })
+    .await;
+}
+
+/// Reads another page, and expects the first one to be as it was.
+async fn stays_the_same(s: &Session, sql: &str) {
+    let first = run(s, sql).await.ok();
+    let id = result_id(&first);
+    rows(s, id, 500).await.ok();
+    assert_eq!(rows(s, id, 0).await.ok().rows(), first.rows(), "{sql}");
+}
+
 #[tokio::test]
 async fn paging_works_inside_a_user_transaction() {
     both(|db| async move {

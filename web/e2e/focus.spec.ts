@@ -337,12 +337,12 @@ test("the grid of a query takes the focus only from what is beside it", async ({
   again.release();
   await expect(grid(page)).toBeFocused();
 
-  // "Run all" is not beside it, and cannot be used while the query runs.
+  // "Run all" is not beside it, and a click on it leaves the focus in the text.
   await editor(page).fill("select pg_sleep(0.3), 3 as a");
   await button(page, "Run all").click();
   await expect(cell(page, "3")).toBeVisible();
   await expect(button(page, "Run all")).toBeEnabled();
-  await expect(page.locator("body")).toBeFocused();
+  await expect(editor(page)).toBeFocused();
 });
 
 test("dismissing a message gives the focus back", async ({ workspace: page, backend }) => {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
+  import { resting } from "../lib/focus.svelte";
   import { pageAt } from "../lib/grid/pager";
   import { preferences } from "../lib/preferences.svelte";
   import type { Result } from "../lib/result.svelte";
@@ -26,11 +27,11 @@
   {#if canGoToEnd}
     <button class="quiet" disabled={!gridIsHere()} onclick={() => report(result.grid?.goToEnd() ?? Promise.resolve())}>Go to end</button>
   {/if}
-  <button class="icon" aria-label="Previous page" title="Previous page" disabled={at.page <= 1} onclick={() => result.grid?.goTo((at.page - 2) * size)}>
+  <button class="icon" aria-label="Previous page" title="Previous page" {...resting(at.page <= 1, () => result.grid?.goTo((at.page - 2) * size))}>
     <span class="back"><Icon name="chevron" /></span>
   </button>
   <span class="numeric">Page {number(at.page)}{at.pages === undefined ? "" : ` of ${number(at.pages)}`}</span>
-  <button class="icon" aria-label="Next page" title="Next page" disabled={!more || !gridIsHere()} onclick={() => result.grid?.goTo(at.page * size)}>
+  <button class="icon" aria-label="Next page" title="Next page" disabled={!gridIsHere()} {...resting(!more, () => result.grid?.goTo(at.page * size))}>
     <Icon name="chevron" />
   </button>
 </nav>
