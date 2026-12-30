@@ -324,9 +324,9 @@ async fn backend_termination_is_reported() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
         let s = r.get_or_open("tab", &db.config).await.unwrap();
-        run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
+        run(&s, "set idle_in_transaction_session_timeout = 1000").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
-        sleep(Duration::from_millis(600)).await;
+        eventually(|| async { s.is_lost() }).await;
         let started = Instant::now();
         let out = rows(&s, id, 500).await;
         assert_eq!(failure(&out), "connection");
@@ -344,7 +344,7 @@ async fn backend_termination_is_reported() {
             )
             .await
             .unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| async { fresh.is_lost() }).await;
         assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
         assert_eq!(fresh.tx(), Tx::Auto);
         run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
