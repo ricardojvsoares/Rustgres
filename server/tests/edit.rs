@@ -88,7 +88,19 @@ fn a_target_is_one_database_and_holds_no_secret() {
     assert_eq!(digests.len(), targets.len());
 
     assert_eq!(base.place(), "the database shop on db:5432 as the user ana");
-    assert_eq!(targets[5].place(), "the database shop on db:5432 as the user ana, through gate");
+    assert_eq!(
+        targets[5].place(),
+        "the database shop on db:5432 as the user ana, through ana@gate"
+    );
+    assert_eq!(
+        targets[7].place(),
+        "the database shop on db:5432 as the user ana, through ana@gate:23"
+    );
+    // Whoever reads that it is another place also reads what is different.
+    let places: HashSet<_> = targets.iter().map(ConnConfig::place).collect();
+    assert_eq!(places.len(), targets.len());
+    let colons = [through("::1", 23, "ana", "").place(), through("::1:23", 22, "ana", "").place()];
+    assert_ne!(colons[0], colons[1]);
 
     // A new password, or another way to encrypt, leads to the same place.
     let same = ConnConfig { password: None, ssl_mode: SslMode::Prefer, ..base.clone() };

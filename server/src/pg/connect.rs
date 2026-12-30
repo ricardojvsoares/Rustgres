@@ -64,11 +64,13 @@ impl ConnConfig {
     /// The same for the user, in a sentence such as "This is …".
     pub fn place(&self) -> String {
         let ConnConfig { host, port, database, user, .. } = self;
-        let place = format!("the database {database} on {host}:{port} as the user {user}");
-        match &self.ssh {
-            Some(ssh) => format!("{place}, through {}", ssh.server().host),
-            None => place,
-        }
+        // Without the brackets, an IPv6 address would seem to end with its port.
+        let bare = |host: &str| if host.contains(':') { format!("[{host}]") } else { host.into() };
+        let place = format!("the database {database} on {}:{port} as the user {user}", bare(host));
+        let Some(ssh) = &self.ssh else { return place };
+        let server = ssh.server();
+        let port = if server.port == 22 { String::new() } else { format!(":{}", server.port) };
+        format!("{place}, through {}@{}{port}", server.user, bare(&server.host))
     }
 }
 
