@@ -238,6 +238,15 @@ fn what_is_not_a_key_that_can_be_used() {
     }
 }
 
+/// Whether a thread of this program is opening a private key now.
+fn is_opening() -> bool {
+    let is_named = |name: String| name.trim_end() == "private key";
+    let threads = fs::read_dir("/proc/self/task").unwrap();
+    threads.flatten().any(|thread| {
+        fs::read_to_string(thread.path().join("comm")).is_ok_and(is_named)
+    })
+}
+
 /// One test for both, because the keys of one would keep those of the other waiting.
 #[test]
 fn a_slow_key_keeps_nobody_waiting() {
@@ -256,10 +265,10 @@ fn a_slow_key_keeps_nobody_waiting() {
     let given_up = runtime
         .block_on(async { timeout(Duration::from_millis(100), Tunnel::open(&server)).await });
     assert!(given_up.is_err(), "the key is not slow enough for this test");
-    let started = Instant::now();
+    assert!(is_opening(), "the key has no thread of its own");
     drop(runtime);
-    let waited = started.elapsed();
-    assert!(waited < Duration::from_millis(300), "the end waited {waited:?} for the key");
+    // How long the end took would say little on a busy computer.
+    assert!(is_opening(), "the end waited for the key");
 
     // More keys than can be opened within the limit.
     let started = Instant::now();
