@@ -43,6 +43,8 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** The column that these rows should have been sorted by, but that the table no longer has. */
+  lostSort = $state<string>();
 
   get connectionId() {
     return this.tab().connectionId;
@@ -125,12 +127,22 @@ export class Table {
   async load() {
     this.discard();
     this.outdated = undefined;
+    this.lostSort = undefined;
     await this.tab().browse({
       schema: this.object.schema,
       table: this.object.name,
       filter: this.filter || null,
       sort: this.sort,
     });
+  }
+
+  /** Takes over what the server says about the table before its rows. It does not sort by a column that is gone. */
+  describe({ editable, reason, meta }: Pick<Table, "editable" | "reason"> & { meta: TableMeta }) {
+    Object.assign(this, { editable, reason, meta });
+    const { sort } = this;
+    if (!sort || meta.columns.some(({ name }) => name === sort.column)) return;
+    this.lostSort = sort.column;
+    this.sort = null;
   }
 
   /** Loads again, after asking about changes that would be lost. */

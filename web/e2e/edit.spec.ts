@@ -149,6 +149,32 @@ test("sorting and filtering ask before dropping changes", async ({ workspace: pa
   await expect(page.getByRole("alert")).toContainText('column "nope" does not exist');
 });
 
+test("a sort by a column that is gone is dropped, and the page says so", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  const sorted = page.locator("[role=columnheader][aria-sort]");
+  const first = page.getByRole("gridcell").first();
+  await page.getByRole("columnheader", { name: /^twice/ }).click();
+  await page.getByRole("columnheader", { name: /^twice/ }).click();
+  await expect(first).toHaveText("5");
+  await backend.sql("alter table people rename twice to double");
+  await button(page, "Refresh results").click();
+  await expect(page.getByText('The table has no column "twice" any more, so its rows are not sorted by it.')).toBeVisible();
+  await expect(first).toHaveText("1");
+  await expect(sorted).toHaveCount(0);
+  await button(page, "Refresh results").click();
+  await expect(page.getByText("any more")).toHaveCount(0);
+
+  await page.getByRole("columnheader", { name: /^email/ }).click();
+  await expect(sorted).toHaveCount(1);
+  await change(page, "name 2", "mine");
+  await backend.sql("alter table people drop email");
+  await apply(page);
+  await expect(page.getByText('no column "email" any more')).toBeVisible();
+  await expect(cell(page, "mine")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(await read(backend, "select name from people where id = 2")).toEqual([["mine"]]);
+});
+
 test("a new filter replaces a load that is still running", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep(20) is null");

@@ -366,6 +366,40 @@ async fn an_open_transaction_refuses_edits() {
 }
 
 #[tokio::test]
+async fn a_table_is_read_without_a_sort_by_a_column_that_is_gone() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute("create table t(id int primary key, a int); insert into t values (1, 5), (2, 9)")
+            .await
+            .unwrap();
+        let app = App::new().login().await;
+        let c = &db.config;
+        let form = json!({
+            "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
+            "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
+        });
+        let id = app.post("/api/connections", form).await.ok().json()["id"].clone();
+        let mut open = json!({ "connectionId": id, "schema": "public", "table": "t", "filter": null,
+            "sort": { "column": "a", "descending": true } });
+        let out = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        assert_eq!(out.rows()[0][0], "2");
+
+        client.batch_execute("alter table t rename a to b").await.unwrap();
+        let out = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        let columns = out.0[0]["meta"]["columns"].as_array().unwrap();
+        assert_eq!(columns.iter().map(|c| &c["name"]).collect::<Vec<_>>(), ["id", "b"]);
+        assert_eq!(out.rows().iter().map(|row| &row[0]).collect::<Vec<_>>(), ["1", "2"]);
+
+        // A filter by it cannot be left out, because other rows would come.
+        open["filter"] = json!("a > 5");
+        let out = app.post("/api/tabs/t/table", open).await.ok().lines();
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "42703");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn tables_are_edited_over_http() {
     both(|db| async move {
         db.client().await.batch_execute(PEOPLE).await.unwrap();
