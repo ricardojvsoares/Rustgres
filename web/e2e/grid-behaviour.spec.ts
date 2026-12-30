@@ -205,6 +205,35 @@ test("the keyboard sorts, and the same direction again takes it back", async ({ 
   await expect(header(page, /^b/)).toHaveAttribute("aria-sort", "ascending");
 });
 
+test("a table without columns has nothing to sort by, and can still be filtered", async ({ workspace: page, backend }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await backend.sql("create table bare(); insert into bare default values; insert into bare default values");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "bare").click();
+  await expect(rowHeader(page, "2")).toBeVisible();
+  // Only the one above the row numbers.
+  await expect(page.getByRole("columnheader")).toHaveCount(1);
+  let read = 0;
+  page.on("request", (request) => void (request.url().endsWith("/table") && read++));
+  await grid(page).focus();
+  await page.keyboard.press("Alt+ArrowUp");
+  await page.keyboard.press("Alt+ArrowDown");
+  for (const direction of ["ascending", "descending"]) {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type(`sort column ${direction}`);
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  }
+  await page.getByRole("textbox", { name: "Filter rows" }).fill("false");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("No rows to show.")).toBeVisible();
+  // Nothing before the filter read the rows again.
+  expect(read).toBe(1);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("a table is sorted by the keyboard and the menu", async ({ workspace: page, backend }) => {
   await openTable(page, backend);
   await cell(page, "name 1").click();

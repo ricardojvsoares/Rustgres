@@ -4,6 +4,7 @@ pub mod app;
 pub mod importing;
 pub mod psql;
 pub mod ssh;
+pub mod way;
 
 use rustgres::{
     pg::{

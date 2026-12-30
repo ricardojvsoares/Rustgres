@@ -1,4 +1,4 @@
-use super::{connections::resolve, tabs::to_the_end};
+use super::{catalog::client_with, connections::resolve, tabs::to_the_end};
 use crate::{
     AppState,
     error::ApiError,
@@ -31,6 +31,8 @@ const PREVIEW_ROWS: usize = 100;
 const PREVIEW_SLICE: usize = 4096;
 
 const ENDED: &str = "This import has ended and cannot go on.";
+const CHANGED: &str = "The connection's settings were changed, so the import was undone.";
+const DELETED: &str = "The connection was deleted, so the import was undone.";
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -108,7 +110,7 @@ pub async fn target(
     Query(Named { schema, table }): Query<Named>,
 ) -> Result<Json<TargetTable>> {
     let config = resolve(&app, &id).await?;
-    let client = app.catalogs.client(&id, &config).await?;
+    let client = client_with(&app, &id, &config).await?;
     let target = import::target(&client, &schema, &table, config.read_only).await;
     Ok(Json(target.map_err(|fail| explain(fail).0)?))
 }
@@ -256,15 +258,16 @@ fn find(app: &AppState, id: &str) -> Result<Arc<Entry>> {
 /// The connection may be read-only now, for example. An import that was saved stays so.
 async fn unchanged(app: &AppState, id: &str) -> Result<Arc<Entry>> {
     let entry = find(app, id)?;
-    let same = match resolve(app, &entry.connection).await {
-        Ok(config) => config == entry.config,
-        Err(e) if e.status == StatusCode::NOT_FOUND => false,
+    let why = match resolve(app, &entry.connection).await {
+        Ok(config) if config == entry.config => return Ok(entry),
+        Ok(_) => CHANGED,
+        Err(e) if e.status == StatusCode::NOT_FOUND => DELETED,
         Err(e) => return Err(e),
     };
-    if same || !undo(app, id.to_owned(), entry.clone()).await? {
+    if !undo(app, id.to_owned(), entry.clone()).await? {
         return Ok(entry);
     }
-    Err(ended("The connection's settings were changed, so the import was undone."))
+    Err(ended(why))
 }
 
 fn ended(message: &str) -> ApiError {
@@ -294,6 +297,7 @@ fn explain(fail: ImportFail) -> (ApiError, Option<(&'static str, serde_json::Val
         ImportFail::Pg(fail) => (fail.into(), None),
         ImportFail::Refused(message) => (ApiError::invalid(message), None),
         ImportFail::Ended => (ended(ENDED), None),
+        ImportFail::Outdated => (ended(CHANGED), None),
         ImportFail::Broken(broken) => {
             let message = format!("Line {}: {}", broken.line, broken.message);
             let error = ApiError::new(unprocessable, "broken_file", message);

@@ -25,7 +25,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_postgres::Client;
 
@@ -379,28 +379,83 @@ async fn an_open_end_is_told_over_http() {
     .await;
 }
 
+/// The ways in which a session ends while something still uses it.
+async fn end_session(app: &App, how: &str, connection: &Value) {
+    match how {
+        "close the tab" => app.delete("/api/tabs/t").await.ok(),
+        "disconnect" => app.post("/api/tabs/t/disconnect", json!({})).await.ok(),
+        _ => {
+            let id = connection.as_str().unwrap();
+            app.delete(&format!("/api/connections/{id}")).await.ok()
+        }
+    };
+}
+
+const ENDS: [&str; 3] = ["close the tab", "disconnect", "delete the connection"];
+
 #[tokio::test]
-async fn closing_the_tab_undoes_what_was_applied() {
+async fn the_end_of_the_session_undoes_what_was_applied() {
     both(|db| async move {
         let client = db.client().await;
         client.batch_execute(ROWS).await.unwrap();
-        let between = Between::new(db.clone()).await;
-        let app = App::new().login().await;
-        let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
-        between.deaf.store(usize::MAX, Ordering::SeqCst);
-        lock(&client, 1).await;
-        let applying = {
-            let app = app.clone();
-            tokio::spawn(async move { app.post("/api/tabs/t/edits/apply", edits).await })
-        };
-        until(&db.client().await, &running("new 1")).await;
-        app.delete("/api/tabs/t").await.ok();
-        client.batch_execute("commit").await.unwrap();
-        let reply = timeout(SOON, applying).await.unwrap();
-        let body = reply.unwrap().json();
-        assert_eq!((&body["error"]["message"], &body["index"]), (&json!(STOPPED), &json!(null)));
-        assert_eq!(body["error"]["pg"]["kind"], "cancelled");
-        assert_eq!(written(&client).await, 0);
+        for how in ENDS {
+            let between = Between::new(db.clone()).await;
+            let app = App::new().login().await;
+            let edits = reviewed(&app, &between, &db, &[1, 2, 3]).await;
+            let connection = edits["connectionId"].clone();
+            between.deaf.store(usize::MAX, Ordering::SeqCst);
+            lock(&client, 1).await;
+            let applying = {
+                let app = app.clone();
+                tokio::spawn(async move { app.post("/api/tabs/t/edits/apply", edits).await })
+            };
+            until(&db.client().await, &running("new 1")).await;
+            end_session(&app, how, &connection).await;
+            client.batch_execute("commit").await.unwrap();
+            let body = timeout(SOON, applying).await.unwrap().unwrap().json();
+            let told = (&body["error"]["message"], &body["index"]);
+            assert_eq!(told, (&json!(STOPPED), &json!(null)), "{how}");
+            assert_eq!(body["error"]["pg"]["kind"], "cancelled");
+            assert_eq!(written(&client).await, 0, "{how}");
+        }
+    })
+    .await;
+}
+
+/// They wait for a statement of their tab, and get the session only when that has ended.
+#[tokio::test]
+async fn changes_that_wait_are_not_applied_after_the_end_of_the_session() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(ROWS).await.unwrap();
+        for how in ENDS {
+            let between = Between::new(db.clone()).await;
+            let app = App::new().login().await;
+            let edits = reviewed(&app, &between, &db, &[1]).await;
+            let connection = edits["connectionId"].clone();
+            let script = "do $$ begin perform pg_sleep(60); end $$";
+            let script = json!({ "connectionId": connection, "script": script });
+            let end = async {
+                until(&client, &running("pg_sleep(60)")).await;
+                let apply = app.post("/api/tabs/t/edits/apply", edits);
+                let end = async {
+                    sleep(Duration::from_millis(500)).await;
+                    end_session(&app, how, &connection).await;
+                };
+                tokio::join!(apply, end).0
+            };
+            let (_, reply) = tokio::join!(app.post("/api/tabs/t/run", script), end);
+            let why = match how {
+                "delete the connection" => "The connection was deleted, so nothing was run.",
+                _ => "This tab's connection was closed, so nothing was run.",
+            };
+            assert_eq!(reply.status, 422);
+            let body = reply.json();
+            // Not `apply_unknown`, because it has not begun.
+            let told = (&body["error"]["code"], &body["error"]["message"], &body["index"]);
+            assert_eq!(told, (&json!("postgres"), &json!(why), &json!(null)), "{how}");
+            assert_eq!(written(&client).await, 0, "{how}");
+        }
     })
     .await;
 }

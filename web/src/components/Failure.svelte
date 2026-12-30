@@ -17,7 +17,7 @@
     {#if error?.detail}<p>{error.detail}</p>{/if}
     {#if error?.hint}<p>Hint: {error.hint}</p>{/if}
     {#if error?.sqlstate && !stopped}<p class="muted">SQLSTATE {error.sqlstate}</p>{/if}
-    {#if tab && (error?.kind === "connection" || error?.kind === "refused")}
+    {#if tab && error && ["connection", "refused", "sshKey"].includes(error.kind)}
       <button onclick={() => report(tab.reconnect())}><Icon name="plug" />Reconnect</button>
     {/if}
   </section>

@@ -182,6 +182,8 @@ pub enum ImportFail {
     },
     /// The import was finished, undone or has failed.
     Ended,
+    /// It was undone because the settings of its connection were changed.
+    Outdated,
 }
 
 impl From<PgFail> for ImportFail {
@@ -207,6 +209,8 @@ pub struct Import {
     canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     cancelled: AtomicBool,
+    /// Whether the connection has other settings now.
+    outdated: SyncMutex<bool>,
     /// Whether Postgres did not stop in time. Work then ends without its answer.
     given_up: watch::Sender<bool>,
     last_used: SyncMutex<Instant>,
@@ -217,6 +221,8 @@ enum Stage {
     Open(Box<Open>),
     /// Nothing was written.
     Undone,
+    /// The same, because the settings of the connection were changed.
+    Outdated,
     /// The connection was lost during `COMMIT`, so nobody can tell. Holds what to say about it.
     Unknown(PgFail),
     Committed(Outcome),
@@ -228,6 +234,10 @@ impl Stage {
     fn take(&mut self) -> Result<Box<Open>, ImportFail> {
         match mem::replace(self, Stage::Undone) {
             Stage::Open(open) => Ok(open),
+            Stage::Outdated => {
+                *self = Stage::Outdated;
+                Err(ImportFail::Outdated)
+            }
             ended => {
                 *self = ended;
                 Err(ImportFail::Ended)
@@ -322,6 +332,7 @@ impl Import {
             canceller,
             lost,
             cancelled: AtomicBool::new(false),
+            outdated: SyncMutex::new(false),
             given_up: watch::Sender::new(false),
             last_used: SyncMutex::new(Instant::now()),
             stage: Mutex::new(Stage::Open(Box::new(open))),
@@ -362,7 +373,7 @@ impl Import {
         match &*stage {
             Stage::Committed(outcome) => return Ok(outcome.clone()),
             Stage::Unknown(fail) => return Err(fail.clone().into()),
-            Stage::Open(_) | Stage::Undone => {}
+            Stage::Open(_) | Stage::Undone | Stage::Outdated => {}
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
@@ -446,7 +457,23 @@ impl Import {
         };
         // Without its connection the transaction is rolled back.
         drop(stage.take());
-        matches!(*stage, Stage::Undone)
+        matches!(*stage, Stage::Undone | Stage::Outdated)
+    }
+
+    pub(super) fn set_outdated(&self, outdated: bool) {
+        *self.outdated.lock().unwrap_or_else(PoisonError::into_inner) = outdated;
+    }
+
+    /// Lets work that runs end. If the import is outdated then, undoes everything unless it was
+    /// committed.
+    pub(super) async fn leave_outdated(&self) {
+        let mut stage = self.stage.lock().await;
+        // Held until it is undone, so that no change can come in between.
+        let outdated = self.outdated.lock().unwrap_or_else(PoisonError::into_inner);
+        if *outdated && matches!(*stage, Stage::Open(_)) {
+            // Without its connection the transaction is rolled back.
+            *stage = Stage::Outdated;
+        }
     }
 
     /// Never ends. A request that arrives between two statements has no effect, so repeat it.

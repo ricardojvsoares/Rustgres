@@ -19,6 +19,7 @@ pub struct AppState {
     pub sessions: Arc<pg::registry::Registry>,
     pub catalogs: Arc<pg::catalog::Catalogs>,
     pub imports: Arc<pg::imports::Imports>,
+    pub tunnels: Arc<pg::tunnel::Tunnels>,
     pub auth: Arc<http::auth::Auth>,
 }
 
@@ -30,6 +31,7 @@ impl AppState {
             sessions: Arc::new(pg::registry::Registry::new(Default::default())),
             catalogs: Arc::new(pg::catalog::Catalogs::new()),
             imports: Arc::new(pg::imports::Imports::new(IMPORT_IDLE)),
+            tunnels: Arc::default(),
             config: Arc::new(config),
             store: Arc::new(store),
         }

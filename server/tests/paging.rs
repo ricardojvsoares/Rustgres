@@ -1,18 +1,30 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run};
+use common::{Output, TestDb, both, collect, run, way::Way};
 use rustgres::pg::{
+    edit::ApplyFail,
     event::{FailKind, Tx},
+    export::{Choices, Format},
+    exports::Order,
+    refine::Refinement,
     registry::{Limits, Registry},
     session::{Options, RowCells, Session},
 };
 use serde_json::json;
 use std::{
+    future::pending,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 
+const CHANGED: &str =
+    "The connection's settings were changed, so this tab's connection was closed.";
+const KILL: &str = "select pg_terminate_backend(pid) from pg_stat_activity
+    where application_name = 'Rustgres' and datname = current_database()";
 const MILLION: &str = "select g from generate_series(1,1000000) g";
 
 fn result_id(out: &Output) -> u64 {
@@ -429,7 +441,7 @@ async fn abandoned_page_keeps_the_result() {
 async fn idle_cursor_closes() {
     both(|db| async move {
         let r = registry(1000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let id = result_id(&run(&s, MILLION).await.ok());
         assert_eq!(backends(&db).await, ["idle in transaction"]);
         eventually(|| async { backends(&db).await == ["idle"] }).await;
@@ -450,8 +462,8 @@ async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
         let r = registry(60_000, 1000);
-        let idle = r.get_or_open("idle", &db.config).await.unwrap();
-        let kept = r.get_or_open("kept", &db.config).await.unwrap();
+        let idle = r.get_or_open("idle", "shop", &db.config).await.unwrap();
+        let kept = r.get_or_open("kept", "shop", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
@@ -471,7 +483,7 @@ async fn idle_session_rolls_back_unless_pinged() {
 async fn closing_a_tab_stops_its_query() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let task = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
         sleep(Duration::from_millis(200)).await;
         r.close("tab").await;
@@ -482,14 +494,122 @@ async fn closing_a_tab_stops_its_query() {
     .await;
 }
 
+/// Each of these has the session already, and only waits for its turn.
+#[tokio::test]
+async fn nothing_begins_on_a_session_that_has_ended() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int); insert into t values (1)").await.unwrap();
+        for closed in [true, false] {
+            let r = registry(60_000, 60_000);
+            let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+            let id = result_id(&run(&s, MILLION).await.ok());
+            let order = || {
+                let choices =
+                    Choices { format: Format::Csv, table: None, harmless_formulas: false };
+                Order { result_id: id, name: "t".into(), choices }
+            };
+            let key = s.prepare_export(order()).await.unwrap();
+            let download = s.begin_export(&key).unwrap();
+            let why = if closed {
+                r.close("tab").await;
+                "This tab's connection was closed, so nothing was run."
+            } else {
+                r.close_all("shop").await;
+                "The connection was deleted, so nothing was run."
+            };
+
+            let delete = "delete from t";
+            let events = [
+                run(&s, delete).await,
+                collect(|out| s.browse(MILLION.into(), 0, Vec::new(), out)).await,
+                collect(|out| s.refine(MILLION, Refinement::default(), Options::default(), out))
+                    .await,
+                rows(&s, id, 0).await,
+            ];
+            for out in events {
+                assert_eq!(out.one("failed")["error"]["message"], why);
+                // Its transaction, if it had one, ends with it.
+                assert_eq!(out.one("tx")["state"], "auto");
+            }
+            let fail = s.apply(&[delete.into()]).await.unwrap_err();
+            let ApplyFail::Error { index: None, error } = fail else { panic!("{fail:?}") };
+            let (parts, mut file) = mpsc::channel(4);
+            s.export(download, parts).await;
+            assert!(file.recv().await.is_none());
+            let messages = [
+                error.message,
+                s.explain(delete, true, pending()).await.unwrap_err().message,
+                s.count(id).await.unwrap_err().message,
+                s.cell(id, 0, 0).await.unwrap_err().message,
+                s.prepare_export(order()).await.unwrap_err().message,
+                s.export_end(&key).unwrap().unwrap().error.unwrap(),
+            ];
+            assert_eq!(messages, [why; 6]);
+            assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 1);
+        }
+    })
+    .await;
+}
+
+/// The tab has another session by then, but the statement still holds the earlier one.
+#[tokio::test]
+async fn what_a_tab_left_behind_ends_with_the_tab_or_the_connection() {
+    both(|db| async move {
+        for how in ["close the tab", "delete the connection"] {
+            let r = registry(60_000, 60_000);
+            let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+            let slow = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
+            sleep(Duration::from_millis(300)).await;
+            r.get_or_open("tab", "copy", &db.config).await.unwrap();
+            match how {
+                "close the tab" => r.close("tab").await,
+                _ => r.close_all("shop").await,
+            }
+            let out = timeout(Duration::from_secs(3), slow).await.expect(how).unwrap();
+            assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+            assert_eq!(r.get("tab").is_some(), how == "delete the connection");
+        }
+    })
+    .await;
+}
+
+/// A request that still connects when its tab is closed must not open it again.
+#[tokio::test]
+async fn a_closed_tab_stays_closed_for_earlier_requests() {
+    both(|db| async move {
+        let r = Arc::new(registry(60_000, 60_000));
+        let slow = Way::to(&db).await;
+        for opened_again in [false, true] {
+            slow.hold_next();
+            let earlier = tokio::spawn({
+                let (r, config) = (r.clone(), slow.config.clone());
+                async move { r.get_or_open("tab", "shop", &config).await.map(|_| ()) }
+            });
+            sleep(Duration::from_millis(300)).await;
+            r.close("tab").await;
+            if opened_again {
+                r.get_or_open("tab", "shop", &slow.config).await.unwrap();
+            }
+            slow.release();
+            let fail = earlier.await.unwrap().unwrap_err();
+            assert_eq!(fail.message, "This tab's connection was closed, so nothing was run.");
+            assert_eq!(r.get("tab").is_some(), opened_again);
+        }
+        r.close("tab").await;
+        r.get_or_open("tab", "shop", &db.config).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sessions_are_reused_only_for_the_same_connection() {
     both(|mut db| async move {
         let r = registry(60_000, 60_000);
-        let first = r.get_or_open("tab", &db.config).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+        let first = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &r.get_or_open("tab", "shop", &db.config).await.unwrap()));
         db.config.read_only = true;
-        assert!(!Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+        assert!(!Arc::ptr_eq(&first, &r.get_or_open("tab", "shop", &db.config).await.unwrap()));
     })
     .await;
 }
@@ -498,7 +618,7 @@ async fn sessions_are_reused_only_for_the_same_connection() {
 async fn backend_termination_is_reported() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
         sleep(Duration::from_millis(600)).await;
@@ -509,7 +629,7 @@ async fn backend_termination_is_reported() {
         assert!(message.contains("idle-in-transaction"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(2));
 
-        let fresh = r.get_or_open("tab", &db.config).await.unwrap();
+        let fresh = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&fresh, "begin").await.ok();
         db.client()
             .await
@@ -522,7 +642,7 @@ async fn backend_termination_is_reported() {
         sleep(Duration::from_millis(100)).await;
         assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
         assert_eq!(fresh.tx(), Tx::Auto);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
     })
     .await;
 }
@@ -534,23 +654,23 @@ async fn a_lost_transaction_is_reported_once() {
         let kill = "select pg_terminate_backend(pid) from pg_stat_activity
                     where application_name = 'Rustgres' and datname = current_database()";
         for lose_by_timeout in [false, true] {
-            run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
+            run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
             if lose_by_timeout {
                 sleep(Duration::from_millis(1600)).await;
             } else {
                 db.client().await.batch_execute(kill).await.unwrap();
                 sleep(Duration::from_millis(100)).await;
             }
-            let fail = r.get_or_open("tab", &db.config).await.err().unwrap();
+            let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
             assert_eq!(fail.kind, FailKind::Connection);
-            let fresh = r.get_or_open("tab", &db.config).await.unwrap();
+            let fresh = r.get_or_open("tab", "shop", &db.config).await.unwrap();
             assert_eq!(run(&fresh, "select 1").await.ok().all("notice").len(), 0);
         }
 
         // Without a transaction, only a notice says that the connection is new.
         db.client().await.batch_execute(kill).await.unwrap();
         sleep(Duration::from_millis(100)).await;
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
         assert_eq!(run(&s, "select 1").await.ok().all("notice").len(), 0);
@@ -566,7 +686,7 @@ const WORK: &str = "create table done(n int);
 async fn side_effects_of_a_select_run_in_full_and_are_kept() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&s, WORK).await.ok();
         let done = async || -> i64 {
             db.client().await.query_one("select count(*) from done", &[]).await.unwrap().get(0)
@@ -608,17 +728,332 @@ async fn side_effects_of_a_select_run_in_full_and_are_kept() {
 async fn changed_settings_do_not_lose_a_transaction_silently() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
         let mut changed = db.config.clone();
         changed.read_only = true;
-        let fail = r.get_or_open("tab", &changed).await.err().unwrap();
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.kind, FailKind::Connection);
-        let s = r.get_or_open("tab", &changed).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &changed).await.unwrap();
         run(&s, "set search_path = pg_catalog").await.ok();
 
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connections_with_the_same_settings_share_no_session() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let first = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&first, "create temp table mine as select 1").await.ok();
+        let second = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            run(&second, "select * from mine").await.one("failed")["error"]["sqlstate"],
+            "42P01"
+        );
+        // A change of one leaves the other as it is, also when nothing uses it.
+        run(&second, "create temp table mine as select 1").await.ok();
+        drop(second);
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        sleep(Duration::from_millis(300)).await;
+        let second = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        run(&second, "select * from mine").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_closes_every_session_that_nothing_uses() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        run(&r.get_or_open("idle", "shop", &db.config).await.unwrap(), "select 1").await.ok();
+        run(&r.get_or_open("open", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        run(&r.get_or_open("kept", "shop", &changed).await.unwrap(), "select 1").await.ok();
+        // The same settings change nothing.
+        assert_eq!(backends(&db).await.len(), 3);
+        let busy = r.get_or_open("busy", "shop", &db.config).await.unwrap();
+        let slow = tokio::spawn(async move { run(&busy, "select 'done', pg_sleep(1.5)").await });
+        sleep(Duration::from_millis(500)).await;
+
+        r.follow("shop", Some(&changed));
+        // The browser still answers for its tabs.
+        r.ping(&["idle".into(), "open".into(), "busy".into()]);
+        let mut left: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            left = backends(&db).await;
+            left.sort();
+            if left.len() == 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(left, ["active", "idle"]);
+        assert!(r.get("idle").is_none() && r.get("open").is_none() && r.get("kept").is_some());
+
+        assert_eq!(slow.await.unwrap().ok().rows()[0][0], "done");
+        eventually(async || backends(&db).await.len() == 1).await;
+        assert!(r.get("busy").is_none());
+
+        // What a tab learns is the same as before.
+        for _ in 0..2 {
+            let fail = r.reopen(r.ask(), "idle", "shop", &changed, false).await.err().unwrap();
+            assert!(fail.message.contains("Reconnect"), "{}", fail.message);
+        }
+        let idle = r.get_or_open("idle", "shop", &changed).await.unwrap();
+        let out = run(&idle, "select 1").await.ok();
+        assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+        let fail = r.get_or_open("open", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        run(&r.get_or_open("open", "shop", &changed).await.unwrap(), "select 1").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_transaction_that_was_lost_before_the_change_is_told() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        let kill = "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = 'Rustgres' and datname = current_database()";
+        db.client().await.batch_execute(kill).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        eventually(async || r.get("tab").is_none()).await;
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// The same while something still holds the session, so that it is not closed yet.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_while_its_session_is_held() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let held = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&held, "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// First its connection is lost, and then its browser is silent for too long.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_after_a_timeout() {
+    both(|db| async move {
+        let r = registry(60_000, 1000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(1600)).await;
+        let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
+        assert_eq!(fail.kind, FailKind::Connection);
+        r.get_or_open("tab", "shop", &db.config).await.unwrap();
+    })
+    .await;
+}
+
+/// One server says nothing any more while a result of it is being closed.
+#[tokio::test]
+async fn a_silent_server_does_not_keep_the_sessions_of_others() {
+    both(|db| async move {
+        let r = registry(400, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "far", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..5 {
+            r.get_or_open(&format!("t{n}"), "shop", &db.config).await.unwrap();
+        }
+        // The result of the silent server is due now.
+        sleep(Duration::from_millis(1000)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        eventually(async || backends(&db).await.len() == 1).await;
+
+        // The limits still count for the others.
+        run(&r.get_or_open("later", "shop", &changed).await.unwrap(), open).await.ok();
+        let is_idle = |state: &String| state == "idle";
+        eventually(async || backends(&db).await.iter().any(is_idle)).await;
+    })
+    .await;
+}
+
+/// A statement waits for the results of other tabs to close, but not for ever.
+#[tokio::test]
+async fn a_silent_tab_does_not_stop_the_statements_of_others() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "shop", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..3 {
+            let session = r.get_or_open(&format!("t{n}"), "shop", &way.config).await.unwrap();
+            run(&session, open).await.ok();
+        }
+        timeout(Duration::from_secs(8), r.release_results("mine", &way.config)).await.unwrap();
+        let states = backends(&db).await;
+        assert_eq!(states.iter().filter(|state| *state == "idle").count(), 3, "{states:?}");
+    })
+    .await;
+}
+
+/// The page does not do this, but a request can be older than its answer.
+#[tokio::test]
+async fn an_earlier_request_that_connects_late_leaves_the_session_of_a_later_one() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = tokio::spawn({
+                let (r, config) = (r.clone(), slow.config.clone());
+                async move { r.get_or_open("tab", "shop", &config).await.map(|_| ()) }
+            });
+            sleep(Duration::from_millis(300)).await;
+            let later = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            run(&later, "begin").await.ok();
+            slow.release();
+            let fail = earlier.await.unwrap().unwrap_err();
+            assert!(fail.message.contains("nothing was run"), "{}", fail.message);
+            let kept = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+            assert_eq!(kept.tx(), Tx::Open);
+        }
+    })
+    .await;
+}
+
+/// The other way round, the session of the earlier request makes room.
+#[tokio::test]
+async fn a_later_request_that_connects_last_gets_the_tab() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = r.get_or_open("tab", "shop", &db.config);
+            let later = r.get_or_open("tab", connection, &slow.config);
+            let (mut earlier, mut later) = (Box::pin(earlier), Box::pin(later));
+            // Both have asked, in this order, before one of them has a session.
+            assert!(timeout(Duration::ZERO, &mut earlier).await.is_err());
+            assert!(timeout(Duration::from_millis(200), &mut later).await.is_err());
+            earlier.await.unwrap();
+            slow.release();
+            let later = later.await.unwrap();
+            let kept = r.get("tab").unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+        }
+    })
+    .await;
+}
+
+/// The last request uses the session that the first one has opened.
+#[tokio::test]
+async fn a_request_in_between_that_connects_last_leaves_the_session() {
+    both(|db| async move {
+        for last_connects_too in [false, true] {
+            let r = registry(60_000, 60_000);
+            let (way, other) = (Way::to(&db).await, Way::to(&db).await);
+            way.hold_next();
+            other.hold_next();
+            let mut first = Box::pin(r.get_or_open("tab", "shop", &way.config));
+            let mut between = Box::pin(r.get_or_open("tab", "copy", &other.config));
+            let mut last = Box::pin(r.get_or_open("tab", "shop", &way.config));
+            let short = Duration::from_millis(200);
+            assert!(timeout(short, &mut first).await.is_err());
+            assert!(timeout(short, &mut between).await.is_err());
+            if last_connects_too {
+                way.hold_next();
+                assert!(timeout(short, &mut last).await.is_err());
+            }
+            way.release();
+            let first = first.await.unwrap();
+            let last = last.await.unwrap();
+            assert!(Arc::ptr_eq(&first, &last));
+            run(&last, "begin").await.ok();
+            other.release();
+            let fail = between.await.err().unwrap();
+            assert!(fail.message.contains("nothing was run"), "{}", fail.message);
+            let kept = r.get_or_open("tab", "shop", &way.config).await.unwrap();
+            assert!(Arc::ptr_eq(&last, &kept));
+            assert_eq!(kept.tx(), Tx::Open);
+        }
+    })
+    .await;
+}
+
+/// It has read the settings before they were changed.
+#[tokio::test]
+async fn an_earlier_request_that_asks_late_leaves_the_session_of_a_later_one() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let earlier = r.ask();
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        let later = r.get_or_open("tab", "shop", &changed).await.unwrap();
+        run(&later, "begin").await.ok();
+        let fail = r.reopen(earlier, "tab", "shop", &db.config, true).await.err().unwrap();
+        assert_eq!(fail.message, "This tab got another connection meanwhile, so nothing was run.");
+        let kept = r.get_or_open("tab", "shop", &changed).await.unwrap();
+        assert!(Arc::ptr_eq(&later, &kept));
+        assert_eq!(kept.tx(), Tx::Open);
+    })
+    .await;
+}
+
+/// The loss belongs to the connection that the tab has left.
+#[tokio::test]
+async fn a_tab_that_moves_after_a_loss_can_run_at_once() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        let kill = "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = 'Rustgres' and datname = current_database()";
+        db.client().await.batch_execute(kill).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let moved = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        run(&moved, "select 1").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settings_that_are_changed_back_in_time_keep_the_session() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&s, "begin").await.ok();
+        let slow = tokio::spawn(async move { run(&s, "select pg_sleep(1)").await });
+        r.follow("shop", Some(&changed));
+        sleep(Duration::from_millis(300)).await;
+        r.follow("shop", Some(&db.config));
+        slow.await.unwrap().ok();
+        sleep(Duration::from_millis(500)).await;
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        assert_eq!(s.tx(), Tx::Open);
     })
     .await;
 }
@@ -627,9 +1062,12 @@ async fn changed_settings_do_not_lose_a_transaction_silently() {
 async fn a_timed_out_session_says_that_its_settings_are_gone() {
     both(|db| async move {
         let r = registry(60_000, 800);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "set work_mem = '5MB'").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "set work_mem = '5MB'")
+            .await
+            .ok();
         sleep(Duration::from_millis(1400)).await;
-        let out = run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+        let out =
+            run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
     })
     .await;
@@ -639,7 +1077,7 @@ async fn a_timed_out_session_says_that_its_settings_are_gone() {
 async fn slow_work_does_not_count_as_idle() {
     both(|db| async move {
         let r = registry(1000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let slow = |row| {
             format!("select g, case when g = {row} then pg_sleep(1.2) end from generate_series(1, 2000) g")
         };

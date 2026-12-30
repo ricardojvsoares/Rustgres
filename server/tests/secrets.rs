@@ -116,7 +116,17 @@ async fn failures_do_not_print_secrets() {
         let data = tempfile::tempdir().unwrap();
         let url = format!("postgres://postgres:url-secret@{host}:{port}/postgres?sslmode=disable");
         let mut running = Running::start(data.path(), &url).await;
-        let secrets = [LOGIN, KEY, "guess-secret", "url-secret", "form-secret", "47114711"];
+        let secrets = [
+            LOGIN,
+            KEY,
+            "guess-secret",
+            "url-secret",
+            "form-secret",
+            "ssh-secret",
+            "key-secret",
+            "pass-secret",
+            "47114711",
+        ];
 
         // Each of these must fail, and its answer must not repeat the secret.
         let refused = async |running: &Running, status: &str, method, path: &str, body| {
@@ -147,6 +157,24 @@ async fn failures_do_not_print_secrets() {
         assert!(wrong.contains("28P01"), "{wrong}");
         refused(&running, "422", "POST", test, form(1, "form-secret".into())).await;
         refused(&running, "422", "POST", test, form(port, 47114711.into())).await;
+        let behind = |login: &str, private_key: Value| {
+            let mut form = form(port, "form-secret".into());
+            // Nobody answers at this SSH server.
+            form["ssh"] = json!({ "host": "127.0.0.1", "port": 1, "user": "ana", "login": login,
+                "password": "ssh-secret", "privateKey": private_key, "passphrase": "pass-secret",
+                "approvedKey": "ssh-ed25519 key-secret" });
+            form
+        };
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nkey-secret";
+        for path in [test, "/api/connections"] {
+            refused(&running, "400", "POST", path, behind("key", key.into())).await;
+            refused(&running, "422", "POST", path, behind("key", 47114711.into())).await;
+        }
+        let mut unapproved = behind("password", Value::Null);
+        unapproved["ssh"]["approvedKey"] = Value::Null;
+        refused(&running, "422", "POST", test, unapproved.clone()).await;
+        (unapproved["ssh"]["login"], unapproved["ssh"]["privateKey"]) = ("key".into(), key.into());
+        refused(&running, "422", "POST", test, unapproved).await;
         for url in WRONG_URLS {
             let url = json!({ "url": url.replace("SECRET", "form-secret") });
             refused(&running, "400", "POST", "/api/connections/parse-url", url).await;

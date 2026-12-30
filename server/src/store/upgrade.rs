@@ -12,6 +12,7 @@ const STEPS: &[Step] = &[
         tx.execute_batch(VERSION_2)?;
         mask_history(tx)
     },
+    |tx| Ok(tx.execute_batch(VERSION_3)?),
 ];
 
 type Step = fn(&Transaction) -> Result<()>;
@@ -52,6 +53,18 @@ CREATE TABLE saved_queries (
     favorite INTEGER NOT NULL, connection_id TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+) STRICT;
+";
+
+const VERSION_3: &str = "
+CREATE TABLE ssh_servers (
+    connection_id TEXT NOT NULL,
+    -- 0 reaches the database. Jump hosts come before it, with 1 and 2.
+    position INTEGER NOT NULL,
+    host TEXT NOT NULL, port INTEGER NOT NULL, user TEXT NOT NULL,
+    login TEXT NOT NULL, password BLOB, private_key BLOB, passphrase BLOB,
+    approved_key TEXT NOT NULL,
+    PRIMARY KEY (connection_id, position)
 ) STRICT;
 ";
 

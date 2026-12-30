@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    ssh::{Odd, Reaction, file, key, password, public_key, right_password, ssh},
+    ssh::{HostKey, Odd, Reaction, file, key, made_key, password, public_key, right_password, ssh},
     word,
 };
 use russh::{
@@ -165,7 +165,7 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
             let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
                 panic!("not an unknown key");
             };
-            assert_eq!(key.key_data(), public_key("ed25519-openssh.plain.pub").key_data());
+            assert_eq!(key.key_data(), made_key(9).public_key().key_data());
             let address = format!("127.0.0.1:{}", odd.port);
             assert_eq!(message, format!("The key of {address} {how}. No login was sent."));
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -177,7 +177,11 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
 /// The user sees the new key, though it is of another kind.
 #[tokio::test]
 async fn a_key_of_another_kind_is_a_changed_key() {
-    let odd = Odd { key: "ecdsa256-openssh.plain", methods: vec![Password], ..Odd::default() };
+    let odd = Odd {
+        key: HostKey::File("ecdsa256-openssh.plain"),
+        methods: vec![Password],
+        ..Odd::default()
+    };
     let odd = odd.start().await;
     let approved = Some(public_key("host-a-ed25519.pub"));
     let server = SshServer { approved, ..odd.server(right_password()) };
@@ -223,7 +227,8 @@ async fn old_methods_are_refused() {
         (own_key, "rsa-openssh.plain", Password, right_password()),
         (login, "ed25519-openssh.plain", PublicKey, rsa),
     ] {
-        let odd = Odd { key: own, preferred, methods: vec![method], ..Odd::default() };
+        let odd =
+            Odd { key: HostKey::File(own), preferred, methods: vec![method], ..Odd::default() };
         let odd = odd.start().await;
         assert_eq!(message(&odd.server(with)).await, OLD);
         assert!(odd.heard().iter().all(|heard| heard == "connected"), "{:?}", odd.heard());
