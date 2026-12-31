@@ -127,15 +127,15 @@ test("a large selection is deleted whole", async ({ workspace: page, backend }) 
   expect(await backend.sql("select id from things")).toEqual([["1"]]);
 });
 
-test("NULL is set in every selected column or in none", async ({ workspace: page, backend }) => {
+test("NULL is set in every selected column that can have one, and the others are named", async ({ workspace: page, backend }) => {
   await openTable(page, backend, `
     create table things(id int primary key, name text, twice int generated always as (id * 2) stored);
     insert into things values (1, 'only')`);
   await cell(page, "only").click();
   await page.keyboard.press("Shift+ArrowRight");
   await button(page, "Set NULL").click();
-  await expect(page.getByRole("alert")).toContainText("twice");
-  await expect(button(page, /^Review/)).toHaveCount(0);
+  await expect(page.getByRole("status", { name: "Remark" })).toContainText("Changed without twice");
+  await expect(button(page, /^Review/)).toHaveText(/Review 1 change/);
 });
 
 test("editing keeps line endings", async ({ workspace: page, backend }) => {
