@@ -90,6 +90,85 @@ test("changes are undone one by one", async ({ workspace: page, backend }) => {
   await expect(button(page, /^Review/)).toHaveCount(0);
 });
 
+const FAMILY = "create table base(id int primary key, a text, b text); create table heir() inherits (base);";
+/** Rows written together share the version that Postgres gives them. */
+const WRITTEN = {
+  "one after the other": ["insert into base values (1, 'pa', 'pb'), (2, 'qa', 'qb')", "insert into heir values (1, 'ha', 'hb')"],
+  together: ["with one as (insert into base values (1, 'pa', 'pb'), (2, 'qa', 'qb')) insert into heir values (1, 'ha', 'hb')"],
+};
+const ALL = "select tableoid::regclass::text, id::text, a, b from base order by 1, 2";
+
+for (const [how, inserts] of Object.entries(WRITTEN)) {
+  test(`rows with one key, written ${how}, are changed each on its own`, async ({ workspace: page, backend }) => {
+    for (const sql of inserts) await backend.sql(`${sql === inserts[0] ? FAMILY : ""} ${sql}`);
+    await open(page, backend, "select 1", "base");
+    const cells = () => page.getByRole("gridcell").allTextContents();
+    await expect(page.getByRole("columnheader")).toHaveCount(4);
+    expect(await cells()).toEqual(["1", "pa", "pb", "1", "ha", "hb", "2", "qa", "qb"]);
+
+    // Different columns, and the same one.
+    await change(page, "pa", "p1");
+    await change(page, "hb", "h1");
+    await expect(button(page, "Review 2 changes")).toBeVisible();
+    expect(await cells()).toEqual(["1", "p1", "pb", "1", "ha", "h1", "2", "qa", "qb"]);
+    await change(page, "ha", "h2");
+    expect(await cells()).toEqual(["1", "p1", "pb", "1", "h2", "h1", "2", "qa", "qb"]);
+    await button(page, "Review 2 changes").click();
+    const review = page.getByRole("region", { name: "Review" });
+    await expect(review).toContainText(`UPDATE "public"."base" SET "a" = 'p1' WHERE "id" = '1' AND tableoid = '"public"."base"'::regclass AND ctid = '`);
+    await expect(review).toContainText(`UPDATE "public"."base" SET "a" = 'h2', "b" = 'h1' WHERE "id" = '1' AND tableoid = '"public"."heir"'::regclass AND ctid = '`);
+    await button(page, "Apply").click();
+    await applied(page);
+    expect(await read(backend, ALL)).toEqual([["base", "1", "p1", "pb"], ["base", "2", "qa", "qb"], ["heir", "1", "h2", "h1"]]);
+    // The rows keep their places, although Postgres writes changed rows elsewhere.
+    expect(await cells()).toEqual(["1", "p1", "pb", "1", "h2", "h1", "2", "qa", "qb"]);
+
+    // One is deleted, and the other one changed by somebody else.
+    await cell(page, "h2").click();
+    await button(page, "Delete row").click();
+    await expect(page.getByRole("row", { name: /h2/ })).toHaveClass(/removed/);
+    await expect(page.getByRole("row", { name: /p1/ })).not.toHaveClass(/removed/);
+    await change(page, "p1", "p2");
+    await backend.sql("update only base set b = 'theirs' where id = 1");
+    await apply(page);
+    await expect(page.getByRole("alert")).toContainText("changed or deleted after you read it");
+    await button(page, "Back to rows").click();
+    await expect(page.getByRole("row", { name: /p2/ })).toHaveClass(/failed/);
+    await expect(page.getByRole("row", { name: /h2/ })).not.toHaveClass(/failed/);
+    await cell(page, "p2").click();
+    await button(page, "Undo change").click();
+    await apply(page);
+    await applied(page);
+    expect(await read(backend, ALL)).toEqual([["base", "1", "p1", "theirs"], ["base", "2", "qa", "qb"]]);
+
+    // Both are deleted.
+    await backend.sql("insert into heir values (1, 'back', '')");
+    await button(page, "Refresh results").click();
+    await cell(page, "p1").click();
+    await cell(page, "back").click({ modifiers: ["Shift"] });
+    await button(page, "Delete row").click();
+    await expect(button(page, "Review 2 changes")).toBeVisible();
+    await apply(page);
+    await applied(page);
+    expect(await read(backend, ALL)).toEqual([["base", "2", "qa", "qb"]]);
+  });
+}
+
+test("a long value is read and changed in its own row, also when another row has the same key", async ({ workspace: page, backend }) => {
+  await open(page, backend, `${FAMILY} insert into base values (1, 'p', repeat('p', 10000)); insert into heir values (1, 'h', repeat('h', 10000))`, "base");
+  await cell(page, "h").click();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  const input = page.getByRole("textbox", { name: "Edit value" });
+  await expect(input).toHaveValue("h".repeat(10000));
+  await input.press("End");
+  await page.keyboard.type("!");
+  await page.keyboard.press("Enter");
+  await apply(page);
+  await applied(page);
+  expect(await read(backend, "select a, length(b)::text from base order by a")).toEqual([["h", "10001"], ["p", "10000"]]);
+});
+
 test("NULL and an empty text can both be entered", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await cell(page, "NULL").click();

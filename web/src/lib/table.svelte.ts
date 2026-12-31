@@ -52,7 +52,7 @@ export class Table {
 
   /** New rows, shown before the others. */
   inserts = $state.raw<{ id: string; values: Values }[]>([]);
-  /** Updates and deletes by primary key. */
+  /** Updates and deletes by row: see `identity`. */
   private staged = $state.raw<ReadonlyMap<string, Exclude<Change, { type: "insert" }>>>(new Map());
 
   /** The statements under review. */
@@ -190,13 +190,17 @@ export class Table {
     return this.meta?.columns[index];
   }
 
-  /** The row's primary key and version, or `null` while it is not loaded. */
+  /**
+   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart,
+   * because those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   */
   private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
     const cells = result.row(row - this.inserts.length);
     if (!cells || !this.meta) return null;
     const { columns, primaryKey } = this.meta;
     const key = primaryKey.map((name) => cells[columns.findIndex((c) => c.name === name)] as string);
-    return { id: JSON.stringify(key), key, xmin: cells[columns.length] as string };
+    const xmin = cells[columns.length] as string;
+    return { id: JSON.stringify([...key, xmin]), key, xmin };
   }
 
   private change(result: Result, row: number) {
