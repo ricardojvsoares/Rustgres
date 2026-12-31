@@ -56,10 +56,11 @@ async fn finish_and_delete(
     step: &str,
     connection: &str,
 ) -> (Response, Response) {
+    let started = running(step);
     let mut finished = pin!(finish(app, import, 1));
     tokio::select! {
         end = &mut finished => panic!("it ended before {step}: {}", end.json()),
-        () = until(client, &running(step)) => {}
+        () = until(client, &started) => {}
     }
     tokio::join!(finished, app.delete(connection))
 }

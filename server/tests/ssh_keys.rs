@@ -242,9 +242,9 @@ fn what_is_not_a_key_that_can_be_used() {
 fn is_opening() -> bool {
     let is_named = |name: String| name.trim_end() == "private key";
     let threads = fs::read_dir("/proc/self/task").unwrap();
-    threads.flatten().any(|thread| {
-        fs::read_to_string(thread.path().join("comm")).is_ok_and(is_named)
-    })
+    threads
+        .flatten()
+        .any(|thread| fs::read_to_string(thread.path().join("comm")).is_ok_and(is_named))
 }
 
 /// One test for both, because the keys of one would keep those of the other waiting.
