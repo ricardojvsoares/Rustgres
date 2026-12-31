@@ -182,7 +182,7 @@ test("the defaults come back, and shortcuts are listed", async ({ workspace: pag
   await page.keyboard.press("Control+,");
   await page.getByRole("tab", { name: "Shortcuts" }).click();
   const list = page.getByRole("dialog", { name: "Settings" });
-  for (const keys of ["Ctrl+Enter", "Ctrl+Shift+F", "Ctrl+S", "Alt+J", "Ctrl+,"]) await expect(list).toContainText(keys);
+  for (const keys of ["Ctrl+Enter", "Ctrl+Shift+F", "Ctrl+S", "Alt+J", "Ctrl+,", "Ctrl+C", "Ctrl+V"]) await expect(list).toContainText(keys);
 });
 
 test("the licences of what Rustgres contains open with the keyboard", async ({ workspace: page }) => {

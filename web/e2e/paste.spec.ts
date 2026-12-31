@@ -185,6 +185,20 @@ test("what does not fit is refused with what is left", async ({ workspace: page,
   await expect(review(page)).toHaveText(/Review 2,000 changes/);
 });
 
+test("rows with one key, as in a table and one that inherits from it, each get their own line", async ({ workspace: page, backend }) => {
+  await open(page, backend, `create table animals(id int primary key, name text); create table cats() inherits (animals);
+    insert into animals values (1, 'animal'); insert into cats values (1, 'cat')`, "animals");
+  await cell(page, "animal").click();
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  const first = (await at(page, 0, 1).textContent())!;
+  await paste(page, `${first} 1\nother 2`);
+  await expect(review(page)).toHaveText(/Review 2 changes/);
+  await apply(page);
+  const second = first === "animal" ? ["animal 1", "other 2"] : ["other 2", "cat 1"];
+  expect(await backend.sql("select name from only animals union all select name from cats")).toEqual(second.map((name) => [name]));
+});
+
 test("a column that Postgres fills in is left out and named", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await select(page, [0, 2]);
