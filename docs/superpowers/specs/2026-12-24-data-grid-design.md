@@ -70,7 +70,7 @@ literally. So is a text without any tab or line break, which is one value.
 
 Rows may have to be loaded first. Whoever selects something else meanwhile stays
 there, and the pasted cells are not selected. If one of its cells was changed
-meanwhile, nothing is pasted. The same goes for everything else that waits for rows.
+meanwhile, nothing is pasted. The same goes for "Set NULL" and "Delete row".
 
 | Case | What happens |
 |---|---|
