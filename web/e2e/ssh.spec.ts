@@ -46,7 +46,7 @@ test("a new connection through SSH asks about the server's key once, and then wo
   await expect(cell(page, "42")).toBeVisible();
   expect((await saved(backend)).ssh).toEqual({
     host: HOST, port: 22, user: USER, login: "key", hasPrivateKey: true, hasPassphrase: false, hasPassword: false,
-    approved: { kind: "ED25519", fingerprint: fingerprint(hostKey!) },
+    approved: { kind: "ED25519", fingerprint: fingerprint(hostKey!) }, through: null,
   });
 
   // From now on the page only knows that there is a key.
@@ -147,13 +147,14 @@ test("a key confirmed for one address does not count for the next one", async ({
   await expect(question(page)).toContainText(fingerprint(hostB!));
   await accept(page);
   await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
-  // Back at the first one, only the last answer counts, and it was about another address.
+  // Back at the first one, its own key counts, which was confirmed too.
   await sshPort(page).fill("22");
   await expect(page.getByText(fingerprint(hostB!))).toHaveCount(0);
   await button(page, "Test").click();
-  await expect(question(page)).toContainText(fingerprint(hostA!));
-  await no(page).click();
-  expect(sent.map((key) => !!key)).toEqual([false, true, false]);
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  await expect(page.getByText(fingerprint(hostA!))).toBeVisible();
+  const inFile = (file: string) => file.split(" ").slice(0, 2).join(" ").trim();
+  expect(sent).toEqual([null, inFile(hostB!), inFile(hostA!)]);
 });
 
 test("a changed key stops everything, and only the form can replace it", async ({ page, backend }) => {

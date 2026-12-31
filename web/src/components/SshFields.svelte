@@ -1,16 +1,15 @@
-<script lang="ts" module>
-  // Downloaded together with the fields.
-  export { default as KeyDialog } from "./KeyDialog.svelte";
-</script>
-
 <script lang="ts">
   import type { SavedSsh, ServerKey } from "../lib/api";
-  import { keepsSecret, type SshFields, type SshProblems } from "../lib/ssh";
+  import { keptSecrets, serverName, type SshFields, type SshProblems } from "../lib/ssh";
 
   interface Props {
     ssh: SshFields;
-    /** What is saved now. */
-    saved: SavedSsh | null | undefined;
+    /** The servers up to this one, in the order in which they are called. */
+    way: SshFields[];
+    /** Which jump host it is, or `null` for the SSH server behind them. */
+    jump: number | null;
+    /** The whole way as it is saved now. */
+    saved: SavedSsh[];
     problems: SshProblems;
     /** The confirmed key of this server, if there is one. */
     confirmed: ServerKey | null;
@@ -18,8 +17,16 @@
     busy: boolean;
     /** Told about a file that is being read. */
     reading: (work: Promise<void>) => void;
+    remove: () => void;
   }
-  let { ssh = $bindable(), saved, problems, confirmed, busy, reading }: Props = $props();
+  let { ssh = $bindable(), way, jump, saved, problems, confirmed, busy, reading, remove }: Props = $props();
+
+  /** Starts the ids of the fields. The number of a jump host changes when the one before it is removed. */
+  const id = $derived(jump ? `jump${jump}` : "ssh");
+  const name = $derived(serverName(jump).replace("the ", ""));
+  const title = $derived(name[0]!.toUpperCase() + name.slice(1));
+  /** Unlike the id it stays, or else two groups could be one for a moment. */
+  const group = $props.id();
 
   /** Private keys are much smaller. */
   const LARGEST = 64 * 1024;
@@ -27,8 +34,8 @@
   let input = $state<HTMLInputElement>();
   let file = $state<{ name: string; problem?: string }>();
 
-  const keeps = $derived(keepsSecret(ssh, saved));
-  const keepsPassphrase = $derived(keeps && !ssh.privateKey.trim() && !!saved?.hasPassphrase);
+  const kept = $derived(keptSecrets(way, saved));
+  const keepsPassphrase = $derived(!ssh.privateKey.trim() && !!kept?.hasPassphrase);
 
   async function read() {
     const [chosen] = input!.files ?? [];
@@ -51,49 +58,55 @@
 
 {#snippet text(label: string, key: "host" | "user", help: string)}
   <div class={["field", key]}>
-    <label for="ssh-{key}">{label}</label>
+    <label for="{id}-{key}">{label}</label>
     <input
-      id="ssh-{key}"
+      id="{id}-{key}"
       bind:value={ssh[key]}
       readonly={busy}
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
       aria-invalid={!!problems[key]}
-      aria-describedby="ssh-{key}-help"
+      aria-describedby="{id}-{key}-help"
     />
-    <p id="ssh-{key}-help">{#if problems[key]}<span class="error">{problems[key]}</span>{" "}{/if}{help}</p>
+    <p id="{id}-{key}-help">{#if problems[key]}<span class="error">{problems[key]}</span>{" "}{/if}{help}</p>
   </div>
 {/snippet}
 
-<div class="ssh" role="group" aria-label="SSH server">
-  {@render text("SSH host", "host", "As seen from the Rustgres container.")}
+<div class="ssh" role="group" aria-label={title}>
+  {#if jump || way.length > 1}
+    <div class="full title">
+      <h2>{title}</h2>
+      {#if jump}<button type="button" class="quiet" aria-label="Remove {name}" aria-disabled={busy} onclick={remove}>Remove</button>{/if}
+    </div>
+  {/if}
+  {@render text("SSH host", "host", `As seen from ${way.length > 1 ? serverName(way.length - 1) : "the Rustgres container"}.`)}
   <div class="field">
-    <label for="ssh-port">SSH port</label>
+    <label for="{id}-port">SSH port</label>
     <input
-      id="ssh-port"
+      id="{id}-port"
       type="number"
       min="1"
       max="65535"
       bind:value={ssh.port}
       readonly={busy}
       aria-invalid={!!problems.port}
-      aria-describedby="ssh-port-help"
+      aria-describedby="{id}-port-help"
     />
-    <p id="ssh-port-help" class="error">{problems.port ?? ""}</p>
+    <p id="{id}-port-help" class="error">{problems.port ?? ""}</p>
   </div>
   {@render text("SSH user", "user", "")}
   <fieldset>
     <legend>Log in with</legend>
-    <label class="choice"><input type="radio" name="ssh-login" value="key" bind:group={ssh.login} aria-disabled={busy} />Private key</label>
-    <label class="choice"><input type="radio" name="ssh-login" value="password" bind:group={ssh.login} aria-disabled={busy} />Password</label>
+    <label class="choice"><input type="radio" name={group} value="key" bind:group={ssh.login} aria-disabled={busy} />Private key</label>
+    <label class="choice"><input type="radio" name={group} value="password" bind:group={ssh.login} aria-disabled={busy} />Password</label>
   </fieldset>
 
   {#if ssh.login === "key"}
     <div class="full">
-      <label for="ssh-key">Private key</label>
+      <label for="{id}-key">Private key</label>
       <textarea
-        id="ssh-key"
+        id="{id}-key"
         rows="4"
         bind:value={ssh.privateKey}
         readonly={busy}
@@ -102,40 +115,40 @@
         autocapitalize="off"
         spellcheck="false"
         aria-invalid={!!(problems.secret || file?.problem)}
-        aria-describedby="ssh-key-help ssh-key-file"
+        aria-describedby="{id}-key-help {id}-key-file"
       ></textarea>
-      <p id="ssh-key-help">
+      <p id="{id}-key-help">
         {#if problems.secret}<span class="error">{problems.secret}</span>{/if}
-        {keeps ? "Leave it empty to keep the saved key." : "Paste the whole file. It is stored encrypted and never shown again."}
+        {kept ? "Leave it empty to keep the saved key." : "Paste the whole file. It is stored encrypted and never shown again."}
       </p>
       <div class="file">
         <input bind:this={input} type="file" hidden onchange={() => reading(read())} />
         <button type="button" aria-disabled={busy} onclick={() => input!.click()}>Read from a file…</button>
-        <span id="ssh-key-file" class={{ error: file?.problem }} aria-live="polite">{file ? (file.problem ?? `Read from ${file.name}.`) : ""}</span>
+        <span id="{id}-key-file" class={{ error: file?.problem }} aria-live="polite">{file ? (file.problem ?? `Read from ${file.name}.`) : ""}</span>
       </div>
     </div>
     <div class="full">
-      <label for="ssh-passphrase">Passphrase</label>
-      <input id="ssh-passphrase" type="password" autocomplete="off" readonly={busy} bind:value={ssh.passphrase} aria-describedby="ssh-passphrase-help" />
-      <p id="ssh-passphrase-help">
+      <label for="{id}-passphrase">Passphrase</label>
+      <input id="{id}-passphrase" type="password" autocomplete="off" readonly={busy} bind:value={ssh.passphrase} aria-describedby="{id}-passphrase-help" />
+      <p id="{id}-passphrase-help">
         {keepsPassphrase ? "Leave it empty to keep the saved one." : "Only for a key that is encrypted."}
       </p>
     </div>
   {:else}
     <div class="full">
-      <label for="ssh-password">SSH password</label>
+      <label for="{id}-password">SSH password</label>
       <input
-        id="ssh-password"
+        id="{id}-password"
         type="password"
         autocomplete="off"
         bind:value={ssh.password}
         readonly={busy}
         aria-invalid={!!problems.secret}
-        aria-describedby="ssh-password-help"
+        aria-describedby="{id}-password-help"
       />
-      <p id="ssh-password-help">
+      <p id="{id}-password-help">
         {#if problems.secret}<span class="error">{problems.secret}</span>{/if}
-        {keeps ? "Leave it empty to keep the saved password." : ""}
+        {kept ? "Leave it empty to keep the saved password." : ""}
       </p>
     </div>
   {/if}
@@ -151,6 +164,8 @@
   .host { grid-column: span 4; }
   .user, fieldset { grid-column: span 3; }
   .full { grid-column: 1 / -1; min-width: 0; }
+  .title { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: var(--control); }
+  h2 { font-size: 14px; }
   label { display: block; margin-bottom: 4px; font-weight: 500; }
   p { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .error { color: var(--danger-text); }

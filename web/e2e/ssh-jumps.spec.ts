@@ -261,6 +261,29 @@ test("the files of two servers can be read at the same time", async ({ page, bac
   expect(sent.map(({ ssh }) => [!!ssh.privateKey, !!ssh.through.privateKey])).toEqual([[true, true]]);
 });
 
+test("a file for a jump host that is gone lands at no other server", async ({ page, backend }) => {
+  await backend.connect({ ssh: await far(backend, { second: { login: "key", privateKey: (await made(backend, KEY))[0], port: 22 } }) });
+  await login(page);
+  await edit(page);
+  const [one, two] = [fields(page, "Jump host 1"), fields(page, "Jump host 2")];
+  await expect(two.key).toBeVisible();
+  await page.evaluate(() => {
+    Blob.prototype.text = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      document.body.dataset.read = "yes";
+      return "of the first";
+    };
+  });
+  await one.group.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from("x") });
+  await button(page, "Remove jump host 1").click();
+  await expect(two.group).toHaveCount(0);
+  await expect(page.locator("body")).toHaveAttribute("data-read", "yes");
+  await expect(one.port).toHaveValue("22");
+  await expect(one.host).toHaveValue("localhost");
+  await expect(one.key).toHaveValue("");
+  await expect(fields(page, "SSH server").key).toHaveValue("");
+});
+
 test("the jump hosts fit into a small window", async ({ page, backend }) => {
   await backend.connect({ ssh: await far(backend) });
   await login(page);

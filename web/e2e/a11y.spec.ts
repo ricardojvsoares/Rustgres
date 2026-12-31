@@ -271,5 +271,14 @@ for (const theme of ["dark", "light"] as const) {
     await button(page, "Test").click();
     await expect(question(page)).toContainText("Shown now");
     await check(page, "question about a changed key");
+    await no(page).click();
+
+    await button(page, "Add a jump host").click();
+    await button(page, "Add a jump host").click();
+    await expect(button(page, "Remove jump host 2")).toBeVisible();
+    await check(page, "jump hosts");
+    await button(page, "Test").click();
+    await expect(page.getByRole("group", { name: "Jump host 1" }).getByLabel("SSH host")).toBeFocused();
+    await check(page, "jump hosts with errors");
   });
 }
