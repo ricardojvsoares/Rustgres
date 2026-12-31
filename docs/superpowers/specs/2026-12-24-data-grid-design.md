@@ -68,6 +68,9 @@ is ignored. A text that is only a line break is one empty field, which is what a
 spreadsheet gives for an empty cell. A field with unbalanced quotes is taken
 literally. So is a text without any tab or line break, which is one value.
 
+Rows may have to be loaded first. Whoever selects something else meanwhile stays
+there, and the pasted cells are not selected.
+
 | Case | What happens |
 |---|---|
 | One value, several cells selected | It fills the selection |

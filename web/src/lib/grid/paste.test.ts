@@ -272,6 +272,40 @@ test.each<[string, () => void, string]>([
 });
 
 const soon = () => new Promise((next) => setTimeout(next));
+const range = (top: number, left: number, bottom = top, right = left) => ({ top, bottom, left, right });
+
+test("who selects something else while a paste waits stays there", async () => {
+  for (const [meanwhile, chosen] of [
+    [() => select(3, 2), range(3, 2)],
+    [() => select(5, 2, 3, 0), range(3, 0, 5, 2)],
+    [() => grid.selection.selectRow(2, false), range(2, 0, 2, 3)],
+    // They came back, and mean this cell alone.
+    [() => [select(3, 2), select(PAGE - 1, 1)], range(PAGE - 1, 1)],
+    [() => {}, range(PAGE - 1, 1, PAGE + 1, 1)],
+  ] as const) {
+    const arrive = paged(PAGE + 5);
+    select(PAGE - 1, 1);
+    const done = grid.paste("x\ny\nz");
+    await soon();
+    meanwhile();
+    const cursor = { ...grid.selection.cursor };
+    arrive();
+    await done;
+    expect(grid.selection.range).toEqual(chosen);
+    expect(grid.selection.cursor).toEqual(cursor);
+    expect(grid.said).toBe("3 cells pasted.");
+    expect(table.count).toBe(3);
+  }
+});
+
+test("the later of two pastes is selected when nobody moved", async () => {
+  const arrive = paged(PAGE + 5);
+  select(PAGE - 1, 1);
+  const both = [grid.paste("x\ny"), grid.paste("a\tb")];
+  arrive();
+  await Promise.all(both);
+  expect(grid.selection.range).toEqual(range(PAGE - 1, 1, PAGE - 1, 2));
+});
 
 test("a paste goes into the new row that was selected, or nowhere", async () => {
   const arrive = paged(2 * PAGE);
@@ -367,6 +401,30 @@ test("the menu pastes where it was opened, wherever the cursor is by then", asyn
   give("x");
   await done;
   expect(staged()[1]).toEqual([["2", { a: "x" }]]);
+});
+
+test("the cursor stays on its row when a paste adds new ones above", async () => {
+  table.add();
+  select(0, 1);
+  const { give } = clipboard();
+  const done = pasteClipboard(grid);
+  select(4, 2, 3, 1);
+  give("x\ny\nz");
+  await done;
+  expect(table.inserts).toHaveLength(3);
+  expect(grid.selection.range).toEqual(range(5, 1, 6, 2));
+  expect(grid.selection.cursor).toEqual({ row: 5, column: 1 });
+  expect(grid.cells.current(5, 0)).toBe("3");
+});
+
+test("the first rows of a table are selected, whatever was pressed before", async () => {
+  show([]);
+  const { give } = clipboard();
+  const done = pasteClipboard(grid);
+  grid.selection.move(1, 0, false);
+  give("1\ta\n2\tb");
+  await done;
+  expect(grid.selection.range).toEqual(range(0, 0, 1, 1));
 });
 
 test.each<[string, () => void]>([

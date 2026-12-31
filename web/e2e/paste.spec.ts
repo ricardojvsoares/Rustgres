@@ -174,6 +174,25 @@ test("rows that are not here are loaded first, and that can be stopped", async (
   expect(await backend.sql("select count(*), max(id) from many where name = 'x'")).toEqual([["700", "700"]]);
 });
 
+test("who goes on while a paste waits for rows changes only their own cell", async ({ workspace: page, backend }) => {
+  await open(page, backend, MANY, "many");
+  await select(page, [0, 1]);
+  const { asked, go } = await hold(page);
+  await paste(page, lines(700));
+  await asked;
+  await at(page, 5, 1).click();
+  go();
+  await expect(said(page)).toHaveText("700 cells pasted.");
+  await expect(selected(page)).toHaveCount(1);
+  await page.keyboard.type("mine");
+  await page.keyboard.press("Enter");
+  await select(page, [7, 1]);
+  await page.keyboard.press("Control+Delete");
+  await expect(page.getByRole("rowheader", { name: "deleted" })).toHaveCount(1);
+  await apply(page);
+  expect(await backend.sql("select count(*) filter (where name = 'x'), min(id) filter (where name = 'mine'), count(*) from many")).toEqual([["698", "6", "1999"]]);
+});
+
 test("an empty cell of a spreadsheet empties a cell", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await select(page, [0, 1]);

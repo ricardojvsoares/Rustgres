@@ -120,6 +120,28 @@ test.each(ACTIONS.flatMap(([name, act]) => [
   vi.unstubAllGlobals();
 });
 
+test("who selects something else while rows are to be deleted stays on it", async () => {
+  const { grid, come } = paged();
+  const { selection } = grid;
+  const focus = vi.spyOn(grid.view, "focus");
+  selection.move(1, 1, false);
+  selection.move(PAGE + 5, 1, true);
+  const late = grid.editing.deleteRows();
+  await soon();
+  selection.move(PAGE + 9, 0, false);
+  selection.move(PAGE + 8, 1, true);
+  come();
+  await late;
+  await soon();
+  // One new row above is gone.
+  expect(table.kinds).toEqual({ deleted: PAGE + 4, changed: 0, new: 1 });
+  expect(selection.range).toEqual({ top: PAGE + 7, bottom: PAGE + 8, left: 0, right: 1 });
+  expect(selection.cursor).toEqual({ row: PAGE + 7, column: 1 });
+  // The button that was pressed may have the focus still.
+  expect(focus).toHaveBeenCalledOnce();
+  vi.unstubAllGlobals();
+});
+
 test("a cell is not opened when its value arrives after the rows have moved", async () => {
   const { result, tab } = of;
   let answer = (_: Response) => {};

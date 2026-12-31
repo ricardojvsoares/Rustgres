@@ -30,7 +30,10 @@ interface Place {
 }
 
 function aim({ of, cells, selection, view }: GridState) {
-  return { result: of.result, lead: cells.lead, isSame: cells.watch(), chosen: { ...selection.range }, focus: view.focusLater() };
+  return {
+    result: of.result, lead: cells.lead, isSame: cells.watch(),
+    chosen: { ...selection.range }, moves: selection.moves, focus: view.focusLater(),
+  };
 }
 
 /** Pastes what the clipboard holds. Browsers allow it only right after a click or a key, and not everywhere. */
@@ -50,7 +53,7 @@ export async function pasteClipboard(grid: GridState) {
  * Stages the cells of a text where it was asked for. All of them or nothing. It begins once `before` has ended,
  * which never fails.
  */
-export async function paste(grid: GridState, text: string, before: Promise<void>, { result, lead, isSame, chosen, focus }: Aim = aim(grid)) {
+export async function paste(grid: GridState, text: string, before: Promise<void>, { result, lead, isSame, chosen, moves, focus }: Aim = aim(grid)) {
   const { of, cells, selection, editing } = grid;
   const { tab, table } = of;
   if (!table?.editable) {
@@ -78,8 +81,11 @@ export async function paste(grid: GridState, text: string, before: Promise<void>
   });
   const at = await tab.waitFor(ready, (why) => stop.abort(why));
   check();
+  const wasEmpty = !cells.total;
   const { written, remark } = stage(of, table, at, lines, lead);
-  selection.select(at);
+  // Who selected something else meanwhile goes on there. What they type next must not land in what was pasted.
+  if (wasEmpty || selection.moves === moves) selection.select(at);
+  else selection.follow(lead, at.added);
   focus();
   app.remark = remark || null;
   // The same words are said again only when they were gone in between.

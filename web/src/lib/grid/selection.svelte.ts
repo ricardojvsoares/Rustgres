@@ -7,6 +7,8 @@ import type { Viewport } from "./viewport.svelte";
 export class Selection {
   cursor = $state({ row: 0, column: 0 });
   private anchor = $state({ row: 0, column: 0 });
+  /** How often the user has selected something. An action that waited sees by it whether they went on. */
+  moves = 0;
   readonly range = $derived({
     top: Math.min(this.cursor.row, this.anchor.row),
     bottom: Math.max(this.cursor.row, this.anchor.row),
@@ -49,6 +51,7 @@ export class Selection {
   }
 
   move(row: number, column: number, extend: boolean) {
+    this.moves++;
     row = Math.max(0, Math.min(this.cells.total - 1, row));
     column = Math.max(0, Math.min(this.of.result.columns.length - 1, column));
     this.cursor = { row, column };
@@ -56,7 +59,18 @@ export class Selection {
     this.view.reveal(row, column);
   }
 
-  /** Selects these cells, with the cursor at the first one. */
+  /** Stays on its cells when `by` rows are added at `from`, or taken away from there on when that is negative. */
+  follow(from: number, by: number) {
+    if (!by) return;
+    const last = Math.max(0, this.cells.total - 1);
+    const moved = ({ row, column }: { row: number; column: number }) => ({
+      row: Math.min(last, row < from ? row : Math.max(from, row + by)), column,
+    });
+    [this.cursor, this.anchor] = [moved(this.cursor), moved(this.anchor)];
+    this.view.reveal(this.cursor.row, this.cursor.column);
+  }
+
+  /** Selects these cells for an action, with the cursor at the first one. */
   select({ top, left, height, width }: { top: number; left: number; height: number; width: number }) {
     this.cursor = { row: top, column: left };
     this.anchor = { row: top + height - 1, column: left + width - 1 };
@@ -65,6 +79,7 @@ export class Selection {
 
   /** Selects a whole row, or all from the cursor to it. */
   selectRow(row: number, extend: boolean) {
+    this.moves++;
     this.cursor = { row, column: 0 };
     this.anchor = { row: extend ? this.anchor.row : row, column: this.of.result.columns.length - 1 };
   }
