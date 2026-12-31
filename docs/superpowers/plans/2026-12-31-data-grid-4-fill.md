@@ -62,11 +62,11 @@ The status that a screen reader hears belongs to all actions now. It says "6 cel
 
 ## Task 1: one place for actions
 
-- [ ] `grid/action.ts` with what pasting and the others share. No test of pasting changes, except for the name of the status. Commit.
+- [x] `grid/action.ts` with what pasting and the others share. No test of pasting changes, except for the name of the status. Commit.
 
 ## Task 2: Set NULL and fill down
 
-- [ ] Unit tests for each row of the table, then the code. Commit.
+- [x] Unit tests for each row of the table, then the code. Commit.
 
 ## Task 3: set all
 
@@ -74,7 +74,7 @@ The status that a screen reader hears belongs to all actions now. It says "6 cel
 
 ## Task 4: duplicate rows
 
-- [ ] Unit tests, then the code. Commit.
+- [x] Unit tests, then the code. Commit.
 
 ## Task 5: finish
 
