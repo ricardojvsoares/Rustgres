@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{running, until},
+    app::{Hold, running, until},
     both, both_with_tls, collect,
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
@@ -141,14 +141,15 @@ async fn a_late_request_does_not_stop_the_next_statement() {
 
             // A tab has nobody who waits for that, because the statement ends by itself.
             let session = db.session().await;
-            let sleeping = "select pg_sleep(0.3), g from generate_series(1, 1) g";
+            let hold = Hold::new(&db).await;
             let ends = async {
-                run(&session, sleeping).await;
+                run(&session, "select held(), g from generate_series(1, 1) g").await;
                 run(&session, "select pg_sleep(1)").await.ok();
             };
             let stop = async {
-                until(&db.client().await, &running("FETCH 10 ")).await;
+                hold.until_reached().await;
                 let _ = timeout(Duration::from_millis(10), session.cancel()).await;
+                hold.release().await;
             };
             tokio::join!(ends, stop);
         }
