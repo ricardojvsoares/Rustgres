@@ -57,10 +57,10 @@ A secret is encrypted for the connection, its kind, and the host, port and user 
 
 Tests come first in each, and each is seen to fail.
 
-- [ ] **1. The loop.** `server/tests/ssh_jumps.rs` with servers in the same program: order, keys, refusals, timeouts, giving up, closing, loss. Then `pg/tunnel.rs`.
-- [ ] **2. The store.** Round trip, moves and swaps, data of step 3. Then `store/connections.rs`.
-- [ ] **3. The routes.** The rule for saved secrets, the approved keys, and the question that names the server. Then `http/connections`.
-- [ ] **4. The real server.** OpenSSH behind OpenSSH, with Postgres 15 and 19 behind it: a statement, stopping it, a loss.
-- [ ] **5. The form.** `lib/ssh.ts`, then the fields: adding, removing, the question, marking, keyboard, both themes, a small window, axe.
-- [ ] **6. Documents.** `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `ROADMAP.md`.
+- [x] **1. The loop.** `server/tests/ssh_jumps.rs` with servers in the same program: order, keys, refusals, timeouts, giving up, closing, loss. Then `pg/tunnel.rs`.
+- [x] **2. The store.** Round trip, moves and swaps, data of step 3. Then `store/connections.rs`.
+- [x] **3. The routes.** The rule for saved secrets, the approved keys, and the question that names the server. Then `http/connections`.
+- [x] **4. The real server.** OpenSSH behind OpenSSH, with Postgres 15 and 19 behind it: a statement, stopping it, a loss.
+- [x] **5. The form.** `lib/ssh.ts`, then the fields: adding, removing, the question, marking, keyboard, both themes, a small window, axe.
+- [x] **6. Documents.** `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `ROADMAP.md`.
 - [ ] **7. Check.** Break each rule on purpose, full run, budgets.

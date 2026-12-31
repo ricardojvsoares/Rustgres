@@ -535,8 +535,8 @@ async fn what_is_wrong_with_a_jump_host_names_it() {
         assert_eq!(refused(&saved.app.post("/api/connections", form).await), message);
     }
     let mut form = far();
-    let more = form["ssh"].clone();
-    set(&mut form, FIRST, "through", more);
+    let one_more = form.pointer(FIRST).unwrap().clone();
+    set(&mut form, FIRST, "through", one_more);
     let answer = saved.app.post("/api/connections", form).await;
     assert_eq!(refused(&answer), "There can be two jump hosts at most.");
     assert_eq!(saved.list().await, json!([]));
