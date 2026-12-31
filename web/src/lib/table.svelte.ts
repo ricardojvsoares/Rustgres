@@ -2,7 +2,7 @@ import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
 import { ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
-import type { Result } from "./result.svelte";
+import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 export type Values = Record<string, string | null>;
@@ -12,11 +12,18 @@ type Change =
   | { type: "delete"; key: string[]; xmin: string }
   | { type: "insert"; values: Values };
 
+interface Changes {
+  readonly inserts: { id: string; values: Values }[];
+  readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
+}
+
 export type RowState = "added" | "changed" | "removed" | undefined;
 
 /** Kinds of objects that have rows. */
 const ROWS = ["table", "foreign table", "view", "materialized view"];
 export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
+/** Whether an `INSERT` can name it. */
+export const takesRows = (object: CatalogObject) => object.kind === "table" || object.kind === "foreign table";
 
 /** The rows of one table, with changes that are not yet written. */
 export class Table {
@@ -141,19 +148,42 @@ export class Table {
     return change && (change.type === "delete" ? "removed" : "changed");
   }
 
+  /** How many selected rows have changes in the selected columns. Not `sure` when a changed row that is not here could be one of them. */
+  changesIn(result: Result, { first, rows, columns }: Selected): { rows: number; sure: boolean } {
+    if (!this.staged.size) return { rows: 0, sure: true };
+    const names = new Set(columns.map((column) => this.column(column)?.name));
+    const [here, changed] = [new Set<number>(), new Set<number>()];
+    // A table and one that inherits from it can have rows with the same key, which are one change here.
+    const known = new Set<string>();
+    for (const row of result.here()) {
+      const id = this.identity(result, row + this.inserts.length)?.id ?? "";
+      const change = this.staged.get(id);
+      if (change) known.add(id);
+      if (row < first || row >= first + rows) continue;
+      here.add(row);
+      if (change?.type === "delete" || (change && Object.keys(change.set).some((name) => names.has(name)))) changed.add(row);
+    }
+    return { rows: changed.size, sure: known.size === this.staged.size || here.size === rows };
+  }
+
   /** Whether the last attempt to apply stopped at this row. */
   isFailed(result: Result, row: number): boolean {
     if (!this.failed) return false;
     return this.failed.id === (this.inserts[row]?.id ?? this.identity(result, row)?.id);
   }
 
-  /** The staged value of a cell. `undefined` means that it has none. */
-  value(result: Result, row: number, column: number): string | null | undefined {
+  /** What is staged now. Later changes do not get into it. */
+  get changes(): Changes {
+    return { inserts: this.inserts, staged: this.staged };
+  }
+
+  /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
+  value(result: Result, row: number, column: number, { inserts, staged }: Changes = this.changes): string | null | undefined {
     const name = this.column(column)?.name;
     if (name === undefined) return undefined;
-    if (row < this.inserts.length) return this.inserts[row]!.values[name];
-    if (!this.staged.size) return undefined;
-    const change = this.change(result, row);
+    if (row < inserts.length) return inserts[row]!.values[name];
+    if (!staged.size) return undefined;
+    const change = staged.get(this.identity(result, row)?.id ?? "");
     return change?.type === "update" ? change.set[name] : undefined;
   }
 

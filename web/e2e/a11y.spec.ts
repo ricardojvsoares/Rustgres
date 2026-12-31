@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
-import { button, expire, exportPanel, menuItem, run, treeItem } from "./helpers";
+import { button, cell, expire, exportPanel, menuItem, run, treeItem } from "./helpers";
 import {
   ended, field, forget, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
@@ -148,6 +148,35 @@ for (const theme of ["dark", "light"] as const) {
     await page.keyboard.press("Enter");
     await expect(button(page, "Read again and export")).toBeVisible();
     await check(page, "export of an expired result");
+  });
+
+  test(`the export of a selection has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await backend.sql("create table t(id int primary key, a text); insert into t select g, 'a' || g from generate_series(1, 9) g");
+    await button(page, "Refresh all schemas").click();
+    await treeItem(page, "t").click();
+    await cell(page, "a2").click();
+    await page.keyboard.press("Control+Delete");
+    await button(page, "Add row").click();
+    const rows = page.getByRole("dialog").getByRole("group", { name: "Rows" });
+    const open = async () => {
+      await page.keyboard.press("Shift+F10");
+      await menuItem(page, "Export selection…").click();
+      await expect(rows.getByRole("radio", { name: /^Selection/ })).toBeChecked();
+    };
+    // From the new row to the one that is marked as deleted.
+    await cell(page, "default").last().click();
+    await cell(page, "a2").click({ modifiers: ["Shift"] });
+    await open();
+    await expect(page.getByRole("dialog")).toContainText("1 selected row has changes");
+    await check(page, "export of a selection");
+    await page.keyboard.press("Escape");
+    await cell(page, "default").last().click();
+    await open();
+    await check(page, "export of a new row");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog").getByRole("alert")).toBeVisible();
+    await check(page, "export of a new row that is refused");
   });
 
   test(`importing a file has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {

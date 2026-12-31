@@ -7,7 +7,7 @@ use super::{
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
-        TypeParts, char_position, unexplained,
+        TypeParts, char_position, holds_dates, unexplained,
     },
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
@@ -39,12 +39,16 @@ const PAGE_STEPS: [u64; 3] = [10, 90, 400];
 const EXPORT_BATCH: u64 = 2000;
 const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
+/// The most values and bytes that are read in full at once. The browser holds both.
+const FULL_VALUES: usize = 500;
+const FULL_BYTES: usize = 10 * 1024 * 1024;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 /// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
 const CANCEL_ARRIVES: Duration = Duration::from_millis(100);
 const CURSOR: &str = "rustgres_c";
 const DOWNLOAD_STOPPED: &str = "The download was stopped.";
+const EXPORT_CANCELLED: &str = "The export was cancelled.";
 /// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
 const REFINE: &str = "rustgres_r";
 
@@ -117,6 +121,13 @@ impl Default for Options {
     fn default() -> Self {
         Options { row_limit: None, timeout_ms: None, autocommit: true, reconnect: true }
     }
+}
+
+/// Values of one row that are wanted in full. Rows and columns count from 0.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RowCells {
+    pub row: u64,
+    pub columns: Vec<usize>,
 }
 
 /// Why Rustgres told Postgres to stop a statement.
@@ -637,8 +648,9 @@ impl Session {
             .iter()
             .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
             .collect();
-        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+        for ((column, fill), of) in columns.iter_mut().zip(&state.fills).zip(prepared.columns()) {
             column.fill = *fill;
+            column.dates = holds_dates(of.type_(), parts);
         }
         let floats: Vec<bool> =
             prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
@@ -1050,8 +1062,8 @@ impl Session {
         if let Some(cursor) = state.cursor.as_mut().filter(|cursor| cursor.floats.contains(&true)) {
             tell_rounded(&mut cursor.columns, &cursor.floats, self.rounds_floats().await);
         }
-        let columns = &self.use_cursor(state, order.result_id)?.columns;
-        Encoder::new(&order.choices, columns, &self.styles()).map_err(|e| rejected(&e))?;
+        let (_, columns) = chosen(&order, &self.use_cursor(state, order.result_id)?.columns)?;
+        Encoder::new(&order.choices, &columns, &self.styles()).map_err(|e| rejected(&e))?;
         // Only Postgres knows whether the connection still works.
         if let Err(e) = self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await {
             return Err(self.failed_page(state, self.fail(e)).await);
@@ -1070,7 +1082,7 @@ impl Session {
         self.exports.begin(key)
     }
 
-    /// Writes a whole open result to `out`, from its first row. The result stays open.
+    /// Writes an open result, or the part that was asked for, to `out`. The result stays open.
     ///
     /// `out` closes at the end in any case. Only `Download::ending` tells whether the file is whole.
     pub async fn export(&self, download: Download, out: Parts) {
@@ -1101,7 +1113,7 @@ impl Session {
             };
             self.stop_when(hung_up, work).await
         } else {
-            Ok(false)
+            Ok(Some(EXPORT_CANCELLED.into()))
         };
         let stopped = self.stopped.borrow().is_some();
         if stopped && !matches!(ended, Err(Stop::Fail(_))) {
@@ -1110,8 +1122,7 @@ impl Session {
             tokio::time::sleep(CANCEL_ARRIVES).await;
         }
         let error = match ended {
-            Ok(true) => None,
-            Ok(false) => Some("The export was cancelled.".into()),
+            Ok(error) => error,
             Err(Stop::Closed) => Some(DOWNLOAD_STOPPED.into()),
             Err(Stop::Fail(fail)) => Some(self.failed_page(state, fail).await.message),
         };
@@ -1119,30 +1130,35 @@ impl Session {
         ending.tell(Exported { rows, error });
     }
 
-    /// Returns false when the user cancelled it between two statements, which harmed nothing.
+    /// Returns why the file is not whole, when that harmed neither the result nor the transaction,
+    /// such as a cancel between two statements.
     async fn write_rows(
         &self,
         state: &mut State,
         order: &Order,
         rows: &mut u64,
         out: &Parts,
-    ) -> Result<bool, Stop> {
-        let columns = self.use_cursor(state, order.result_id)?.columns.clone();
+    ) -> Result<Option<String>, Stop> {
+        let cancelled = || Ok(Some(EXPORT_CANCELLED.into()));
+        let (places, columns) = chosen(order, &self.use_cursor(state, order.result_id)?.columns)?;
+        let first = order.part.as_ref().map_or(0, |part| part.first);
+        let most = order.part.as_ref().map(|part| part.rows);
         let encoder = Encoder::new(&order.choices, &columns, &self.styles());
         let mut encoder = encoder.map_err(|message| rejected(&message))?;
         let mut part = encoder.head();
-        self.exec(&format!("MOVE ABSOLUTE 0 IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
-        let fetch = format!("FETCH {EXPORT_BATCH} FROM {CURSOR}");
+        self.exec(&format!("MOVE ABSOLUTE {first} IN {CURSOR}")).await.map_err(|e| self.fail(e))?;
         loop {
             // In this order, because a cancel looks at `postgres_done` after it has said so.
             self.postgres_done.store(false, Ordering::SeqCst);
             if self.is_cancelled() {
-                return Ok(false);
+                return cancelled();
             }
             if out.is_closed() {
                 return Err(Stop::Closed);
             }
             let before = *rows;
+            let batch = most.map_or(EXPORT_BATCH, |most| EXPORT_BATCH.min(most - before));
+            let fetch = format!("FETCH {batch} FROM {CURSOR}");
             let stream = self.client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
             let mut stream = pin!(stream);
             let mut wanted = true;
@@ -1153,9 +1169,9 @@ impl Session {
                     // After a cancel, the rest is thrown away, so that the statement ends.
                     SimpleQueryMessage::Row(row) if wanted => {
                         *rows += 1;
-                        let value = |i| row.try_get(i).map_err(PgFail::from);
+                        let value = |place: &usize| row.try_get(*place).map_err(PgFail::from);
                         let values: Vec<Option<&str>> =
-                            (0..columns.len()).map(value).collect::<Result<_, _>>()?;
+                            places.iter().map(value).collect::<Result<_, _>>()?;
                         part.extend(encoder.row(&values));
                         if part.len() >= EXPORT_PART {
                             wanted = self.deliver(std::mem::take(&mut part), out).await?;
@@ -1165,15 +1181,20 @@ impl Session {
                 }
             }
             if !wanted {
-                return Ok(false);
+                return cancelled();
             }
             self.use_cursor(state, order.result_id)?;
-            if *rows - before < EXPORT_BATCH {
+            if *rows - before < batch || most == Some(*rows) {
                 break;
             }
         }
+        if let Some(most) = most.filter(|most| *rows < *most) {
+            return Ok(Some(format!(
+                "Postgres gave only {rows} of the {most} selected rows. Run the query again."
+            )));
+        }
         part.extend(encoder.tail());
-        self.deliver(part, out).await
+        if self.deliver(part, out).await? { Ok(None) } else { cancelled() }
     }
 
     /// Hands over a part of the file. Returns false when the user cancelled before the browser
@@ -1216,8 +1237,70 @@ impl Session {
             SimpleQueryMessage::Row(row) if column < row.len() => Some(row.try_get(column)),
             _ => None,
         });
-        let value = found.ok_or_else(|| rejected("The result has no such cell."))??;
+        let value = found.ok_or_else(no_cell)??;
         Ok(value.map(str::to_owned))
+    }
+
+    /// The full values of several cells, in the order asked. Each row is read once.
+    pub async fn cells(
+        &self,
+        result_id: u64,
+        wanted: &[RowCells],
+    ) -> Result<Vec<Vec<Option<String>>>, PgFail> {
+        let count: usize = wanted.iter().map(|at| at.columns.len()).sum();
+        if count > FULL_VALUES || wanted.len() > FULL_VALUES {
+            let message = format!("At most {FULL_VALUES} long values can be read at a time.");
+            return Err(rejected(&message));
+        }
+        // Postgres takes no larger number here.
+        if wanted.iter().any(|at| at.row >= i32::MAX as u64) {
+            return Err(no_cell());
+        }
+        let state = &mut *self.start().await?;
+        self.use_cursor(state, result_id)?;
+        let fetch = |at: &RowCells| format!("FETCH ABSOLUTE {} FROM {CURSOR}", at.row + 1);
+        let fetches: Vec<String> = wanted.iter().map(fetch).collect();
+        let (values, bytes) = match self.read_cells(&fetches.join("; "), wanted).await {
+            Ok(read) => read,
+            Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+        };
+        state.touch();
+        if bytes > FULL_BYTES {
+            let message =
+                "These values have more than 10 MB together. Export the selection instead.";
+            return Err(rejected(message));
+        }
+        if values.len() < wanted.len() {
+            return Err(no_cell());
+        }
+        Ok(values)
+    }
+
+    /// Reads a row with each `FETCH`, and returns the wanted values and how many bytes they have.
+    /// Leaves out a row that does not exist, or lacks a wanted column. Keeps no more than
+    /// [`FULL_BYTES`].
+    async fn read_cells(
+        &self,
+        fetches: &str,
+        wanted: &[RowCells],
+    ) -> Result<(Vec<Vec<Option<String>>>, usize), tokio_postgres::Error> {
+        let mut stream = pin!(self.client.simple_query_raw(fetches).await?);
+        let mut rows = Vec::with_capacity(wanted.len());
+        let mut bytes = 0;
+        // It is read to its end in any case, or the tab's next statement would have to wait for it.
+        while let Some(message) = stream.next().await {
+            let SimpleQueryMessage::Row(row) = message? else { continue };
+            let columns = &wanted[rows.len()].columns;
+            if columns.iter().any(|column| *column >= row.len()) {
+                continue;
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                values.push(keep(row.try_get(*column)?, &mut bytes));
+            }
+            rows.push(values);
+        }
+        Ok((rows, bytes))
     }
 
     /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
@@ -1324,7 +1407,7 @@ impl Session {
 
     /// Stops the running statement, if there is one, and all exports.
     pub async fn cancel(&self) -> Result<(), PgFail> {
-        self.exports.give_up("The export was cancelled.");
+        self.exports.give_up(EXPORT_CANCELLED);
         let _cancelling = self.cancelling.lock().await;
         // Postgres would apply a late request to whichever statement runs next.
         if !self.is_busy() {
@@ -1447,8 +1530,31 @@ pub fn expired() -> PgFail {
     PgFail::new(FailKind::Expired, message)
 }
 
+/// The columns of an export, and where the rows have them.
+fn chosen(order: &Order, columns: &[ColumnInfo]) -> Result<(Vec<usize>, Vec<ColumnInfo>), PgFail> {
+    let places = match &order.part {
+        Some(part) => {
+            part.fits(columns.len()).map_err(rejected)?;
+            part.columns.clone()
+        }
+        None => (0..columns.len()).collect(),
+    };
+    let columns = places.iter().map(|place| columns[*place].clone()).collect();
+    Ok((places, columns))
+}
+
 fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
+}
+
+fn no_cell() -> PgFail {
+    rejected("The result has no such cell.")
+}
+
+/// Counts a value, and keeps it only while all together have no more than [`FULL_BYTES`].
+fn keep(value: Option<&str>, bytes: &mut usize) -> Option<String> {
+    *bytes += value.map_or(0, str::len);
+    value.filter(|_| *bytes <= FULL_BYTES).map(str::to_owned)
 }
 
 /// Why a query is not run once more, be it to refine its result or only to read the rows again.
@@ -1493,4 +1599,22 @@ async fn forward_notices(state: &mut State, out: &Out) -> Result<(), Stop> {
         send(out, notice).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_past_the_limit_are_counted_but_not_kept() {
+        let half = "x".repeat(FULL_BYTES / 2);
+        let mut bytes = 0;
+        for _ in 0..2 {
+            assert_eq!(keep(Some(&half), &mut bytes).as_ref(), Some(&half));
+        }
+        assert_eq!(keep(None, &mut bytes), None);
+        assert_eq!(keep(Some("y"), &mut bytes), None);
+        assert_eq!(keep(Some(&half), &mut bytes), None);
+        assert_eq!(bytes, FULL_BYTES / 2 * 3 + 1);
+    }
 }

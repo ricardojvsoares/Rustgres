@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tabs/{id}/results/{result}/rows", get(tabs::rows))
         .route("/tabs/{id}/results/{result}/count", get(tabs::count))
         .route("/tabs/{id}/results/{result}/cell", get(tabs::cell))
+        .route("/tabs/{id}/results/{result}/cells", post(tabs::cells))
         .route("/tabs/{id}/results/{result}/exports", post(tabs::prepare_export))
         .route("/tabs/{id}/exports/{key}/file", get(tabs::export_file).head(tabs::only_get))
         .route("/tabs/{id}/exports/{key}", get(tabs::export_end))

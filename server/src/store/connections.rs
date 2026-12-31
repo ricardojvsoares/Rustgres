@@ -179,6 +179,14 @@ const PRIVATE_KEY: &str = "private_key";
 const PASSPHRASE: &str = "passphrase";
 
 impl Stored {
+    /// Whether all secrets were encrypted with this key.
+    fn is_readable(&self) -> bool {
+        let reads = [Stored::ssh_password, Stored::private_key, Stored::passphrase];
+        let mut servers = self.settings.ssh.iter().flat_map(SavedSsh::back);
+        self.password().is_ok()
+            && servers.all(|server| reads.iter().all(|read| read(self, server).is_ok()))
+    }
+
     /// The database's.
     pub fn password(&self) -> Result<Option<Secret>> {
         self.decrypt(&self.settings.id, &self.encrypted.password)
@@ -235,6 +243,18 @@ impl Store {
         let mut query = db.prepare_cached(&format!("{SELECT} ORDER BY name COLLATE NOCASE, id"))?;
         let rows = query.query_map([], |row| Ok(self.stored(&db, row)?.settings))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a secret was encrypted with another key.
+    pub(super) fn has_unreadable_secrets(&self) -> Result<bool> {
+        let db = self.db();
+        let mut query = db.prepare(SELECT)?;
+        for stored in query.query_map([], |row| self.stored(&db, row))? {
+            if !stored?.is_readable() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Reads the settings and the secrets together, because another change may follow at once.

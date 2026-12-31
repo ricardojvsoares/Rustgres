@@ -4,7 +4,7 @@
   import { history, type HistoryItem } from "../lib/history.svelte";
   import { openMenu } from "../lib/menu.svelte";
   import { report } from "../lib/app.svelte";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
   import { openPast, runPast } from "../lib/run.svelte";
   import { tabs } from "../lib/tabs.svelte";
   import { duration, rowCount, when } from "../lib/time";

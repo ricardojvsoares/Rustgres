@@ -1,8 +1,6 @@
 import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
-import type { Format } from "./export";
-import type { Result } from "./result.svelte";
-import type { Tab } from "./tab.svelte";
+import type { ExportOf } from "./export";
 
 export type Theme = "system" | "dark" | "light";
 const THEMES: Theme[] = ["system", "dark", "light"];
@@ -33,12 +31,14 @@ export const app = $state({
   /** The settings, when they are open. */
   settings: null as Category | null,
   /** What the export panel is about, when it is open. */
-  exportPanel: null as null | { tab: Tab; result: Result; format?: Format },
+  exportPanel: null as null | ExportOf,
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
   /** What went wrong with exported files. Other messages do not replace it. */
   fileNotice: null as string | null,
+  /** A message about something that went well, but not quite as one may expect. */
+  remark: null as string | null,
   question: null as Question | null,
   palette: null as null | "commands" | "history" | "tables",
 });
@@ -109,6 +109,8 @@ export async function enter() {
   }
   await Promise.all(whenEntering.map((load) => load()));
   setConnections(connections);
+  // It is about a copy from before the login.
+  app.remark = null;
   app.form = connections.length ? null : "new";
   app.loggedIn = true;
   for (const work of whenEntered) work();

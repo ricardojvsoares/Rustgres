@@ -44,6 +44,18 @@ test("loading a range keeps the pages of it that are there already", async () =>
   expect(cache.row(PAGE)).toBeDefined();
 });
 
+test("a range that is not wanted any more asks for no further page", async () => {
+  const stop = new AbortController();
+  const load = vi.fn(async (offset: number) => page(offset));
+  const cache = new PageCache(load);
+  const fetched = cache.fetch(0, 3 * PAGE, stop.signal);
+  stop.abort(new Error("Stopped."));
+  await expect(fetched).rejects.toThrow("Stopped.");
+  expect(load).toHaveBeenCalledTimes(1);
+  // What was on its way is kept.
+  expect(cache.row(0)).toBeDefined();
+});
+
 test("skips pages that were scrolled past", async () => {
   const waiting: (() => void)[] = [];
   const load = vi.fn((offset: number) => new Promise<Cell[][]>((done) => waiting.push(() => done(page(offset)))));

@@ -1,7 +1,7 @@
-import { api, ApiFail, errorText, request, wordless } from "./api";
+import { api, ApiFail, errorText, request, wordless, type Cell } from "./api";
 import { app, ask } from "./app.svelte";
 import { load } from "./load";
-import type { Result } from "./result.svelte";
+import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 /** What each format ends its files with. */
@@ -14,6 +14,17 @@ export interface Choice {
   table?: { schema: string; name: string };
   /** Only for CSV and TSV. */
   harmlessFormulas?: boolean;
+}
+
+/** What the panel is opened for. */
+export interface ExportOf {
+  tab: Tab;
+  result: Result;
+  format?: Format;
+  /** Whether it starts with the selected cells, and not with all rows. */
+  selection?: boolean;
+  /** What was selected when it was opened. */
+  part?: Selected;
 }
 
 /** How long to wait before asking again how an export ended: at first, at most, and after no answer. */
@@ -31,9 +42,12 @@ const TOO_LARGE =
   "These rows are too large to export this way. Only this page has them and must send them back, but Rustgres takes at most 64 MB, "
   + "and a proxy in front of it often less. Read them with a single SELECT, which has no such limit, or with fewer columns.";
 
-const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
+const GONE = "This result is closed, and not all of the selected rows are here any more. Choose “All rows” to read them again.";
+
+/** With the name of the whole, a part could be taken for it later. */
+const nameOf = (tab: Tab, part?: Selected) => `${tab.object?.name ?? tab.title}${part ? "-selection" : ""}`;
 /** The name that the file gets, without what no file name can hold: `attachment` in `http/tabs.rs`. */
-const fileOf = (tab: Tab, format: Format) => `${nameOf(tab).replace(/[\p{Cc}"\\/:*?<>|%]/gu, "_")}.${EXTENSIONS[format]}`;
+const fileOf = (tab: Tab, format: Format, part?: Selected) => `${nameOf(tab, part).replace(/[\p{Cc}"\\/:*?<>|%]/gu, "_")}.${EXTENSIONS[format]}`;
 
 let openings = 0;
 
@@ -42,13 +56,16 @@ let openings = 0;
  * instead, because a key would act in the panel that was meant for what lies behind it.
  */
 export async function openExportPanel(
-  of: { tab: Tab; result: Result; format?: Format },
+  of: Omit<ExportOf, "part">,
   wentOn = nextAct(),
   otherwise = "The panel for the export was not opened, because you went on with something else while it was loading.",
 ) {
+  const part = of.result.grid?.selected();
+  // The menu of a cell can outlive the rows that it was opened for. All rows are not what was asked for.
+  if (of.selection && !part) throw new Error("Nothing was exported, because nothing is selected any more. Select the rows again.");
   const mine = ++openings;
   await load(() => import("../components/ExportPanel.svelte"));
-  if (!wentOn.aborted) app.exportPanel = of;
+  if (!wentOn.aborted) app.exportPanel = { ...of, part };
   // Or the user has just asked for it once more.
   else if (mine === openings) tell(otherwise);
 }
@@ -69,7 +86,7 @@ export async function exportResult(tab: Tab, format: Format) {
   tab.stopExport = () => stop.abort();
   let save: () => Promise<void>;
   try {
-    save = await prepare(tab, result, { format }, stop.signal);
+    save = await prepare(tab, result, { format }, { signal: stop.signal });
   } catch (e) {
     if (stop.signal.aborted) return;
     if (!result.expired) throw e;
@@ -82,24 +99,37 @@ export async function exportResult(tab: Tab, format: Format) {
 }
 
 /**
- * Has the server check an export. What this returns saves the file, and tells the user when that did
- * not end well.
+ * Has the server check an export, of everything or a part. What this returns saves the file, and tells the
+ * user when that did not end well.
  */
-export async function prepare(tab: Tab, result: Result, choice: Choice, signal?: AbortSignal): Promise<() => Promise<void>> {
-  const name = nameOf(tab);
-  const file = fileOf(tab, choice.format);
+export async function prepare(
+  tab: Tab,
+  result: Result,
+  choice: Choice,
+  { part, signal }: { part?: Selected; signal?: AbortSignal } = {},
+): Promise<() => Promise<void>> {
+  const name = nameOf(tab, part);
+  const file = fileOf(tab, choice.format, part);
   if (result.onServer) {
     try {
       const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
-      const { key } = await api<{ key: string }>("POST", path, { ...choice, name }, { signal });
+      const { first, rows, columns } = part ?? {};
+      const body = { ...choice, name, part: part && { first, rows, columns } };
+      const { key } = await api<{ key: string }>("POST", path, body, { signal });
       return () => download(tab, key, file);
     } catch (e) {
-      if (e instanceof ApiFail && (e.code === "expired" || e.pg?.kind === "connection")) result.expired = true;
-      throw e;
+      if (!(e instanceof ApiFail && (e.code === "expired" || e.pg?.kind === "connection"))) throw e;
+      result.expired = true;
+      // Otherwise all that was asked for is here, and nothing has to be decided.
+      if (incomplete(result, part)) throw e;
     }
   }
-  const { columns, styles } = result;
-  const rows = result.held().map((row) => row.slice(0, columns.length));
+  const { styles } = result;
+  const places = part?.columns ?? [...result.columns.keys()];
+  const columns = places.map((place) => result.columns[place]!);
+  const held = part ? selectedRows(result, part) : result.held();
+  if (!held) throw new Error(GONE);
+  const rows = held.map((row) => places.map((place) => row[place]!));
   const body = { ...choice, name, columns, styles, rows };
   // The server would hang up in the middle of a larger one, which looks as if it were gone.
   if (new Blob([JSON.stringify(body)]).size > BODY_LIMIT) throw new Error(TOO_LARGE);
@@ -157,15 +187,21 @@ async function end(tab: Tab, path: string): Promise<{ error: string | null }> {
 
 /**
  * What an export lacks, or `null` when it is known to have everything: because Postgres holds the rows, or
- * because all of them are here. `again` says whether reading them again could help.
+ * because all of them are here. `rows` can still be exported, and `again` says whether reading them again
+ * could help. A selection is never read again, because its rows could be others by then.
  */
-export function incomplete(result: Result): { text: string; rows: number; again: boolean } | null {
+export function incomplete(result: Result, part?: Selected): { text: string; rows: number; again: boolean } | null {
   if (result.onServer) return null;
+  if (part) {
+    const rows = selectedRows(result, part);
+    if (!rows) return { text: GONE, rows: 0, again: false };
+    const text = cutOff(rows.map((row) => part.columns.map((column) => row[column]!)));
+    return text ? { text, rows: rows.length, again: false } : null;
+  }
   const { end, broken, total } = result;
   const held = result.held();
   const rows = held.length;
   const [first, are, were] = rows === 1 ? ["first row", "is", "was"] : [`first ${rows.toLocaleString("en")} rows`, "are", "were"];
-  const short = held.flat().filter((cell) => cell !== null && typeof cell === "object").length;
   const texts: string[] = [];
   if (end !== "all" && rows !== total) {
     if (broken) texts.push(`${broken} ${rows ? `Only the ${first} ${are} here.` : "None of them is here."}`);
@@ -177,11 +213,28 @@ export function incomplete(result: Result): { text: string; rows: number; again:
       texts.push(`This result is closed. ${rows ? `Only its ${first} ${are} still here.` : "The page has none of its first rows any more."}`);
     } else texts.push(`The page cannot tell whether these are all rows. ${rows ? `Only the ${first} ${are} here.` : "None is here."}`);
   }
-  if (short) {
-    const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
-    texts.push(`${values} loaded only in part, and would be cut off in the file.`);
-  }
+  const cut = cutOff(held);
+  if (cut) texts.push(cut);
   return texts.length ? { text: texts.join(" "), rows, again: end !== "discarded" } : null;
+}
+
+/** The selected rows, when the browser holds all of them. */
+function selectedRows(result: Result, { first, rows }: Selected): Cell[][] | null {
+  const found: Cell[][] = [];
+  for (let i = first; i < first + rows; i++) {
+    const row = result.row(i);
+    if (!row) return null;
+    found.push(row);
+  }
+  return found;
+}
+
+/** Says how many values of these rows are here only in part. */
+function cutOff(rows: Cell[][]): string | undefined {
+  const short = rows.flat().filter((cell) => cell !== null && typeof cell === "object").length;
+  if (!short) return undefined;
+  const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
+  return `${values} loaded only in part, and would be cut off in the file.`;
 }
 
 /** Aborted as soon as the user presses a key or clicks. A key that is still held is not a new one. */

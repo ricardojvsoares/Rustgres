@@ -140,14 +140,18 @@ text alone if it cannot read it. **Explain** shows the plan. Before a `DROP`, a
 Click a heading to sort, or use **Filter**. Both run the query again in
 Postgres, so they cover all rows and not only the ones you see. They work for a
 single plain query, and Rustgres says why when it cannot do it. Copy cells or
-rows, and move by page or scroll.
+rows for a spreadsheet, as CSV or as JSON, always with their whole values. Those of
+a table can also be copied as `INSERT` statements. Move by page or scroll.
 
 **Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
 with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
-palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the result, it can read the
-rows again. A script is refused when another Postgres could misread its values,
-and the message says how to change the query. When a download breaks off,
-Rustgres says so, also if your browser kept a part of the file.
+palette, "Export CSV" and "Export JSON" do it at once. **Export selection…** in the
+menu of the cells saves only what is selected, also rows that you have not scrolled
+to. A file has what is in the database: changes that you have not applied are not
+in it, and Rustgres counts them before. When Postgres has closed the
+result, it can read the rows again. A script is refused when another Postgres could
+misread its values, and the message says how to change the query. When a download
+breaks off, Rustgres says so, also if your browser kept a part of the file.
 
 ### Edit rows
 
@@ -295,6 +299,13 @@ and start are `docker compose stop` and `docker compose start`.
 stored data when it first starts, and the old version refuses to open it
 afterwards. Your connections, tabs, history and settings are kept.
 
+The history of 0.1 stored passwords in statements such as `ALTER ROLE … PASSWORD
+'…'` as they were. 0.2 took them out, but in larger files some of the old text
+stayed where it is no longer shown. The first start therefore writes the whole
+file anew, once. It needs free space for two more copies of the file, and takes a
+few seconds when that has hundreds of megabytes. If it fails, the log says so,
+and the next start tries again. Backups from before still hold those passwords.
+
 If you mount a folder instead of a volume, user 10001 must be able to write to
 it: `sudo chown 10001:10001 <folder>`.
 
@@ -310,7 +321,9 @@ it: `sudo chown 10001:10001 <folder>`.
 - **The generated key is stored beside what it protects.** Saved passwords,
   private keys and passphrases are encrypted, but anyone who copies the whole
   volume can decrypt them, unless you supply `RUSTGRES_KEY` from somewhere else.
-  If you lose the key, you have to enter them again.
+  If the key is missing, Rustgres starts with a new one and says so in its log.
+  Put the old one back before you save anything secret, or enter all of it again
+  if the key is lost.
 - **The passphrase of a private key is stored beside it.** It does not protect the
   key inside Rustgres. A key that can only
   [reach one database](#connecting-to-your-databases) does less harm when it is

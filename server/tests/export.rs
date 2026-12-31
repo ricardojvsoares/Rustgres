@@ -21,8 +21,7 @@ fn columns(list: &[(&str, &str)]) -> Vec<ColumnInfo> {
     let column = |(name, type_name): &(&str, &str)| ColumnInfo {
         name: (*name).into(),
         type_name: (*type_name).into(),
-        fill: None,
-        depends: None,
+        ..ColumnInfo::default()
     };
     list.iter().map(column).collect()
 }
@@ -102,6 +101,83 @@ fn json_keeps_values_exact() {
         &[&[Some("NaN"), Some("-Infinity"), Some("0.5")]],
     );
     assert_eq!(odd, "[\n{\"a\":\"NaN\",\"b\":\"-Infinity\",\"c\":0.5}\n]\n");
+}
+
+/// A copy holds what is typed into the grid, before Postgres has seen it.
+#[test]
+fn json_can_be_read_whatever_is_typed() {
+    let kinds = [
+        "int2", "int4", "int8", "numeric", "float4", "float8", "oid", "bool", "json", "jsonb",
+        "text", "date", "_int4",
+    ];
+    let typed = [
+        "",
+        " ",
+        "-",
+        "5",
+        "-0",
+        "0.50",
+        "1e5",
+        "1E+30",
+        "2e-7",
+        "1e",
+        "1e+",
+        "-e1",
+        "1,234",
+        "007",
+        "-01",
+        "+5",
+        ".5",
+        "5.",
+        "0x1F",
+        "1_000",
+        " 5",
+        "5 ",
+        "5\n6",
+        "5,\"b\":6",
+        "\u{665}",
+        "NaN",
+        "-Infinity",
+        "t",
+        "f",
+        "true",
+        "false",
+        "TRUE",
+        "yes",
+        "1",
+        "null",
+        "{\"k\": [1.0]}",
+        "{\"k\"",
+        "[1,]",
+        "\"a\nb\"",
+        "\"a\"",
+        "'",
+        "\\",
+        "\u{1}",
+        "\u{feff}1",
+    ];
+    for kind in kinds {
+        for text in typed {
+            let file = encode(Format::Json, &[("a", kind)], &[&[Some(text)]]);
+            let read = serde_json::from_str::<Vec<Value>>(&file);
+            let read = read.unwrap_or_else(|e| panic!("{kind} {text:?} becomes {file}: {e}"));
+            let value = &read[0]["a"];
+            // What is no value of the column's kind stays the text that was typed.
+            if let Some(kept) = value.as_str().filter(|_| !text.starts_with('"')) {
+                assert_eq!(kept, text, "{kind}");
+            }
+        }
+    }
+    let one = |kind, text| encode(Format::Json, &[("a", kind)], &[&[Some(text)]]);
+    for text in ["-0", "0", "10", "0.50", "1E+400", "2e-7"] {
+        assert_eq!(one("numeric", text), format!("[\n{{\"a\":{text}}}\n]\n"));
+    }
+    for (text, json) in [("t", "true"), ("true", "true"), ("f", "false"), ("false", "false")] {
+        assert_eq!(one("bool", text), format!("[\n{{\"a\":{json}}}\n]\n"));
+    }
+    for text in ["1,234", "007", "+5", "true"] {
+        assert_eq!(one("int4", text), format!("[\n{{\"a\":\"{text}\"}}\n]\n"));
+    }
 }
 
 #[test]
@@ -378,7 +454,7 @@ fn a_script_leaves_generated_columns_to_postgres() {
     // The other formats have every column.
     assert_eq!(write(&plainly(Format::Csv), &list, &usual, &row), "id,g,d,t\r\n1,2,3,x\r\n");
     let generated = refused(&into(Format::Copy, "s", "t"), &list[1..2]);
-    assert!(generated.starts_with("Postgres generates all columns of this table"));
+    assert!(generated.starts_with("Postgres generates all of these columns"));
 }
 
 #[test]
@@ -552,6 +628,28 @@ async fn a_table_tab_tells_what_fills_its_columns() {
     .await;
 }
 
+/// The browser looks at what is typed there, because `01/02/2026` is another day elsewhere.
+#[tokio::test]
+async fn a_table_tab_tells_which_columns_hold_dates() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let create = "create domain day as date; create type trip as (a int, days day[]);
+            create type dr as range (subtype = day, multirange_type_name = dmr);
+            create type mood as enum ('x');
+            create table f(id int primary key, a date, b timestamp, c timestamptz, d time, e timetz,
+                f interval, g date[], h tstzrange, i datemultirange, j day, k day[], l trip, m trip[],
+                n dr, o dmr, p dmr[], no1 text, no2 mood, no3 int4range, no4 text[], no5 numeric)";
+        db.client().await.batch_execute(create).await.unwrap();
+        let body = json!({ "connectionId": id, "schema": "public", "table": "f" });
+        let out = app.post("/api/tabs/t/table", body).await.ok().lines().ok();
+        let columns = out.one("columns")["columns"].as_array().unwrap();
+        let with = columns.iter().filter(|column| column["dates"] == true);
+        let with: String = with.map(|column| column["name"].as_str().unwrap()).collect();
+        assert_eq!(with, "abcdefghijklmnop");
+    })
+    .await;
+}
+
 #[test]
 fn bare_inserts_have_no_transaction_around_them() {
     let list = columns(&[("a", "int4")]);
@@ -572,6 +670,141 @@ fn bare_inserts_have_no_transaction_around_them() {
     // A `COPY` cannot do without what is around it.
     let copy = write(Format::Copy, 1);
     assert!(copy.starts_with("\\set ON_ERROR_STOP on\nBEGIN;\n") && copy.ends_with("COMMIT;\n"));
+}
+
+#[test]
+fn a_missing_value_is_a_default_only_in_an_insert() {
+    let list = columns(&[("a", "int4"), ("b", "text")]);
+    let write = |format: Format| {
+        let encoder = Encoder::new(&into(format, "s", "t"), &list, &Styles::default());
+        let mut encoder = encoder.unwrap().bare();
+        let mut bytes = encoder.row_with(&[None, None], |_| true);
+        for _ in 0..500 {
+            bytes.extend(encoder.row_with(&[Some("1"), None], |column| column == 1));
+        }
+        String::from_utf8(bytes).unwrap()
+    };
+    let text = write(Format::Insert);
+    let start = r#"INSERT INTO "s"."t" ("a", "b") VALUES"#;
+    assert!(text.starts_with(&format!("{start}\n(DEFAULT, DEFAULT),\n(1, DEFAULT),\n")));
+    // They count like other rows.
+    assert!(text.ends_with(&format!("(1, DEFAULT);\n{start}\n(1, DEFAULT)")), "{text}");
+    assert!(write(Format::Jsonl).starts_with("{\"a\":null,\"b\":null}\n{\"a\":1,\"b\":null}\n"));
+}
+
+/// What a user could type, by mistake or on purpose.
+const TYPED: [&str; 56] = [
+    "",
+    " ",
+    "'",
+    "''",
+    "\\",
+    "\\'",
+    "'\\",
+    "\\\\'",
+    "a\rb",
+    "a\nb",
+    "a\r\nb\r\n",
+    "\\.",
+    "x\n\\.\ny",
+    "\n\\! exit 7\n",
+    "\\q",
+    ":name",
+    ":'name'",
+    ":\"name\"",
+    ";",
+    "a;b",
+    "--",
+    "/*",
+    "*/",
+    "$$",
+    "$a$",
+    "E'x'",
+    "1); DROP TABLE typed; --",
+    "'); DROP TABLE typed; --",
+    "\\'); DROP TABLE typed; --",
+    "1e5",
+    "1.7",
+    "-0",
+    "-5",
+    "- 5",
+    "007",
+    "0x1F",
+    "1_000",
+    "1,234",
+    "NaN",
+    "t",
+    "true",
+    "yes",
+    "NULL",
+    "null",
+    "DEFAULT",
+    "now()",
+    "[1, \"a'\\\\\"]",
+    "{\"k\": \"\\n\"}",
+    "\u{85}",
+    "\u{88}x",
+    "\u{2028}",
+    "\u{feff}",
+    "é🦀",
+    "\t",
+    "\u{1b}[2J",
+    "\u{7f}",
+];
+
+/// What is typed into the grid gets into an `INSERT` before Postgres has seen it. Whatever it is,
+/// Postgres reads the same text there, or says that the type has no such value.
+#[tokio::test]
+async fn an_insert_holds_what_is_typed_as_one_constant() {
+    both(|db| async move {
+        let client = db.client().await;
+        for kind in ["text", "int4", "numeric", "float8", "bool", "jsonb", "date"] {
+            let create = format!("drop table if exists typed; create table typed(v {kind})");
+            client.batch_execute(&create).await.unwrap();
+            for text in TYPED {
+                let list = columns(&[("v", kind)]);
+                let choices = into(Format::Insert, "public", "typed");
+                let encoder = Encoder::new(&choices, &list, &Styles::default());
+                let mut encoder = encoder.unwrap().bare();
+                let mut sql = encoder.head();
+                sql.extend(encoder.row(&[Some(text)]));
+                sql.extend(encoder.tail());
+                let sql = String::from_utf8(sql).unwrap();
+                let about = format!("{kind} {text:?}: {sql}");
+                assert_eq!(sql.lines().count(), 2, "{about}");
+                assert_eq!(rustgres::sql::split(&sql).len(), 1, "{about}");
+                // What Postgres makes of the text when no SQL is around it.
+                let cast = format!("select ($1::text::{kind})::text");
+                let expected = client.query_one(&cast, &[&text]).await;
+                for strings in ["on", "off"] {
+                    let set = format!("set standard_conforming_strings = {strings}");
+                    // Newer versions have only one way left.
+                    if client.batch_execute(&set).await.is_err() {
+                        assert_eq!(strings, "off");
+                        continue;
+                    }
+                    client.batch_execute("truncate typed").await.unwrap();
+                    let done = client.batch_execute(&sql).await;
+                    match &expected {
+                        Ok(row) => {
+                            done.unwrap_or_else(|e| panic!("{about}{e:?}"));
+                            let rows =
+                                client.query("select v::text from typed", &[]).await.unwrap();
+                            assert_eq!(rows.len(), 1, "{about}");
+                            assert_eq!(rows[0].get::<_, &str>(0), row.get::<_, &str>(0), "{about}");
+                        }
+                        Err(e) => {
+                            let code =
+                                |e: &tokio_postgres::Error| e.code().unwrap().code().to_owned();
+                            assert_eq!(code(&done.unwrap_err()), code(e), "{about}");
+                        }
+                    }
+                }
+                client.batch_execute("reset standard_conforming_strings").await.unwrap();
+            }
+        }
+    })
+    .await;
 }
 
 /// What another session could misread, each with the word that its message has.
@@ -1320,6 +1553,317 @@ async fn a_cancel_while_postgres_works_closes_the_result() {
     .await;
 }
 
+/// The whole text of a file.
+async fn file(app: &App, result: &Value, body: Value) -> String {
+    let (path, _) = prepared(app, result, body).await;
+    String::from_utf8(app.get(&path).await.ok().body).unwrap()
+}
+
+const NUMBERED: &str = "select g as id, 'row ' || g as t, -g as id from generate_series(1, 5000) g";
+
+#[tokio::test]
+async fn a_part_has_the_rows_and_columns_that_were_asked_for() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, NUMBERED).await;
+        // Around the 2000 rows of one step, also back to rows before the place of the cursor.
+        let parts = [
+            (4999, 1),
+            (0, 1),
+            (0, 2000),
+            (1, 2000),
+            (1999, 2),
+            (2500, 2000),
+            (2500, 2001),
+            (0, 5000),
+            (3, 4),
+        ];
+        for (first, rows) in parts {
+            let part = json!({ "first": first, "rows": rows, "columns": [0] });
+            let body = json!({ "format": "csv", "name": "x", "part": part });
+            let (path, end) = prepared(&app, &result, body).await;
+            let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
+            let expected: String =
+                (first + 1..=first + rows).map(|id| format!("{id}\r\n")).collect();
+            assert!(text == format!("id\r\n{expected}"), "{first}, {rows}: {text}");
+            assert_eq!(ended(&app, &end).await, json!({ "rows": rows, "error": null }));
+        }
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=700")).await;
+        assert_eq!(page.ok().lines().ok().rows()[0][0], "701");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_is_written_as_if_it_were_all_there_is() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let formats = ["csv", "tsv", "json", "jsonl", "markdown", "insert", "copy"];
+        let table = json!({ "schema": "public", "name": "a" });
+        let body = |format: &str| match format {
+            "insert" | "copy" => json!({ "format": format, "name": "x", "table": table }),
+            _ => json!({ "format": format, "name": "x" }),
+        };
+        let result = open(&app, &id, NUMBERED).await;
+        let mut parts = Vec::new();
+        for format in formats {
+            let mut body = body(format);
+            // The second `id` is the only one here, so it needs no number.
+            body["part"] = json!({ "first": 1500, "rows": 2100, "columns": [2, 1] });
+            parts.push(file(&app, &result, body).await);
+        }
+        let alone = "select -g as id, 'row ' || g as t from generate_series(1501, 3600) g";
+        let result = open(&app, &id, alone).await;
+        for (format, part) in formats.iter().zip(parts) {
+            assert!(part == file(&app, &result, body(format)).await, "{format}: {part}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_that_the_result_does_not_have_is_refused() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let create =
+            "create table t(id int primary key, m money, g int generated always as (1) stored);
+                      insert into t select generate_series(1, 600), 5";
+        db.client().await.batch_execute(create).await.unwrap();
+        let body = json!({ "connectionId": id, "schema": "public", "table": "t" });
+        let out = app.post("/api/tabs/t/table", body).await.ok().lines().ok();
+        let result = &out.one("columns")["resultId"];
+        let path = format!("/api/tabs/t/results/{result}/exports");
+        let ask = async |format: &str, first: Value, rows: Value, columns: Value| {
+            let part = json!({ "first": first, "rows": rows, "columns": columns });
+            let table = json!({ "schema": "public", "name": "t" });
+            let body = json!({ "format": format, "name": "x", "table": table, "part": part });
+            app.post(&path, body).await
+        };
+        let most = i32::MAX;
+        let refused = [
+            ("csv", json!(0), json!(0), json!([0]), "Choose at least one row and one column."),
+            ("csv", json!(0), json!(1), json!([]), "Choose at least one row and one column."),
+            ("csv", json!(0), json!(1), json!([0, 1, 0]), "A column was chosen twice."),
+            // The version of the row, which the grid does not show, and one after it.
+            ("csv", json!(0), json!(1), json!([0, 3]), "The result has no such column."),
+            ("csv", json!(0), json!(1), json!([4]), "The result has no such column."),
+            ("csv", json!(most), json!(1), json!([0]), "The result has no such rows."),
+            ("csv", json!(u64::MAX), json!(u64::MAX), json!([0]), "The result has no such rows."),
+            (
+                "insert",
+                json!(0),
+                json!(1),
+                json!([2]),
+                "Postgres generates all of these columns, so a script would have nothing to write.",
+            ),
+        ];
+        for (format, first, rows, columns, message) in refused {
+            let reply = ask(format, first, rows, columns).await;
+            assert_eq!(reply.status, 422, "{message}");
+            let error = &reply.json()["error"];
+            assert_eq!((&error["code"], &error["message"]), (&json!("rejected"), &json!(message)));
+        }
+        assert_eq!(ask("csv", json!(-1), json!(1), json!([0])).await.status, 422);
+        ask("csv", json!(most - 1), json!(1), json!([0])).await.ok();
+        // Only what is chosen counts.
+        let money = ask("copy", json!(0), json!(1), json!([0, 1])).await.json();
+        assert!(money["error"]["message"].as_str().unwrap().contains("money"), "{money}");
+        ask("copy", json!(0), json!(1), json!([2, 0])).await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_with_too_few_rows_is_no_file() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let body = json!({ "connectionId": id, "script": "begin; create table kept(a int)" });
+        app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+        let result = open(&app, &id, NUMBERED).await;
+        let table = json!({ "schema": "public", "name": "a" });
+        for (first, there) in [(4990, 10), (3000, 2000), (0, 5000), (5000, 0), (9000, 0)] {
+            let part = json!({ "first": first, "rows": there + 1, "columns": [0, 1, 2] });
+            let body = json!({ "format": "insert", "name": "x", "table": table, "part": part });
+            let (path, end) = prepared(&app, &result, body).await;
+            let response = app.start("GET", &path, None, &[]).await;
+            // A browser that ignores the error must not have a script that ends like a whole one.
+            if response.status() == 200 {
+                let mut body = response.into_body();
+                let mut text = Vec::new();
+                while let Some(Ok(frame)) = body.frame().await {
+                    text.extend(frame.into_data().unwrap());
+                }
+                assert!(!String::from_utf8(text).unwrap().contains("COMMIT"));
+            } else {
+                assert_eq!(response.status(), 422);
+            }
+            let message = format!(
+                "Postgres gave only {there} of the {} selected rows. Run the query again.",
+                there + 1
+            );
+            assert_eq!(ended(&app, &end).await, json!({ "rows": there, "error": message }));
+        }
+        // That is no failure of Postgres, so the result and the transaction go on.
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=4999")).await;
+        let page = page.ok().lines().ok();
+        assert_eq!((page.rows().len(), &page.one("tx")["state"]), (1, &json!("open")));
+        let body = json!({ "connectionId": id, "script": "commit" });
+        assert_eq!(app.post("/api/tabs/t/run", body).await.lines().ok().one("tx")["state"], "auto");
+        db.client().await.batch_execute("table kept").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_has_the_values_that_were_shown() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let sql = "select random() as r from generate_series(1, 4000)";
+        let result = open(&app, &id, sql).await;
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=3500")).await;
+        let shown = page.ok().lines().ok();
+        for (place, first) in [(499, 3999), (0, 3500), (7, 3507)] {
+            let part = json!({ "first": first, "rows": 1, "columns": [0] });
+            let text =
+                file(&app, &result, json!({ "format": "csv", "name": "x", "part": part })).await;
+            assert_eq!(text, format!("r\r\n{}\r\n", shown.rows()[place][0].as_str().unwrap()));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_part_reaches_the_last_row_of_a_row_limit_and_not_further() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        // Within the 2000 rows of one step, at its end and past it.
+        for limit in [700, 2000, 2300] {
+            let body =
+                json!({ "connectionId": id, "script": NUMBERED, "options": { "rowLimit": limit } });
+            let out = app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+            assert_eq!(out.one("columns")["limit"], limit);
+            let result = &out.one("columns")["resultId"];
+            for (first, rows) in [(limit - 1, 1), (limit - 10, 10), (0, limit)] {
+                let part = json!({ "first": first, "rows": rows, "columns": [0] });
+                let body = json!({ "format": "csv", "name": "x", "part": part });
+                let (path, end) = prepared(&app, result, body).await;
+                let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
+                let expected: String =
+                    (first + 1..=first + rows).map(|id| format!("{id}\r\n")).collect();
+                assert!(text == format!("id\r\n{expected}"), "{first}, {rows}: {text}");
+                assert_eq!(ended(&app, &end).await, json!({ "rows": rows, "error": null }));
+            }
+            let part = json!({ "first": limit - 5, "rows": 6, "columns": [0] });
+            let body = json!({ "format": "csv", "name": "x", "part": part });
+            let (path, end) = prepared(&app, result, body).await;
+            app.get(&path).await;
+            let message = "Postgres gave only 5 of the 6 selected rows. Run the query again.";
+            assert_eq!(ended(&app, &end).await, json!({ "rows": 5, "error": message }));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_between_two_steps_of_a_part_harms_no_transaction() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok()
+        };
+        run("begin; create table kept(a int)").await;
+        // More than the browser takes, but little enough for Postgres to be done with it.
+        let sql = "select g, repeat('x', 300) from generate_series(1, 5000) g";
+        let result = open(&app, &id, sql).await;
+        let part = json!({ "first": 100, "rows": 4800, "columns": [1] });
+        let body = json!({ "format": "csv", "name": "x", "part": part });
+        let (path, end) = prepared(&app, &result, body).await;
+        let response = app.start("GET", &path, None, &[]).await;
+        let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
+        until(&db.client().await, idle).await;
+        app.post("/api/tabs/t/cancel", json!({})).await.ok();
+        assert_eq!(ended(&app, &end).await["error"], "The export was cancelled.");
+        assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+        // The cursor stands somewhere in the part. Pages and further parts find their own way.
+        for (offset, rows) in [(500, 500), (4999, 1), (0, 500)] {
+            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset={offset}")).await;
+            let page = page.ok().lines().ok();
+            assert_eq!((page.rows().len(), &page.one("tx")["state"]), (rows, &json!("open")));
+            assert_eq!(page.rows()[0][0], (offset + 1).to_string());
+        }
+        let part = json!({ "first": 2500, "rows": 2, "columns": [0] });
+        let text = file(&app, &result, json!({ "format": "csv", "name": "x", "part": part })).await;
+        assert_eq!(text, "g\r\n2501\r\n2502\r\n");
+        assert_eq!(run("commit").await.one("tx")["state"], "auto");
+        db.client().await.batch_execute("table kept").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_while_postgres_reads_a_part_fails_the_transaction_and_says_so() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let client = db.client().await;
+        client.batch_execute("create table kept(a int)").await.unwrap();
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines()
+        };
+        run("begin; insert into kept values (1)").await.ok();
+        let result = open(&app, &id, SLOW).await;
+        let part = json!({ "first": 100, "rows": 2400, "columns": [0] });
+        let body = json!({ "format": "csv", "name": "x", "part": part });
+        let (path, end) = prepared(&app, &result, body).await;
+        let cancel = async {
+            until(&client, &running("FETCH 2000")).await;
+            app.post("/api/tabs/t/cancel", json!({})).await.ok()
+        };
+        let (file, _) = tokio::join!(app.get(&path), cancel);
+        assert_eq!(file.status, 422);
+        assert_eq!(
+            ended(&app, &end).await,
+            json!({ "rows": 0, "error": "The statement was cancelled." })
+        );
+        // The cursor went with the transaction, so neither pages nor parts are there any more.
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=0")).await.ok();
+        assert_eq!(page.lines().one("failed")["error"]["kind"], "expired");
+        let body = json!({ "format": "csv", "name": "x" });
+        let again = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await;
+        assert_eq!(again.json()["error"]["code"], "expired");
+        let out = run("select 1").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "25P02");
+        assert_eq!(out.one("tx")["state"], "failed");
+        assert_eq!(run("rollback").await.ok().one("tx")["state"], "auto");
+        let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
+        assert_eq!(count.get::<_, i64>(0), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_way_to_a_part_can_be_cancelled() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let slow = "select pg_sleep(case when g > 600 then 0.05 end)
+                    from generate_series(1, 2600) g";
+        let result = open(&app, &id, slow).await;
+        let part = json!({ "first": 2500, "rows": 10, "columns": [0] });
+        let body = json!({ "format": "csv", "name": "x", "part": part });
+        let (path, end) = prepared(&app, &result, body).await;
+        let cancel = async {
+            until(&db.client().await, &running("MOVE ABSOLUTE 2500")).await;
+            app.post("/api/tabs/t/cancel", json!({})).await.ok()
+        };
+        let (file, _) = tokio::join!(app.get(&path), cancel);
+        assert_eq!(file.status.as_u16(), 422);
+        assert_eq!(ended(&app, &end).await["error"], "The statement was cancelled.");
+    })
+    .await;
+}
+
 /// Passes connections on to the database, each later than a tab waits for a cancel. Returns its port.
 async fn slow_to_connect(db: &TestDb) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1404,6 +1948,23 @@ async fn a_browser_that_hangs_up_frees_the_tab() {
     .await;
 }
 
+/// Without it, a browser behind a proxy with HTTP/1.0 takes an answer that breaks off for whole.
+#[tokio::test]
+async fn rows_held_by_the_browser_come_back_with_their_length() {
+    let app = App::new().login().await;
+    for clipboard in [false, true] {
+        let body = json!({
+            "format": "csv", "name": "x", "clipboard": clipboard,
+            "columns": [{ "name": "a", "typeName": "text" }],
+            "rows": vec![["é".repeat(1000)]; 1000],
+        });
+        let reply = app.post("/api/export", body).await.ok();
+        assert!(reply.body.len() > 2_000_000);
+        let length = reply.header("content-length");
+        assert_eq!(length, Some(reply.body.len().to_string()), "clipboard: {clipboard}");
+    }
+}
+
 #[tokio::test]
 async fn rows_held_by_the_browser_can_have_any_format() {
     let app = App::new().login().await;
@@ -1436,6 +1997,15 @@ async fn rows_held_by_the_browser_can_have_any_format() {
         "",
     ];
     assert_eq!(String::from_utf8(file.body).unwrap(), expected.join("\n"));
+    // A copy has only the statements, and a new row may lack values.
+    let copy = json!({
+        "format": "insert", "table": { "schema": "public", "name": "t" }, "clipboard": true,
+        "columns": [{ "name": "d", "typeName": "date", "dates": true }],
+        "rows": [[{ "default": true }], [null], ["2024-12-31"]],
+    });
+    let start = "INSERT INTO \"public\".\"t\" (\"d\") VALUES";
+    let text = format!("{start}\n(DEFAULT),\n(NULL),\n('2024-12-31');\n");
+    assert_eq!(export(copy).await.ok().json(), json!({ "text": text }));
     let file = export(json!({ "format": "csv", "harmlessFormulas": true })).await.ok();
     let text = String::from_utf8(file.body).unwrap();
     assert_eq!(text, "\"id\",\"g\",\"d\"\r\n1,2,\"2024-12-31\"\r\n2,,\r\n");

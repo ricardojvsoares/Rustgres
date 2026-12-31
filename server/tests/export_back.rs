@@ -241,6 +241,50 @@ async fn every_type_is_read_back() {
                     client.batch_execute("truncate target").await.unwrap();
                 }
             }
+            if !more {
+                // As the grid copies them: only the statements, for a session with other settings.
+                let choices = json!({ "format": "insert", "table": table, "clipboard": true });
+                let copy = export(&app, "table", &read, choices).await;
+                let copy: Value = serde_json::from_slice(&copy).unwrap();
+                let copy = copy["text"].as_str().unwrap();
+                assert!(copy.starts_with("INSERT INTO ") && copy.ends_with(");\n"));
+                let other = "set datestyle = 'SQL, DMY'; set intervalstyle = 'sql_standard';
+                             set timezone = 'Asia/Kathmandu'; set bytea_output = 'escape';
+                             set search_path = pg_catalog; begin";
+                run(&app, &id, "script", other).await.ok();
+                run(&app, &id, "script", copy).await.ok();
+                run(&app, &id, "script", "commit").await.ok();
+                same(&client, "source", "target", "a copy").await;
+                client.batch_execute("truncate target").await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_script_of_some_columns_leaves_the_others_to_the_table() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table source(id int primary key, note text, state text default 'new',
+                          twice int generated always as (id * 2) stored);
+                      insert into source select g, 'it''s ' || g, 'old' from generate_series(1, 700) g;
+                      create table target(like source including all);
+                      create view expected as select id, note, 'new' as state, twice from source
+                          where id between 551 and 650";
+        client.batch_execute(create).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let read = open_table(&app, &id, "public", "source").await;
+        let table = json!({ "schema": "public", "name": "target" });
+        // The row with the version is the last column, and the generated one is named but not written.
+        let part = json!({ "first": 550, "rows": 100, "columns": [3, 1, 0] });
+        for format in ["insert", "copy"] {
+            let choices = json!({ "format": format, "table": table, "part": part });
+            let script = export(&app, "table", &read, choices).await;
+            let how = "-v ON_ERROR_STOP=1 -f {}";
+            assert_eq!(psql(&db, &script, how).await, (0, String::new()), "{format}");
+            same(&client, "expected", "target", format).await;
+            client.batch_execute("truncate target").await.unwrap();
         }
     })
     .await;

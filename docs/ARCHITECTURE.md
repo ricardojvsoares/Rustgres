@@ -79,7 +79,8 @@ a time. A plain query becomes a scrollable server cursor inside a transaction,
 so only the rows on screen are worked out. Going back works them out again,
 unless the plan shows a volatile function, whose rows are kept. Everything else
 runs directly. A query that may change data runs in full. Rows travel as NDJSON,
-defined in `pg/event.rs`, and long values are shortened until someone opens them.
+defined in `pg/event.rs`, and long values are shortened until someone opens or
+copies them.
 
 **Transactions.** `Session` tracks whether one is open, failed or absent. Work
 that starts a transaction of its own must always end it, also when the browser
@@ -101,6 +102,10 @@ third request asks how the export ended. It is answered at once, also while the
 export goes on: a browser opens only six connections to a server that speaks
 HTTP/1.1, and each download has one already. Rows that only the browser holds are
 sent to the server and come back as a file.
+
+An export of the selection is the same with a `Part`: the first row, how many rows,
+and the columns in the order of the file. The server moves the cursor there, so the
+browser needs none of the rows. When Postgres has fewer of them, the export fails.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -151,6 +156,9 @@ what Postgres said, as received.
   ended, because the browser cannot tell a part of a file from the whole.
   `incomplete` says what a result lacks. A result has all of its rows only when that
   is known; any other state is told to the user, also one that is new.
+- `Selection.selected` counts the selected rows as the result does, without the new
+  rows above them. These numbers mean nothing for rows that were read again, so a
+  selection is never used for others than those on the screen.
 - `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
   has pressed a key or clicked meanwhile. Nothing else may open it.
   `lib/export-notes.ts` says beforehand what the server would refuse, but only the
@@ -165,6 +173,22 @@ it through `GridTools`, which the result holds while its grid is on screen.
 the workspace is open, or with the first result when that comes earlier. Until
 then, buttons that need the grid are disabled (`gridIsHere`). The file is fetched
 before it is imported, because some browsers do not try a failed import again.
+
+**Copying.** `grid/copy.ts` takes the selected cells as they are at that moment, has
+the server read long values in full (`Session::cells`), and writes tab-separated
+text itself. CSV, JSON and `INSERT` come from the code that writes files. For an
+`INSERT` the server gets the columns as they came with the rows, because they tell
+what another session could misread. It has not seen staged values, so
+`grid/dates.ts` checks the dates among them. A copy has everything or fails. So the
+server sends its text as JSON: behind some proxies, an answer that breaks off looks
+like a whole one, but a part of JSON is no JSON.
+`grid/clipboard.ts` asks for the clipboard at once, before the text is there,
+because browsers forget a key press after a few seconds. The newest copy wins,
+even when an older one ends later. A copy that waits is soon shown as loading. Stop
+ends it in the browser, so that the result stays open, and `Esc` does so even
+before it is shown. Rows on their way are different: stopping them closes their
+result, so nothing does that before the page shows that it loads.
+`app.remark` holds what is worth knowing about a copy that went well.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after

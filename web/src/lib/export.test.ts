@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Cell, End } from "./api";
 import { app, ask } from "./app.svelte";
 import { exportResult, incomplete, openExportPanel, prepare } from "./export";
-import { Result } from "./result.svelte";
+import { Result, type GridTools } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null }, ask: vi.fn(async () => true) }));
@@ -356,4 +356,100 @@ test("rows of a query that ended early are never taken for all of them", async (
   await exportResult(tab, "csv");
   expect(ask).toHaveBeenCalledTimes(2);
   expect(log).toEqual(["POST /api/export", "save blob:1"]);
+});
+
+const WHOLE = "POST /api/export";
+
+test("the server gets the numbers of a selection, and its file has a name of its own", async () => {
+  const { tab, result } = open();
+  const table = { schema: "public", name: "query1" };
+  const part = { first: 1, rows: 30_000, added: 2, columns: [2, 0] };
+  answers[END] = [say({ rows: 1, error: "gone" })];
+  const save = await prepare(tab, result, { format: "insert", table }, { part });
+  // What only the page knows does not go there: the server refuses what it does not know.
+  expect(bodies[PREPARE]).toEqual({ format: "insert", table, name: "query1-selection", part: { first: 1, rows: 30_000, columns: [2, 0] } });
+  await finish(save());
+  expect(app.fileNotice).toContain("query1-selection.sql is incomplete");
+});
+
+/** Three rows and three columns that only the browser holds, and one column that the grid does not show. */
+function closed(rows: Cell[][] = [["1", "a", "x", "v"], ["2", "b", "y", "v"], ["3", "c", "z", "v"]]) {
+  const { tab, result } = open(rows, "more");
+  const columns = ["id", "t", "u"].map((name) => ({ name, typeName: "text" }));
+  Object.assign(result, { columns, expired: true });
+  answers[WHOLE] = [() => new Response("file")];
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:1", revokeObjectURL() {} });
+  return { tab, result, columns };
+}
+
+test("the selected cells of a closed result come from the browser when all are here", async () => {
+  const { tab, result, columns } = closed();
+  const part = { first: 1, rows: 2, added: 0, columns: [2, 0] };
+  expect(incomplete(result, part)).toBeNull();
+  await (await prepare(tab, result, { format: "csv" }, { part }))();
+  const chosen = { columns: [columns[2], columns[0]], rows: [["y", "2"], ["z", "3"]] };
+  expect(bodies[WHOLE]).toEqual({ format: "csv", name: "query1-selection", ...chosen });
+  expect(log).toEqual([WHOLE, "save blob:1"]);
+});
+
+test("nothing has to be decided when the server closed a result that is here in full", async () => {
+  const { tab, result } = open(undefined, "all");
+  answers[PREPARE] = [fail(422, "expired", CLOSED)];
+  answers[WHOLE] = [() => new Response("file")];
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:1", revokeObjectURL() {} });
+  await exportResult(tab, "csv");
+  expect(log).toEqual([PREPARE, WHOLE, "save blob:1"]);
+  expect(result.expired).toBe(true);
+  expect(app.exportPanel).toBeNull();
+});
+
+test("a selection of a closed result is refused when one of its rows is not here", async () => {
+  const { tab, result } = closed();
+  result.pages.put(2, [["1001", "a", "x", "v"]]);
+  // The rows between them are missing, although the first and the last one are here.
+  const part = { first: 2, rows: 999, added: 0, columns: [0] };
+  const missing = incomplete(result, part);
+  expect(missing).toMatchObject({ rows: 0, again: false });
+  expect(missing!.text).toBe("This result is closed, and not all of the selected rows are here any more. Choose “All rows” to read them again.");
+  await expect(prepare(tab, result, { format: "csv" }, { part })).rejects.toThrow(missing!.text);
+  expect(log).toEqual([]);
+  expect(incomplete(result, { ...part, first: 1000, rows: 1 })).toBeNull();
+});
+
+test("only long values that are selected count as cut off", () => {
+  const long = { short: "abc", bytes: 9000 };
+  const { result } = closed([["1", long, long, "v"], ["2", "b", long, "v"], ["3", "c", "z", "v"]]);
+  const lacks = (first: number, rows: number, ...columns: number[]) => incomplete(result, { first, rows, added: 0, columns });
+  expect(lacks(0, 3, 0)).toBeNull();
+  expect(lacks(2, 1, 0, 1, 2)).toBeNull();
+  expect(lacks(1, 2, 1)).toBeNull();
+  expect(lacks(0, 3, 1)).toEqual({ text: "1 long value was loaded only in part, and would be cut off in the file.", rows: 3, again: false });
+  expect(lacks(0, 2, 0, 1, 2)).toMatchObject({ rows: 2, text: expect.stringContaining("3 long values were") });
+  // While Postgres has the result, the server reads them whole.
+  result.expired = false;
+  expect(lacks(0, 2, 0, 1, 2)).toBeNull();
+});
+
+test("the panel does not open for a selection that is gone, and says so", async () => {
+  const { tab, result } = open();
+  const gone = "Nothing was exported, because nothing is selected any more. Select the rows again.";
+  // The grid goes with the rows that it showed, while the menu of a cell can still be open.
+  await expect(openExportPanel({ tab, result, selection: true })).rejects.toThrow(gone);
+  result.grid = { selected: () => undefined } as unknown as GridTools;
+  await expect(openExportPanel({ tab, result, selection: true })).rejects.toThrow(gone);
+  expect(app.exportPanel).toBeNull();
+  expect(app.fileNotice).toBeNull();
+  // All rows need no selection.
+  await openExportPanel({ tab, result });
+  expect(app.exportPanel).toEqual({ tab, result });
+});
+
+test("the panel gets the selection as it is at the press", async () => {
+  const { tab, result } = open();
+  let selected = { first: 0, rows: 1, added: 0, columns: [0] };
+  result.grid = { selected: () => selected } as GridTools;
+  const before = selected;
+  whileLoading = () => (selected = { ...selected, first: 1 });
+  await openExportPanel({ tab, result, selection: true });
+  expect(app.exportPanel).toEqual({ tab, result, selection: true, part: before });
 });

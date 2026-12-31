@@ -114,6 +114,9 @@ COMMIT;
 
 ### XLSX
 
+**Postponed by the owner on 2026-12-27.** Nothing of this is built, and the panel
+does not offer it. What follows is kept for later.
+
 One sheet, with the names in a first row that stays in view.
 
 | Value | Cell |
@@ -153,8 +156,17 @@ No such change is safe in every program, so the panel recommends XLSX.
 - **The selection** has the selected columns as they stand on the screen, without
   hidden ones. The server reads its rows from the open result, so rows that were
   never loaded are included, and long values are whole.
-- Staged changes are not in the file, and the panel says how many there are. New
-  rows are left out, and a selection of only new rows is refused.
+- "Export…" starts with all rows, because the grid always has a selection.
+  "Export selection…" in the menu of the cells and in the palette starts with the
+  selection. The file is called `orders-selection.csv`, so that nobody takes a part
+  for the whole.
+- Staged changes are not in the file, and the panel says how many there are. For
+  the selection it counts the selected rows that have some, or says that there can
+  be some when the page no longer has all rows. New rows are left out, and a
+  selection of only new rows is refused.
+- A script of some columns names only these. The panel says that the others get
+  their defaults. Only the selected columns can make it refuse a script.
+- When fewer rows come than were selected, the export fails.
 - Rows that only the browser holds are sent to the server, as today. The panel
   says beforehand when they are not the whole result.
 
@@ -169,6 +181,8 @@ export offers a file with 0 rows.
 - When the result is closed, the panel offers to read the rows again and export
   them all, which is refused for a query that may change data. It also offers the
   loaded rows, with their number, if they start at the first row without a gap.
+- The selection of a closed result is exported when the page has all of its cells.
+  Otherwise it is refused, and never applied to rows that were read again.
 - A failure halfway breaks the connection, as today, so that the browser reports
   a failed download. The message gives the reason, and asks to delete the file if
   the browser kept it. A cut JSON or XLSX file is not valid, and a cut script
@@ -199,7 +213,7 @@ writes one row at a time. A row can now fail.
 
 1. **Text formats,** with the panel, the formula option and the expired result.
 2. **Selection.** Also in the menu of the grid.
-3. **XLSX.** Image size and memory are measured before review.
+3. **XLSX, postponed.** Image size and memory are measured before review.
 
 ## Done when
 

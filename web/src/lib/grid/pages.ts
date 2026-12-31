@@ -28,6 +28,11 @@ export class PageCache {
     return this.pages.get(Math.floor(index / PAGE))?.[index % PAGE];
   }
 
+  /** The numbers of all rows that are here. */
+  *places(): Generator<number> {
+    for (const [page, rows] of this.pages) for (const i of rows.keys()) yield page * PAGE + i;
+  }
+
   put(page: number, rows: Cell[][]) {
     this.pages.delete(page);
     this.pages.set(page, rows);
@@ -45,8 +50,8 @@ export class PageCache {
     this.pump();
   }
 
-  /** Loads the pages that hold these rows and waits for them. */
-  async fetch(first: number, last: number) {
+  /** Loads the pages that hold these rows and waits for them. When it is aborted, it asks for no more pages. */
+  async fetch(first: number, last: number, signal?: AbortSignal) {
     const missing: number[] = [];
     for (let page = Math.floor(first / PAGE); page <= Math.floor(last / PAGE); page++) {
       const rows = this.pages.get(page);
@@ -56,6 +61,7 @@ export class PageCache {
     }
     for (const page of missing) {
       if (!this.pages.has(page)) await (this.loading.get(page) ?? this.start(page));
+      signal?.throwIfAborted();
     }
   }
 

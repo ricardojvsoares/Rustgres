@@ -24,12 +24,20 @@ affects exactly one row, in one transaction. The toolbar gets no new button.
 
 `Ctrl+C` copies tab-separated text. The cell menu and `Ctrl+K` also offer CSV and
 JSON, written by the code that writes exported files. A table tab also offers
-`INSERT` statements, without the columns that Postgres always fills in.
+`INSERT` statements, without the columns that Postgres always fills in. When one of
+them numbers the rows, a message says after the copy that they get new numbers.
 
 - A copy takes what is on screen: staged values, and visible columns in the order
   shown. Exporting a file still writes every column in the table's order.
-- Long values are read in full first. Today a copy of several cells takes only
-  their start. If they cannot be read any more, nothing is copied.
+- Long values are read in full first. If they cannot be read any more, nothing is
+  copied. What the user changes meanwhile does not get into the copy.
+- A copy that still waits gives way to a newer one. It ends with a message when the
+  user leaves the window, because another program may have copied something, and
+  when the tab is closed. `Esc` ends it at any time.
+- In an `INSERT`, a cell of a new row that is still open is `DEFAULT`. When another
+  session could read a value as something else, nothing is copied and the message
+  says why. That includes a date that the user has typed in any other way than
+  Postgres writes it, such as `01/02/2026` or `now`.
 
 | In the grid | In copied text, and what pasting it means |
 |---|---|
@@ -39,7 +47,11 @@ JSON, written by the code that writes exported files. A table tab also offers
 | A tab, line break or quote in the text | The field is in quotes, with inner quotes doubled |
 
 These are the rules of export and import. A single cell is copied without quotes,
-because it mostly goes to other programs.
+because it mostly goes to other programs. A last line that is empty gets one more
+line break, or pasting would take it for the end of the line before.
+
+Rows marked as deleted are copied like the others, because they are on screen. A
+leading `=` is copied as it is: only exported files offer to make it harmless.
 
 The page remembers the cells of its last copy. When the pasted text is that copy,
 it takes the cells and not the text, so a round trip in one window is exact.
