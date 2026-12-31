@@ -50,7 +50,7 @@ A secret is encrypted for the connection, its kind, and the host, port and user 
 - All private keys are opened before anybody is called. Then each server has 10 seconds.
 - The question about a key says which server it is about (`jump` in `sshKey`), and `enterAgain` names `ssh`, `jump1` and `jump2`.
 - If a jump host refuses the channel to the next server, the message is about the jump host. If the next server answers wrongly or not at all, it is about that one.
-- A lost jump host takes everything behind it along, and is named as the reason in every tab. It notices a dead line a little earlier than the servers behind it.
+- A lost jump host takes everything behind it along, and is named as the reason in every tab. A dead line counts as lost after about 60 seconds at the first server, and eight seconds later at each one behind it.
 - Whatever was opened for a way that failed, or that nobody waits for any more, closes at once.
 
 ## Tasks

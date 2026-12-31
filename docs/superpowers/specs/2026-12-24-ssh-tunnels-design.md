@@ -95,9 +95,9 @@ connection.
 **Time limits.** 10 seconds to open a private key, 10 seconds for each SSH
 server, and 10 seconds for Postgres behind it. After 15 seconds of silence
 Rustgres asks for a sign of life. After three without an answer the connection
-counts as lost, about a minute in all. A server can also go on talking and answer
-nothing any more. So it is asked once a minute in any case, and has three minutes
-to answer.
+counts as lost, about a minute in all, and eight seconds more for each jump host
+before it. A server can also go on talking and answer nothing any more. So it is
+asked once a minute in any case, and has three minutes to answer.
 
 **Stopping a statement** needs a second connection to Postgres. The `Canceller`
 in `pg/connect.rs` opens it as a second channel, or directly without a tunnel.

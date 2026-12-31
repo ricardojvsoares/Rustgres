@@ -463,8 +463,10 @@ async fn a_silent_line_is_noticed_where_it_is() {
             let started = Instant::now();
             let told = timeout(Duration::from_secs(100), end_of(stream)).await;
             assert!(told.is_ok(), "nobody noticed");
+            // Four times 15 seconds, and two more each time for every jump host before it.
+            let usual = 60 + 8 * silent as u64;
             let seconds = started.elapsed().as_secs();
-            assert!((40..80).contains(&seconds), "it took {seconds} seconds");
+            assert!((usual - 5..usual + 20).contains(&seconds), "it took {seconds} seconds");
             let before = ["Jump host 1: ", "Jump host 2: ", ""][silent];
             assert_eq!(reason(&tunnel), format!("{before}{}", lines[silent].lost()));
             drop(tunnel);

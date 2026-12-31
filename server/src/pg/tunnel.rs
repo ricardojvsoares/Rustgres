@@ -47,8 +47,10 @@ const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 const GOODBYE: Duration = Duration::from_secs(5);
 /// How long the SSH server may be silent before it is asked for a sign of life.
 const SILENCE: Duration = Duration::from_secs(15);
-/// How much longer a server may be silent than the jump host before it. So a dead line is noticed
-/// where it is, and not by those behind it, which hear nothing any more either.
+/// How much longer that is than for the jump host before it. It counts once for the first question
+/// and once for each sign of life that may be missing, so a server is given up eight seconds after
+/// the one before it. A dead line is then noticed where it is, and not by those behind it, which
+/// hear nothing any more either.
 const SILENCE_BEHIND: Duration = Duration::from_secs(2);
 /// How many signs of life may be missing.
 const MISSING: usize = 3;
