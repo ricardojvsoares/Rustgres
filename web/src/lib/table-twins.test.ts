@@ -5,6 +5,8 @@ import { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 import { Table } from "./table.svelte";
 
+// What a page has, and a review looks for.
+vi.hoisted(() => Object.assign(globalThis, { addEventListener() {} }));
 vi.mock("./app.svelte", () => ({ app: { notice: null }, ask: vi.fn(), report: vi.fn() }));
 
 /** A table and one that inherits from it. All rows were written together, and the first two have the same key. */
@@ -15,7 +17,7 @@ let result: Result;
 let sent: { type: string; xmin?: string; set?: unknown }[];
 
 beforeEach(() => {
-  const tab = { id: "t", connectionId: "c", settled: async () => {} } as Tab;
+  const tab = { id: "t", connectionId: "c", settled: async () => {}, beginWork: () => () => {} } as unknown as Tab;
   table = new Table(() => tab, { schema: "public", name: "t", kind: "table" } as CatalogObject);
   table.meta = { columns: [{ name: "id" }, { name: "a" }, { name: "b" }], primaryKey: ["id"] } as TableMeta;
   result = new Result("", tab);

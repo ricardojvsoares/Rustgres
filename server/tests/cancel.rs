@@ -1119,13 +1119,13 @@ const COUNTED: &str = "create table t(a int, b int); insert into t values (1, 0)
 fn applying(
     session: &Arc<Session>,
     statements: &[&str],
-) -> JoinHandle<Result<(), (usize, FailKind, String)>> {
+) -> JoinHandle<Result<(), (Option<usize>, FailKind, String)>> {
     let session = session.clone();
     let statements: Vec<String> = statements.iter().map(|&s| s.to_owned()).collect();
     tokio::spawn(async move {
         session.apply(&statements).await.map_err(|fail| match fail {
             ApplyFail::Error { index, error } => (index, error.kind, error.message),
-            ApplyFail::Conflict { index } => panic!("a conflict at {index}"),
+            other => panic!("{other:?}"),
         })
     })
 }
@@ -1158,8 +1158,8 @@ async fn changes_that_are_stopped_between_two_statements_are_not_applied() {
             between.let_go();
             stopped.await.unwrap().unwrap();
             let fail = applying.await.unwrap().expect_err("it was applied after the stop");
-            let message = "The changes were cancelled, and nothing was applied.";
-            assert_eq!((fail.1, fail.2.as_str()), (FailKind::Cancelled, message));
+            let told = (None, FailKind::Cancelled, "Stopped. Nothing was applied.".to_owned());
+            assert_eq!(fail, told);
             assert_eq!(applied(&client).await, 0);
             assert_eq!(s.tx(), Tx::Auto);
             run(&s, "update t set b = 0").await.ok();

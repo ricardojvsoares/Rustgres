@@ -472,7 +472,7 @@ async fn edits_are_finished_when_the_browser_leaves() {
         let mut edits = open;
         edits["changes"] = json!([change(0), change(1)]);
         let preview = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok();
-        edits["sql"] = preview.json()["sql"].clone();
+        edits["digest"] = preview.json()["digest"].clone();
         let apply = ("POST /api/tabs/t/edits/apply", edits);
         hang_up(&app, apply, &client, &running("UPDATE")).await;
 

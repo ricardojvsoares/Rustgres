@@ -3,9 +3,10 @@
 use super::{
     catalog::{ColumnMeta, TableMeta},
     ddl::literal,
-    event::PgFail,
+    event::{FailKind, PgFail},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// A quoted name. Always quoting avoids a list of reserved words.
@@ -96,6 +97,18 @@ pub fn edit_sql(meta: &TableMeta, changes: &[Change]) -> Result<Vec<String>, Str
     changes.iter().map(|change| statement(meta, change)).collect()
 }
 
+/// Stands for a list of texts, such as statements, so that they need not be sent back. No two lists
+/// share one.
+pub fn digest(texts: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for text in texts {
+        // Otherwise the end of one could as well be the beginning of the next.
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    }
+    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn statement(meta: &TableMeta, change: &Change) -> Result<String, String> {
     let table = target(meta);
     Ok(match change {
@@ -163,15 +176,29 @@ fn same_row(meta: &TableMeta, key: &[String], version: &str) -> Result<String, S
     Ok(parts.join(" AND "))
 }
 
-/// Why nothing was applied. `index` is the statement at fault.
+/// Why changes were not applied, as far as anybody can know.
 #[derive(Debug)]
 pub enum ApplyFail {
-    /// The row was changed or deleted since it was read.
-    Conflict {
-        index: usize,
-    },
-    Error {
-        index: usize,
-        error: Box<PgFail>,
-    },
+    /// Nothing was applied, because the row was changed or deleted since it was read.
+    Conflict { index: usize },
+    /// Nothing was applied. `index` is there only when that statement is at fault.
+    Error { index: Option<usize>, error: Box<PgFail> },
+    /// The connection was lost during `COMMIT`.
+    Unknown { error: Box<PgFail> },
+}
+
+impl ApplyFail {
+    pub(super) fn error(index: Option<usize>, error: PgFail) -> ApplyFail {
+        match error.kind {
+            FailKind::Cancelled => ApplyFail::stopped(),
+            // A connection breaks for reasons of its own.
+            FailKind::Connection => ApplyFail::Error { index: None, error: Box::new(error) },
+            _ => ApplyFail::Error { index, error: Box::new(error) },
+        }
+    }
+
+    pub(super) fn stopped() -> ApplyFail {
+        let error = PgFail::new(FailKind::Cancelled, "Stopped. Nothing was applied.");
+        ApplyFail::Error { index: None, error: Box::new(error) }
+    }
 }

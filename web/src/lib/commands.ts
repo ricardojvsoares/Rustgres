@@ -4,7 +4,9 @@ import {
 } from "./app.svelte";
 import { catalog } from "./catalog.svelte";
 import { exportResult, openExportPanel } from "./export";
+import { Farewell } from "./farewell";
 import { history } from "./history.svelte";
+import { leaving } from "./leaving.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
 import { saved } from "./saved.svelte";
@@ -26,6 +28,8 @@ const always = () => true;
 const query = () => (tabs.active?.isEditor ? tabs.active : undefined);
 const table = () => (tabs.active?.table?.view === "data" ? tabs.active.table : undefined);
 const grid = () => (tabs.active?.pane === "result" ? tabs.active.shown?.grid : undefined);
+/** What can change rows, if there are any. */
+const changing = () => (table()?.isEmpty ? undefined : editing());
 /** Whether rows are on screen. Exporting them does not need the grid. */
 const rows = () => {
   const tab = tabs.active;
@@ -47,16 +51,26 @@ export function explain(analyze: boolean) {
 
 export async function deleteConnection(connection: Connection | undefined = currentConnection()) {
   if (!connection) return;
-  const running = tabs.list.flatMap(({ connectionId, importing }) => (connectionId === connection.id && importing?.busy ? [importing.into] : []));
+  const theirs = tabs.list.filter((tab) => tab.connectionId === connection.id);
+  const running = theirs.flatMap(({ importing }) => (importing?.busy ? [importing.into] : []));
+  const changed = theirs.flatMap(({ table }) => (table?.applying ? [table.object.name] : []));
+  const farewell = new Farewell(theirs);
   const sure = await ask({
     title: `Delete ${connection.name}?`,
     text: "This deletes the saved connection with its query tabs and history. Saved queries stay, and the database itself is not touched."
-      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : ""),
+      + (running.length ? ` It also stops the import into ${running.join(" and ")}.` : "")
+      + (changed.length ? ` It also stops applying changes to ${changed.join(" and ")}.` : ""),
     confirm: "Delete connection",
   });
   if (!sure) return;
-  await api("DELETE", `/connections/${connection.id}`);
-  tabs.forget(connection.id);
+  await leaving.during(async () => {
+    farewell.watch();
+    await Promise.all(theirs.map((tab) => tab.stopApplying()));
+    await api("DELETE", `/connections/${connection.id}`).catch((e) => {
+      throw farewell.with(e);
+    });
+    tabs.forget(connection.id, farewell);
+  }, connection.id);
   await refreshConnections();
 }
 
@@ -64,10 +78,6 @@ export async function deleteConnection(connection: Connection | undefined = curr
 function importFile() {
   const object = tabs.active?.table && tabs.active.object;
   tabs.openImport(object?.schema ?? (currentConnection()?.defaultSchema || "public"), object);
-}
-
-async function leave() {
-  if (await tabs.leave()) await logOut();
 }
 
 /** These act on the workspace. */
@@ -114,8 +124,8 @@ const WORKSPACE: Command[] = [
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },
-  { id: "delete-row", title: "Delete row", shortcut: "Ctrl+Delete", within: "grid", enabled: () => !!editing(), run: () => editing()!.deleteRows() },
-  { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!editing(), run: () => editing()!.setNull() },
+  { id: "delete-row", title: "Delete row", shortcut: "Ctrl+Delete", within: "grid", enabled: () => !!changing(), run: () => changing()!.deleteRows() },
+  { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!changing(), run: () => changing()!.setNull() },
   { id: "undo", title: "Undo change", shortcut: "Ctrl+Z", within: "grid", enabled: () => !!editing() && !!table()!.count, run: () => editing()!.undo() },
   { id: "review", title: "Review changes", enabled: () => !!editing() && !!table()!.count, run: () => report(table()!.preview()) },
   { id: "sort-up", title: "Sort column ascending", shortcut: "Alt+Up", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(false) },
@@ -138,7 +148,7 @@ const EVERYWHERE: Command[] = [
   { id: "edit-connection", title: "Edit connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => (app.form = currentConnection()!) },
   { id: "delete-connection", title: "Delete connection", enabled: () => !!currentConnection() && app.connectionId !== "env", run: () => report(deleteConnection()) },
   { id: "palette", title: "Search commands", shortcut: "Ctrl+K", enabled: always, run: () => (app.palette = "commands") },
-  { id: "log-out", title: "Log out", enabled: always, run: () => report(leave()) },
+  { id: "log-out", title: "Log out", enabled: always, run: () => report(tabs.leave(logOut)) },
 ];
 
 const COMMANDS: Command[] = [

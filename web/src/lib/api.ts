@@ -63,6 +63,28 @@ export interface ConnectionFields {
 export interface Connection extends Omit<ConnectionFields, "password"> {
   id: string;
   hasPassword: boolean;
+  /** The SSH server that leads to the database. */
+  ssh: SavedSsh | null;
+}
+
+export type SshLogin = "key" | "password";
+
+/** The secrets themselves never leave the server. */
+export interface SavedSsh {
+  host: string;
+  port: number;
+  user: string;
+  login: SshLogin;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
+  hasPassword: boolean;
+  approved: ServerKey | null;
+}
+
+/** The key of an SSH server, as people compare it. */
+export interface ServerKey {
+  kind: string;
+  fingerprint: string;
 }
 
 export class ApiFail extends Error {
@@ -77,9 +99,25 @@ export class ApiFail extends Error {
   }
 }
 
+/** Whether an SSH server has another key than the confirmed one. Only the form of the connection can help then. */
+export const keyChanged = (e: unknown) => e instanceof ApiFail && e.pg?.kind === "sshKey";
+
 /** An answer without the words of Rustgres: it broke off, or something in between answered, such as a proxy. */
 export const wordless = (status: number) =>
   new ApiFail(status, "unknown", "The answer of Rustgres broke off, or something else answered in its place.");
+
+/** Whether the request may have arrived or not. A proxy that refuses it for good, such as one that is too large, does not leave that open. */
+export const isLost = (e: unknown) =>
+  e instanceof ApiFail
+  && (e.code === "offline" || (e.code === "unknown" && (e.status < 400 || e.status >= 500 || [408, 425, 429].includes(e.status))));
+
+/**
+ * Whether a request may have had its effect in spite of this answer. Only what Rustgres itself says can rule
+ * that out, and not when it speaks of a mistake of its own. A request that is too large has not arrived.
+ */
+export const isOpen = (e: unknown) =>
+  e instanceof ApiFail
+  && (e.code === "offline" || (e.code === "unknown" && e.status !== 413) || e.status >= 500 || [408, 425, 429].includes(e.status));
 
 let onLoggedOut = () => {};
 

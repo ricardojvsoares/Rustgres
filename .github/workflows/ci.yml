@@ -81,7 +81,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci && npm run build && npx playwright install --with-deps chromium
         working-directory: web
-      - run: docker compose up -d --wait pg19
+      - run: docker compose up -d --wait pg19 pg19tls ssh
       - run: docker compose run --rm cargo build --locked
       - run: docker compose up -d app
       - run: |

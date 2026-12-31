@@ -537,10 +537,8 @@ async fn nothing_begins_on_a_session_that_has_ended() {
                 // Its transaction, if it had one, ends with it.
                 assert_eq!(out.one("tx")["state"], "auto");
             }
-            let ApplyFail::Error { index: 0, error } = s.apply(&[delete.into()]).await.unwrap_err()
-            else {
-                panic!("no error of the first statement");
-            };
+            let fail = s.apply(&[delete.into()]).await.unwrap_err();
+            let ApplyFail::Error { index: None, error } = fail else { panic!("{fail:?}") };
             let (parts, mut file) = mpsc::channel(4);
             s.export(download, parts).await;
             assert!(file.recv().await.is_none());

@@ -1,4 +1,4 @@
-import { ApiFail } from "../api";
+import { ApiFail, isLost, isOpen } from "../api";
 import type { CatalogObject } from "../catalog.svelte";
 import type { Part } from "./decode";
 
@@ -62,14 +62,6 @@ const DELAYS = [500, 1000, 2000, 4000, 8000];
 
 const has = (e: unknown, code: string): e is ApiFail => e instanceof ApiFail && e.code === code;
 const isLoggedOut = (e: unknown) => has(e, "login_required");
-/** Whether the request may have arrived or not. A proxy that refuses it for good, such as a part that is too large, does not. */
-const isLost = (e: unknown) =>
-  has(e, "offline") || (has(e, "unknown") && (e.status < 400 || e.status >= 500 || [408, 425, 429].includes(e.status)));
-/**
- * Whether the rows may be saved in spite of this answer. Only what Rustgres itself says can rule that out,
- * and not when it speaks of a mistake of its own.
- */
-const isOpen = (e: unknown) => has(e, "offline") || has(e, "unknown") || (e instanceof ApiFail && e.status >= 500);
 const lostPostgres = (e: unknown) => e instanceof ApiFail && e.pg?.kind === "connection";
 
 /**

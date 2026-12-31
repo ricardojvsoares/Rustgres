@@ -266,7 +266,7 @@ async fn a_slow_look_at_a_table_leaves_the_session_of_a_later_request() {
             let mut body = json!({ "connectionId": id, "schema": "public", "table": "t",
                 "changes": insert });
             let preview = app.post("/api/tabs/t/edits/preview", body.clone()).await.ok().json();
-            body["sql"] = preview["sql"].clone();
+            body["digest"] = preview["digest"].clone();
             // The connection for descriptions exists already.
             way.hold();
             let later = async {
