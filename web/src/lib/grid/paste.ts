@@ -30,7 +30,7 @@ interface Place {
 }
 
 function aim({ of, cells, selection, view }: GridState) {
-  return { result: of.result, lead: cells.lead, chosen: { ...selection.range }, focus: view.focusLater() };
+  return { result: of.result, lead: cells.lead, isSame: cells.watch(), chosen: { ...selection.range }, focus: view.focusLater() };
 }
 
 /** Pastes what the clipboard holds. Browsers allow it only right after a click or a key, and not everywhere. */
@@ -50,7 +50,7 @@ export async function pasteClipboard(grid: GridState) {
  * Stages the cells of a text where it was asked for. All of them or nothing. It begins once `before` has ended,
  * which never fails.
  */
-export async function paste(grid: GridState, text: string, before: Promise<void>, { result, lead, chosen, focus }: Aim = aim(grid)) {
+export async function paste(grid: GridState, text: string, before: Promise<void>, { result, lead, isSame, chosen, focus }: Aim = aim(grid)) {
   const { of, cells, selection, editing } = grid;
   const { tab, table } = of;
   if (!table?.editable) {
@@ -59,7 +59,7 @@ export async function paste(grid: GridState, text: string, before: Promise<void>
   }
   const lines = read(text);
   const check = () => {
-    if (cells.lead !== lead || tab.shown !== result || result.grid !== grid.tools) {
+    if (!isSame() || result.grid !== grid.tools) {
       throw new Error("Nothing was pasted, because the rows changed meanwhile.");
     }
     // The text that is typed there is staged by its place, which must not move.

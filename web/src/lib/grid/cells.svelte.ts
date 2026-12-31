@@ -66,16 +66,25 @@ export class Cells {
     return { value, incomplete: false };
   }
 
+  /** Tells at any later time whether all rows are still where they are now. As many new rows can be other ones. */
+  watch(): () => boolean {
+    const { tab, result, table } = this.of;
+    const before = table?.inserts.map(({ id }) => id) ?? [];
+    return () => {
+      const now = table?.inserts ?? [];
+      return this.of.result === result && tab.shown === result && now.length === before.length && now.every(({ id }, i) => id === before[i]);
+    };
+  }
+
   /** Loads some rows. When one of them cannot be had, fails and says what that means. */
   async load(top: number, bottom: number, otherwise: string, signal?: AbortSignal) {
-    const before = this.lead;
+    const { lead } = this;
     const { result } = this.of;
-    if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before, signal);
+    const isSame = this.watch();
+    if (result.canPage && bottom >= lead) await result.pages.fetch(Math.max(0, top - lead), bottom - lead, signal);
     // Meanwhile the rows may have moved, or been loaded again.
-    if (this.lead !== before || this.of.tab.shown !== this.of.result) {
-      throw new Error(`${otherwise}, because the rows changed meanwhile.`);
-    }
-    for (let row = Math.max(top, this.lead); row <= bottom; row++) {
+    if (!isSame()) throw new Error(`${otherwise}, because the rows changed meanwhile.`);
+    for (let row = Math.max(top, lead); row <= bottom; row++) {
       if (!this.has(row)) throw new Error(`${otherwise}, because some of the selected rows could not be loaded.`);
     }
   }

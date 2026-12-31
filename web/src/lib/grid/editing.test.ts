@@ -6,6 +6,7 @@ import { Table } from "../table.svelte";
 import { Cells, type Shown } from "./cells.svelte";
 import { Editing } from "./editing.svelte";
 import { Selection } from "./selection.svelte";
+import { PAGE } from "./pages";
 import { GridState } from "./state.svelte";
 import type { Viewport } from "./viewport.svelte";
 
@@ -73,6 +74,51 @@ for (const [name, act] of [["Delete row", () => editing.deleteRows()], ["Set NUL
     expect(table.count).toBe(0);
   });
 }
+
+/** The grid of a table with two new rows and more stored ones than are here. The others come when the test says so. */
+function paged() {
+  const { result } = of;
+  const row = (i: number) => [String(i), "x", "7"];
+  result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
+  Object.assign(result, { resultId: 1, total: 2 * PAGE });
+  vi.stubGlobal("document", { activeElement: null, body: {} });
+  Object.assign(of.tab, { waitFor: (work: Promise<unknown>) => work });
+  let come!: () => void;
+  const held = new Promise<void>((done) => (come = done));
+  vi.stubGlobal("fetch", async (url: string) => {
+    await held;
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    const lines = [...Array.from({ length: PAGE }, (_, i) => row(offset + i)), { type: "tx", state: "auto" }];
+    return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+  });
+  table.add();
+  table.add();
+  return { grid: new GridState(of, "grid"), come };
+}
+const soon = () => new Promise((resolve) => setTimeout(resolve));
+
+const ACTIONS = [["Delete row", (grid: GridState) => grid.editing.deleteRows()], ["Set NULL", (grid: GridState) => grid.editing.setNull()]] as const;
+test.each(ACTIONS.flatMap(([name, act]) => [
+  // As many new rows as before, but not the same ones.
+  [name, "another new row took the place", act, () => (table.undo(of.result, 0, 0), table.add())],
+  [name, "the last new row is gone", act, () => table.undo(of.result, 1, 0)],
+  [name, "the grid shows another tab", act, () => {
+    const tab = { id: "u" } as Tab;
+    Object.assign(of, { tab, result: (tab.shown = new Result("", tab)) });
+  }],
+] as const))('"%s" that waited for rows changes nothing once %s', async (_, _why, act, meanwhile) => {
+  const { grid, come } = paged();
+  grid.selection.move(1, 1, false);
+  grid.selection.move(PAGE + 5, 1, true);
+  const late = act(grid);
+  await soon();
+  meanwhile();
+  const { changes } = table;
+  come();
+  await expect(late).rejects.toThrow("Nothing was changed, because the rows changed meanwhile.");
+  expect(table.changes).toBe(changes);
+  vi.unstubAllGlobals();
+});
 
 test("a cell is not opened when its value arrives after the rows have moved", async () => {
   const { result, tab } = of;

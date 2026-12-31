@@ -271,6 +271,25 @@ test.each<[string, () => void, string]>([
   expect(table.changes).toBe(changes);
 });
 
+const soon = () => new Promise((next) => setTimeout(next));
+
+test("a paste goes into the new row that was selected, or nowhere", async () => {
+  const arrive = paged(2 * PAGE);
+  result.total = 2 * PAGE;
+  table.add();
+  table.add();
+  select(1, 2, PAGE + 10, 2);
+  const done = grid.paste("x").then(() => "pasted", (e: Error) => e.message);
+  await soon();
+  // As many new rows as before, but not the same ones.
+  table.undo(result, 0, 0);
+  table.add();
+  const { changes } = table;
+  arrive();
+  expect(await done).toBe("Nothing was pasted, because the rows changed meanwhile.");
+  expect(table.changes).toBe(changes);
+});
+
 test("the later paste wins, also when the first one waits for rows", async () => {
   const arrive = paged(PAGE + 5);
   select(PAGE - 1, 1);
@@ -353,8 +372,11 @@ test("the menu pastes where it was opened, wherever the cursor is by then", asyn
 test.each<[string, () => void]>([
   ["a new row was added", () => table.add()],
   ["the rows were read again", () => (tab.shown = new Result("", tab))],
+  ["another new row took the place", () => [table.undo(result, 0, 0), table.add()]],
 ])("the menu pastes nothing once %s", async (_, meanwhile) => {
   const { give } = clipboard();
+  table.add();
+  select(0, 1);
   const done = pasteClipboard(grid).then(() => "pasted", (e: Error) => e.message);
   meanwhile();
   const { changes } = table;
