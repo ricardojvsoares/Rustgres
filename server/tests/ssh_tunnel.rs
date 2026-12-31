@@ -548,9 +548,10 @@ async fn a_tunnel_lost_during_commit() {
 /// Sends rows until something goes wrong, and returns what the user reads.
 async fn send_until_it_fails(import: &rustgres::pg::import::Import) -> String {
     let part = format!("{}\n", "x".repeat(1000)).repeat(1000);
-    import.part(0, format!("a\n{part}").as_bytes()).await.unwrap();
-    for number in 1.. {
-        match import.part(number, part.as_bytes()).await {
+    for number in 0.. {
+        // On a busy computer the line can be lost before the first part is through.
+        let header = if number == 0 { "a\n" } else { "" };
+        match import.part(number, format!("{header}{part}").as_bytes()).await {
             Ok(_) => {}
             Err(ImportFail::Pg(fail)) => return fail.message,
             Err(other) => panic!("{other:?}"),
