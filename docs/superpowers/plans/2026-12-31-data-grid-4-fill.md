@@ -43,10 +43,11 @@
 | The result is closed, and such a value is among them | Nothing happens | | Nothing happens |
 | Only one row is selected | The message says what to select. The menu entry is disabled | One cell or more | |
 | The value that the database has | No change is staged. A long value cannot be compared, so it is one | As before it | |
-| Something else is staged while long values are read | Nothing happens, or the copies would differ from what is on screen | | Nothing happens |
-| New rows, another result, an open editor or a review meanwhile | Nothing happens, as for a paste | As before it | As before it |
+| The user goes on while it waits | See the table in the plan of step 3, under "What happens while an action waits" | The same | The same |
 
-**A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It does not when the user went on elsewhere, or when the rows moved: then it would stand in another cell.
+**A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It does not when the user went on elsewhere, or when the rows moved: then it would stand in another cell. Nor when the user has written to that cell since, because `Enter` would undo that.
+
+**One after the other.** Pasting, filling, setting, duplicating and deleting wait for the action before them. So each finds what the one before it left, and the last one wins.
 
 "Set NULL" used to do nothing at all when one of the columns was filled by Postgres. Now it leaves that column out, as the design says.
 
@@ -70,7 +71,7 @@ The status that a screen reader hears belongs to all actions now. It says "6 cel
 
 ## Task 3: set all
 
-- [ ] Unit tests, then the code. The editor in the browser: `Ctrl+Enter`, `Enter`, Tab, Esc, losing the focus, untouched and NULL. Commit.
+- [x] Unit tests, then the code. The editor in the browser: `Ctrl+Enter`, `Enter`, Tab, Esc, losing the focus, untouched and NULL. Commit.
 
 ## Task 4: duplicate rows
 
