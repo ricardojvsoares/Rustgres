@@ -163,7 +163,7 @@ test("the menu acts on the selection, and gives the focus back", async ({ worksp
   await cell(page, "20").click({ button: "right" });
   expect(await texts(page)).toEqual(["2", "20", "3", "30"]);
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Export selection…", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
   await menuItem(page, "Copy cells").click();
   await expect.poll(() => copied(page)).toBe("2\t20\n3\t30");
   await expect(grid(page)).toBeFocused();
@@ -500,7 +500,7 @@ test("rows are deleted and set to NULL together, new ones as well", async ({ wor
   await expect(grid(page)).toBeFocused();
   await cell(page, "NULL").first().click({ button: "right" });
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "Export selection…", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
   await menuItem(page, "Delete row").click();
   await expect(rowHeader(page, "deleted")).toHaveCount(4);
 });

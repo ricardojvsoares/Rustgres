@@ -5,6 +5,17 @@ import { PAGE, PageCache } from "./grid/pages";
 import { newId } from "./ids";
 import type { Tab } from "./tab.svelte";
 
+/** The selected cells of a result, as an export needs them. */
+export interface Selected {
+  /** The first of the selected rows that the result has, counted from 0. */
+  first: number;
+  rows: number;
+  /** How many new rows are selected with them, which the result does not have. */
+  added: number;
+  /** In the order of the screen. */
+  columns: number[];
+}
+
 /** What the grid on screen can do, for buttons and commands outside it. */
 export interface GridTools {
   goToEnd: () => Promise<void>;
@@ -20,6 +31,7 @@ export interface GridTools {
   copyRow: () => void;
   copyAs: (format: CopyFormat) => void;
   focus: () => void;
+  selected: () => Selected | undefined;
   /** Moves so that this row is the first in view. */
   goTo: (row: number) => void;
 }
@@ -117,7 +129,12 @@ export class Result {
     return this.canPage ? this.pages.row(index) : this.rows[index];
   }
 
-  /** Every row the browser holds, in order. */
+  /** The numbers of all rows that the browser holds. */
+  here(): Iterable<number> {
+    return this.canPage ? this.pages.places() : this.rows.keys();
+  }
+
+  /** The rows that the browser holds from the first one on, up to a gap. */
   held(): Cell[][] {
     if (!this.canPage) return this.rows;
     const rows: Cell[][] = [];

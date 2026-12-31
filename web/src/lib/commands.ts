@@ -112,6 +112,10 @@ const WORKSPACE: Command[] = [
     id: "export", title: "Export…", enabled: () => rows() && !tabs.active!.exporting,
     run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown! })),
   },
+  {
+    id: "export-selection", title: "Export selection…", enabled: () => rows() && !tabs.active!.exporting && !!grid()?.selected(),
+    run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown!, selection: true })),
+  },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
   { id: "copy-csv", title: "Copy as CSV", enabled: () => !!grid(), run: () => grid()!.copyAs("csv") },

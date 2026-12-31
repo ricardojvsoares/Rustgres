@@ -4,7 +4,7 @@ import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
 import { leaving } from "./leaving.svelte";
-import type { Result } from "./result.svelte";
+import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 export type Values = Record<string, string | null>;
@@ -213,6 +213,24 @@ export class Table {
     if (!this.staged.size) return undefined;
     const change = this.change(result, row);
     return change && (change.type === "delete" ? "removed" : "changed");
+  }
+
+  /** How many selected rows have changes in the selected columns. Not `sure` when a changed row that is not here could be one of them. */
+  changesIn(result: Result, { first, rows, columns }: Selected): { rows: number; sure: boolean } {
+    if (!this.staged.size) return { rows: 0, sure: true };
+    const names = new Set(columns.map((column) => this.column(column)?.name));
+    const [here, changed] = [new Set<number>(), new Set<number>()];
+    // A table and one that inherits from it can have rows with the same key, which are one change here.
+    const known = new Set<string>();
+    for (const row of result.here()) {
+      const id = this.identity(result, row + this.inserts.length)?.id ?? "";
+      const change = this.staged.get(id);
+      if (change) known.add(id);
+      if (row < first || row >= first + rows) continue;
+      here.add(row);
+      if (change?.type === "delete" || (change && Object.keys(change.set).some((name) => names.has(name)))) changed.add(row);
+    }
+    return { rows: changed.size, sure: known.size === this.staged.size || here.size === rows };
   }
 
   /** Whether the last attempt to apply stopped at this row. */

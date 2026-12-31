@@ -26,9 +26,9 @@ interface How {
 export async function copy(grid: GridState, how: How = {}) {
   const stop = new AbortController();
   const { result } = grid.of;
-  const { left, right } = selected(grid, how);
+  const chosen = grid.selection.places(how.rows).map((column) => result.columns[column]);
   // Postgres computes the values of generated columns again, but not these.
-  const without = how.as === "insert" ? result.columns.slice(left, right + 1).find(({ fill }) => fill === "identity") : undefined;
+  const without = how.as === "insert" ? chosen.find((column) => column?.fill === "identity") : undefined;
   const text = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
@@ -36,14 +36,8 @@ export async function copy(grid: GridState, how: How = {}) {
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
 }
 
-/** The cells that a copy is about. */
-function selected({ of, selection }: GridState, { rows }: How) {
-  const { range } = selection;
-  return rows ? { ...range, left: 0, right: of.result.columns.length - 1 } : range;
-}
-
 async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<string> {
-  const { of, cells } = grid;
+  const { of, cells, selection } = grid;
   const { as, headers } = how;
   const { result, table } = of;
   if (!cells.total) {
@@ -56,8 +50,12 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
     if (!as || as === "insert") throw new Error("There are no rows to copy.");
     return encode(as, result.columns, [], signal);
   }
-  const { top, bottom, left, right } = selected(grid, how);
-  if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
+  const { top, bottom } = selection.range;
+  const chosen = selection.places(how.rows);
+  // A file has only the selected columns.
+  const instead = chosen.length > selection.places().length ? "select all columns of these rows and export the selection" : "export the selection";
+  const tooMuch = (most: string) => new Error(`Copy up to ${most} at a time, or ${instead}.`);
+  if (bottom - top >= MOST_ROWS) throw tooMuch("10,000 rows");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
   await cells.load(top, bottom, "Nothing was copied", signal);
@@ -65,7 +63,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   const { lead } = cells;
   // Postgres takes no value for these from an `INSERT`, or only when it insists.
   const filled = (column: number) => /generated|identity/.test(result.columns[column]!.fill ?? "");
-  const places = range(left, right + 1).filter((column) => as !== "insert" || !filled(column));
+  const places = chosen.filter((column) => as !== "insert" || !filled(column));
   if (!places.length) throw new Error("Nothing was copied, because Postgres itself fills all of the selected columns.");
   const columns = places.map((column) => result.columns[column]!);
   const names = columns.map(({ name }) => (as === "json" ? name : as && as !== "csv" ? "" : undefined));
@@ -75,11 +73,11 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   const shown = range(top, bottom + 1).map((row) => {
     const values = places.map((column) => cells.current(row, column, changes));
     values.forEach((cell, i) => (size += sizeInCopy(cell, names[i])));
-    if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
+    if (size > MOST_BYTES) throw tooMuch("10 MB");
     return values;
   });
   if (as === "insert") checkDates(columns, shown, staged);
-  const rows = await inFull(of, shown, top - lead, places, signal);
+  const rows = await inFull(of, shown, top - lead, places, tooMuch, signal);
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
@@ -120,14 +118,16 @@ function checkDates(columns: Column[], rows: Cell[][], staged: (row: number, col
 }
 
 /** Reads the values that are here only in part. `top` is the first row in the result, and `places` are the columns there. */
-async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, places: number[], signal: AbortSignal): Promise<(string | null)[][]> {
+async function inFull(
+  { tab, result }: Shown, rows: Cell[][], top: number, places: number[], tooMuch: (most: string) => Error, signal: AbortSignal,
+): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   const wanted = rows
     .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [places[column]!] : [])) }))
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
-    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the result.`);
+    if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
     if (!result.canOpenCells) {
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }

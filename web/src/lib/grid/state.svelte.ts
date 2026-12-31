@@ -71,6 +71,7 @@ export class GridState {
     goToEnd: () => this.goToEnd(),
     goTo: (row) => report(this.goTo(row)),
     focus: () => this.view.focus(),
+    selected: () => this.selection.selected(),
     copy: () => report(copy(this)),
     copyRow: () => report(copy(this, { rows: true })),
     copyAs: (as) => report(copy(this, { as })),

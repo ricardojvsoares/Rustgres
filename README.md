@@ -108,7 +108,10 @@ a table can also be copied as `INSERT` statements. Move by page or scroll.
 
 **Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
 with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
-palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the
+palette, "Export CSV" and "Export JSON" do it at once. **Export selection…** in the
+menu of the cells saves only what is selected, also rows that you have not scrolled
+to. A file has what is in the database: changes that you have not applied are not
+in it, and Rustgres counts them before. When Postgres has closed the
 result, it can read the rows again. A script is refused when another Postgres could
 misread its values, and the message says how to change the query. When a download
 breaks off, Rustgres says so, also if your browser kept a part of the file.

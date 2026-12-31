@@ -95,6 +95,10 @@ export goes on: a browser opens only six connections to a server that speaks
 HTTP/1.1, and each download has one already. Rows that only the browser holds are
 sent to the server and come back as a file.
 
+An export of the selection is the same with a `Part`: the first row, how many rows,
+and the columns in the order of the file. The server moves the cursor there, so the
+browser needs none of the rows. When Postgres has fewer of them, the export fails.
+
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
 piece at a time. At the end the table is compared with what the import began with,
@@ -143,6 +147,9 @@ what Postgres said, as received.
   ended, because the browser cannot tell a part of a file from the whole.
   `incomplete` says what a result lacks. A result has all of its rows only when that
   is known; any other state is told to the user, also one that is new.
+- `Selection.selected` counts the selected rows as the result does, without the new
+  rows above them. These numbers mean nothing for rows that were read again, so a
+  selection is never used for others than those on the screen.
 - `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
   has pressed a key or clicked meanwhile. Nothing else may open it.
   `lib/export-notes.ts` says beforehand what the server would refuse, but only the

@@ -1,4 +1,5 @@
 import { report } from "../app.svelte";
+import { openExportPanel } from "../export";
 import { openMenu, type MenuEntry } from "../menu.svelte";
 import { takesRows } from "../table.svelte";
 import { copy } from "./copy";
@@ -22,6 +23,10 @@ export function cellMenu(grid: GridState, at: { x: number; y: number } | Element
     { label: "Copy as CSV", run: () => report(copy(grid, { as: "csv" })) },
     { label: "Copy as JSON", run: () => report(copy(grid, { as: "json" })) },
     ...(table && takesRows(table.object) ? [{ label: "Copy as INSERT", run: () => report(copy(grid, { as: "insert" })) }] : []),
+    {
+      label: "Export selection…", icon: "download", disabled: of.tab.running || of.tab.exporting || !!table?.review,
+      run: () => report(openExportPanel({ tab: of.tab, result, selection: true })),
+    },
     { label: "View value", icon: "open", shortcut: "Space", run: () => report(grid.viewValue()) },
     null,
     { label: "Sort ascending", shortcut: "Alt+Up", run: () => sortBy(of, column, false) },
