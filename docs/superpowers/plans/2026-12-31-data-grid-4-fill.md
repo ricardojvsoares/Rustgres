@@ -79,9 +79,9 @@ The status that a screen reader hears belongs to all actions now. It says "6 cel
 
 ## Task 5: finish
 
-- [ ] End-to-end on 15 and 19: each action is applied, with long values, all line breaks, NULL beside a default, keys that are typed, counted, identities and made of two columns. `Ctrl+D` in and outside of the grid.
-- [ ] Break each check on purpose and see a test fail. New tests ten times.
-- [ ] `README.md`, `ARCHITECTURE.md`, row 1.2 of the roadmap, Settings. All checks, the first page load.
+- [x] End-to-end on 15 and 19: each action is applied, with long values, all line breaks, NULL beside a default, keys that are typed, counted, identities and made of two columns. `Ctrl+D` in and outside of the grid.
+- [x] Break each check on purpose and see a test fail. New tests ten times.
+- [x] `README.md`, `ARCHITECTURE.md`, row 1.2 of the roadmap, Settings. All checks, the first page load.
 - [ ] By hand: `Ctrl+D` in Firefox and Safari.
 
 ## Later

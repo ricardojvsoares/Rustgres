@@ -189,11 +189,17 @@ result, so nothing does that before the page shows that it loads.
 **Changing many cells.** Pasting, filling, "Set NULL", "Set all" and duplicating go
 through `act` in `grid/action.ts`. Each says which lines go where, once the rows it
 needs are loaded and every limit is checked. `act` stages all of it with one
-`Table.write`, or nothing. After each wait it looks again whether the rows are still
-the same. One action follows the other, so the later one wins. `grid/fill.ts` has
-all of them but pasting. What is staged lives in `lib/staging.ts` and is never
+`Table.write`, or nothing. One action follows the other, so the later one wins.
+`grid/fill.ts` has all of them but pasting. What is staged lives in `lib/staging.ts` and is never
 changed in place. Every action goes through `Table.stage`, which copies it once,
 however many cells change.
+
+**While an action waits,** the user goes on. Everything that waits for rows or a
+value ends with its grid, which `Cells.stay()` tells, also when the user came back.
+`Cells.watch()` tells whether the rows are still in their places, and has to be asked
+right before the act, with no wait in between. `Table.noteLater()` collects the cells
+that are written from then on: an action changes nothing when one of its own is among
+them. `grid/waiting.test.ts` has every action against everything that can happen.
 
 **Pasting.** `grid/paste.ts` finds out where the cells of a text go. `fromTsv` in
 `grid/text.ts` reads the text. `grid/clipboard.ts` keeps the cells of our own last
