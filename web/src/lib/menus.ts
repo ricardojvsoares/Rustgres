@@ -1,11 +1,11 @@
 import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject, type TreeRow } from "./catalog.svelte";
-import { copyText } from "./grid/text";
+import { copyText } from "./clipboard";
 import { newId } from "./ids";
 import { openMenu, type MenuEntry } from "./menu.svelte";
 import { runOptions } from "./preferences.svelte";
-import { hasRows } from "./table.svelte";
+import { hasRows, takesRows } from "./table.svelte";
 import { Tab } from "./tab.svelte";
 import { tabs } from "./tabs.svelte";
 
@@ -71,7 +71,7 @@ const short = (kind: string) => kind.replace("foreign ", "").replace("materializ
 function objectMenu(object: CatalogObject): MenuEntry[] {
   const { kind, name, oid } = object;
   const rows = hasRows(object);
-  const plain = kind === "table" || kind === "foreign table";
+  const plain = takesRows(object);
   const subject = { kind, oid };
   const entries: MenuEntry[] = [];
   if (rows) entries.push({ label: "View data", icon: "table", run: () => show(object, "data") });

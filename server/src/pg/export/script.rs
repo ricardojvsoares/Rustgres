@@ -61,7 +61,7 @@ impl Script {
             }
         }
         if places.is_empty() && !columns.is_empty() {
-            let message = "Postgres generates all columns of this table, so a script would have \
+            let message = "Postgres generates all of these columns, so a script would have \
                            nothing to write.";
             return Err(message.into());
         }
@@ -94,17 +94,22 @@ impl Script {
         format!("{stop}BEGIN;\nSET LOCAL client_encoding = 'UTF8';\n{start}").into_bytes()
     }
 
-    pub fn row(&mut self, values: &[Option<&str>]) -> Vec<u8> {
+    /// `lacks` tells which columns have no value, not even NULL.
+    pub fn row(&mut self, values: &[Option<&str>], lacks: impl Fn(usize) -> bool) -> Vec<u8> {
+        let value = |place: usize| values.get(place).copied().flatten();
         let places = self.places.iter();
-        let values = places.map(|(place, kind)| (*kind, values.get(*place).copied().flatten()));
         if self.copy {
-            let values: Vec<Option<&str>> = values.map(|(_, value)| value).collect();
+            let values: Vec<Option<&str>> = places.map(|(place, _)| value(*place)).collect();
             let odd = |text: &&str| text.contains(|c: char| c.is_control() && !c.is_ascii());
             self.utf8 |= values.iter().flatten().any(odd);
             let fields: Vec<String> = values.into_iter().map(field).collect();
             return line(&fields.join("\t")).into_bytes();
         }
-        let values: Vec<String> = values.map(|(kind, value)| constant(kind, value)).collect();
+        let written = |(place, kind): &(usize, Kind)| match lacks(*place) {
+            true => "DEFAULT".into(),
+            false => constant(*kind, value(*place)),
+        };
+        let values: Vec<String> = places.map(written).collect();
         let row = format!("({})", values.join(", "));
         let full = self.rows == MAX_ROWS || self.bytes + row.len() > MAX_BYTES;
         let before = match self.rows {
@@ -158,6 +163,8 @@ fn constant(kind: Kind, value: Option<&str>) -> String {
     match (kind, text) {
         // SQL has no negative zero, only the text of one.
         (Kind::Number, text) if is_number(text) && text != "-0" => text.into(),
+        // Postgres rounds other numbers here, and refuses them as a text, as when a user types them.
+        (Kind::Integer, text) if is_number(text) && !text.contains(['.', 'e', 'E']) => text.into(),
         (Kind::Boolean, "t") => "true".into(),
         (Kind::Boolean, "f") => "false".into(),
         // Editors change line breaks, also that of Rustgres, and terminals act on such characters.

@@ -37,7 +37,8 @@ pub struct Sort {
     pub descending: bool,
 }
 
-/// The query behind a table tab. When `editable`, a last column holds each row's `xmin`.
+/// The query behind a table tab. When `editable`, a last column holds each row's version: its `xmin`, and
+/// where the row is when tables that inherit from this one could have others with the same key.
 pub fn select_sql(
     meta: &TableMeta,
     editable: bool,
@@ -45,8 +46,11 @@ pub fn select_sql(
     sort: Option<&Sort>,
 ) -> Result<String, String> {
     let mut columns: Vec<String> = meta.columns.iter().map(|c| quote(&c.name)).collect();
+    let twins = !meta.heirs.is_empty();
     if editable {
-        columns.push("xmin::text".into());
+        // A table that inherits has no key of its own, so even the table and the key are not enough.
+        let place = if twins { " || ' ' || tableoid || ' ' || ctid" } else { "" };
+        columns.push(format!("xmin::text{place}"));
     }
     let mut sql = format!("SELECT {} FROM {}", columns.join(", "), target(meta));
     if let Some(filter) = filter.filter(|text| !text.trim().is_empty()) {
@@ -60,13 +64,17 @@ pub fn select_sql(
     }
     let key = meta.primary_key.iter().filter(|name| sort.is_none_or(|s| s.column != **name));
     order.extend(key.map(|name| quote(name)));
+    if twins && !meta.primary_key.is_empty() {
+        order.push("tableoid".into());
+    }
     if !order.is_empty() {
         sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
     }
     Ok(sql)
 }
 
-/// One staged change. `key` holds the original primary key, in key order.
+/// One staged change. `key` holds the original primary key, in key order, and `xmin` the row's version as
+/// it was read: see `select_sql`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Change {
@@ -130,14 +138,29 @@ fn assignments(
 }
 
 /// Matches the row only while it is unchanged since it was read.
-fn same_row(meta: &TableMeta, key: &[String], xmin: &str) -> Result<String, String> {
+fn same_row(meta: &TableMeta, key: &[String], version: &str) -> Result<String, String> {
     if key.is_empty() || key.len() != meta.primary_key.len() {
         return Err("The table's primary key has changed. Reload the table.".into());
     }
     let parts = meta.primary_key.iter().zip(key);
-    let parts: Vec<String> =
+    let mut parts: Vec<String> =
         parts.map(|(name, value)| format!("{} = {}", quote(name), literal(value))).collect();
-    Ok(format!("{} AND xmin = {}", parts.join(" AND "), literal(xmin)))
+    let mut version = version.splitn(3, ' ');
+    let xmin = version.next().unwrap_or_default();
+    if let (Some(table), Some(ctid)) = (version.next(), version.next()) {
+        let name = table.parse().ok().and_then(|oid| meta.heirs.get(&oid));
+        let table = name.map_or_else(
+            || literal(table),
+            |(schema, name)| {
+                format!("{}::regclass", literal(&format!("{}.{}", quote(schema), quote(name))))
+            },
+        );
+        parts.push(format!("tableoid = {table} AND ctid = {}", literal(ctid)));
+    } else if !meta.heirs.is_empty() {
+        return Err("Other tables inherit from this one now. Reload the table.".into());
+    }
+    parts.push(format!("xmin = {}", literal(xmin)));
+    Ok(parts.join(" AND "))
 }
 
 /// Why nothing was applied. `index` is the statement at fault.

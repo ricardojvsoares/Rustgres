@@ -372,7 +372,7 @@
         {/if}
         {#if screen.target && !screen.reason}
           {#if !csv.header && screen.type === "csv"}
-            <p>The file has no names. <button class="small" onclick={() => screen.sendInOrder()}>Match the columns in order</button></p>
+            <p>The file has no names. <button class="small" disabled={!screen.isCurrent} onclick={() => screen.sendInOrder()}>Match the columns in order</button></p>
           {/if}
           {@render leftOver()}
           {#if screen.unchecked}<p class="muted">{screen.unchecked}</p>{/if}

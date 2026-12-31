@@ -163,7 +163,7 @@ test("the menu acts on the selection, and gives the focus back", async ({ worksp
   await cell(page, "20").click({ button: "right" });
   expect(await texts(page)).toEqual(["2", "20", "3", "30"]);
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Export selection…", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
   await menuItem(page, "Copy cells").click();
   await expect.poll(() => copied(page)).toBe("2\t20\n3\t30");
   await expect(grid(page)).toBeFocused();
@@ -358,21 +358,6 @@ test("rows that were never on screen are copied too, up to a limit", async ({ wo
   await expect.poll(async () => (await copied(page)) === all).toBe(true);
 });
 
-test("a copy of several long values says that it has only their start", async ({ workspace: page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  // The first ones arrive in full.
-  await run(page, "select g as n, repeat('é', 6000) as long from generate_series(1, 200) g");
-  await cell(page, "1").click();
-  await page.keyboard.press("Control+End");
-  await expect(cell(page, "200")).toBeVisible();
-  await page.keyboard.press("Control+c");
-  await expect.poll(async () => (await copied(page)) === "é".repeat(6000)).toBe(true);
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await page.keyboard.press("Shift+ArrowUp");
-  await page.keyboard.press("Control+c");
-  await expect(page.getByRole("alert")).toContainText("Long values were copied only in part");
-});
-
 test("a copy that waits for its rows ends with the result", async ({ workspace: page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await run(page, MANY);
@@ -515,7 +500,7 @@ test("rows are deleted and set to NULL together, new ones as well", async ({ wor
   await expect(grid(page)).toBeFocused();
   await cell(page, "NULL").first().click({ button: "right" });
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "Export selection…", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
   await menuItem(page, "Delete row").click();
   await expect(rowHeader(page, "deleted")).toHaveCount(4);
 });

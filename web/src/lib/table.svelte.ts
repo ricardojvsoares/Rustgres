@@ -2,7 +2,7 @@ import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
 import { ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
-import type { Result } from "./result.svelte";
+import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 export type Values = Record<string, string | null>;
@@ -12,11 +12,21 @@ type Change =
   | { type: "delete"; key: string[]; xmin: string }
   | { type: "insert"; values: Values };
 
+interface Changes {
+  readonly inserts: { id: string; values: Values }[];
+  readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
+}
+
+/** Which rows are shown, and in which order. */
+type View = Partial<Pick<Table, "filter" | "sort">>;
+
 export type RowState = "added" | "changed" | "removed" | undefined;
 
 /** Kinds of objects that have rows. */
 const ROWS = ["table", "foreign table", "view", "materialized view"];
 export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
+/** Whether an `INSERT` can name it. */
+export const takesRows = (object: CatalogObject) => object.kind === "table" || object.kind === "foreign table";
 
 /** The rows of one table, with changes that are not yet written. */
 export class Table {
@@ -30,10 +40,14 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** What the last reload asked for that still waits, with the changes of those before it. */
+  private wanted = $state.raw<View>();
+  /** The column that these rows should have been sorted by, but that the table no longer has. */
+  lostSort = $state<string>();
 
   /** New rows, shown before the others. */
   inserts = $state.raw<{ id: string; values: Values }[]>([]);
-  /** Updates and deletes by primary key. */
+  /** Updates and deletes by row: see `identity`. */
   private staged = $state.raw<ReadonlyMap<string, Exclude<Change, { type: "insert" }>>>(new Map());
 
   /** The statements under review. */
@@ -57,9 +71,13 @@ export class Table {
     return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
   }
 
-  async load() {
+  async load(view: View = {}) {
+    // The filter and the sort on screen are always those of the rows.
+    this.tab().mustBeFree();
+    Object.assign(this, view);
     this.discard();
     this.outdated = undefined;
+    this.lostSort = undefined;
     await this.tab().browse({
       schema: this.object.schema,
       table: this.object.name,
@@ -68,13 +86,42 @@ export class Table {
     });
   }
 
+  /** Takes over what the server says about the table before its rows. It does not sort by a column that is gone. */
+  describe({ editable, reason, meta }: Pick<Table, "editable" | "reason"> & { meta: TableMeta }) {
+    Object.assign(this, { editable, reason, meta });
+    const { sort } = this;
+    if (!sort || meta.columns.some(({ name }) => name === sort.column)) return;
+    this.lostSort = sort.column;
+    this.sort = null;
+  }
+
   /** Loads again, after asking about changes that would be lost. */
-  async reload(change: { filter?: string; sort?: Table["sort"] } = {}) {
-    if (!(await this.mayDiscard("Loading the rows again"))) return;
-    // A slow load must not keep the user from changing the filter.
-    await this.tab().cancel();
-    Object.assign(this, change);
-    await this.load();
+  async reload(view: View = {}) {
+    if (await this.mayDiscard("Loading the rows again")) await this.replace(view);
+  }
+
+  /** Whether a reload waits until something else has stopped. */
+  get waits() {
+    return !!this.wanted;
+  }
+
+  /** A reload that waits loads nothing any more. */
+  stopWaiting() {
+    this.wanted = undefined;
+  }
+
+  /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
+  private async replace(view: View = {}) {
+    const mine = (this.wanted = { ...this.wanted, ...view });
+    try {
+      // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
+      do await this.tab().end();
+      while (mine === this.wanted && this.tab().running);
+      if (mine !== this.wanted) return;
+    } finally {
+      if (mine === this.wanted) this.wanted = undefined;
+    }
+    await this.load(mine);
   }
 
   async mayDiscard(action: string): Promise<boolean> {
@@ -95,7 +142,8 @@ export class Table {
 
   /** Sorts by a column: ascending, then descending, then not at all. */
   nextSort(column: string) {
-    const now = this.sort?.column === column ? this.sort : null;
+    const { sort: before } = { sort: this.sort, ...this.wanted };
+    const now = before?.column === column ? before : null;
     const sort = !now ? { column, descending: false } : now.descending ? null : { column, descending: true };
     return this.reload({ sort });
   }
@@ -104,13 +152,17 @@ export class Table {
     return this.meta?.columns[index];
   }
 
-  /** The row's primary key and version, or `null` while it is not loaded. */
+  /**
+   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart,
+   * because those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   */
   private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
     const cells = result.row(row - this.inserts.length);
     if (!cells || !this.meta) return null;
     const { columns, primaryKey } = this.meta;
     const key = primaryKey.map((name) => cells[columns.findIndex((c) => c.name === name)] as string);
-    return { id: JSON.stringify(key), key, xmin: cells[columns.length] as string };
+    const xmin = cells[columns.length] as string;
+    return { id: JSON.stringify([...key, xmin]), key, xmin };
   }
 
   private change(result: Result, row: number) {
@@ -125,19 +177,42 @@ export class Table {
     return change && (change.type === "delete" ? "removed" : "changed");
   }
 
+  /** How many selected rows have changes in the selected columns. Not `sure` when a changed row that is not here could be one of them. */
+  changesIn(result: Result, { first, rows, columns }: Selected): { rows: number; sure: boolean } {
+    if (!this.staged.size) return { rows: 0, sure: true };
+    const names = new Set(columns.map((column) => this.column(column)?.name));
+    const [here, changed] = [new Set<number>(), new Set<number>()];
+    // A table and one that inherits from it can have rows with the same key, which are one change here.
+    const known = new Set<string>();
+    for (const row of result.here()) {
+      const id = this.identity(result, row + this.inserts.length)?.id ?? "";
+      const change = this.staged.get(id);
+      if (change) known.add(id);
+      if (row < first || row >= first + rows) continue;
+      here.add(row);
+      if (change?.type === "delete" || (change && Object.keys(change.set).some((name) => names.has(name)))) changed.add(row);
+    }
+    return { rows: changed.size, sure: known.size === this.staged.size || here.size === rows };
+  }
+
   /** Whether the last attempt to apply stopped at this row. */
   isFailed(result: Result, row: number): boolean {
     if (!this.failed) return false;
     return this.failed.id === (this.inserts[row]?.id ?? this.identity(result, row)?.id);
   }
 
-  /** The staged value of a cell. `undefined` means that it has none. */
-  value(result: Result, row: number, column: number): string | null | undefined {
+  /** What is staged now. Later changes do not get into it. */
+  get changes(): Changes {
+    return { inserts: this.inserts, staged: this.staged };
+  }
+
+  /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
+  value(result: Result, row: number, column: number, { inserts, staged }: Changes = this.changes): string | null | undefined {
     const name = this.column(column)?.name;
     if (name === undefined) return undefined;
-    if (row < this.inserts.length) return this.inserts[row]!.values[name];
-    if (!this.staged.size) return undefined;
-    const change = this.change(result, row);
+    if (row < inserts.length) return inserts[row]!.values[name];
+    if (!staged.size) return undefined;
+    const change = staged.get(this.identity(result, row)?.id ?? "");
     return change?.type === "update" ? change.set[name] : undefined;
   }
 
@@ -250,6 +325,7 @@ export class Table {
     this.applying = true;
     const list = this.list();
     try {
+      await this.tab().settled();
       await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), sql: this.review });
     } catch (e) {
       const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;
@@ -259,6 +335,9 @@ export class Table {
     } finally {
       this.applying = false;
     }
-    await this.load();
+    // They are saved, also when no rows are loaded after that. Applied again, new rows would be there twice.
+    this.discard();
+    // A reload that waits has the last word, and what else goes on, such as an export, need not end.
+    await (this.tab().running ? this.replace() : this.load());
   }
 }

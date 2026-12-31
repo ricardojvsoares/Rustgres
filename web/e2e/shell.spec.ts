@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
+import { sleeping } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
@@ -8,7 +9,7 @@ const toolbar = (page: Page) => page.getByRole("toolbar", { name: "Query" });
 const saved = (page: Page, name: string) =>
   page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith(`/settings/${name}`) && r.ok());
 
-test("the toolbar runs, runs everything and stops", async ({ workspace: page }) => {
+test("the toolbar runs, runs everything and stops", async ({ workspace: page, backend }) => {
   await editor(page).fill("select 'one';\nselect 'two';");
   await toolbar(page).getByRole("button", { name: "Run", exact: true }).click();
   await expect(page.getByRole("gridcell", { name: "two" })).toBeVisible();
@@ -21,6 +22,7 @@ test("the toolbar runs, runs everything and stops", async ({ workspace: page }) 
   await editor(page).fill("select pg_sleep(30)");
   await toolbar(page).getByRole("button", { name: "Run", exact: true }).click();
   await expect(status(page)).toContainText("Running");
+  await sleeping(backend);
   await stop.click();
   await expect(status(page)).toContainText("Cancelled");
   await expect(page.getByRole("alert")).toContainText("The statement was cancelled.");

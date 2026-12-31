@@ -1,7 +1,7 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
   import { closing } from "../lib/dialog";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
   import { layOutJson } from "../lib/json";
   import Icon from "./Icon.svelte";
 

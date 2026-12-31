@@ -1,6 +1,6 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
   import { openMenu } from "../lib/menu.svelte";
   import { saved, type SavedQuery } from "../lib/saved.svelte";
   import Empty from "./Empty.svelte";

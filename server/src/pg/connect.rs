@@ -12,21 +12,27 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use std::{
+    future::{pending, ready},
+    io::ErrorKind,
+    net::SocketAddr,
+    path::Path,
+    pin::Pin,
     str::FromStr,
     sync::{Arc, Mutex, PoisonError, Weak},
     task::Context,
     time::Duration,
 };
 use tokio::{
-    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
-    sync::mpsc,
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
+    net::{TcpStream, lookup_host},
+    sync::{mpsc, watch},
 };
 use tokio_postgres::{
-    AsyncMessage, CancelToken, Client, Connection, config::Host, tls::MakeTlsConnect,
+    AsyncMessage, CancelToken, Client, Connection, Socket, config::Host, tls::MakeTlsConnect,
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notices beyond this many unread ones are dropped, so a noisy loop cannot use up memory.
 const NOTICE_LIMIT: usize = 1000;
 /// Enough for a TLS handshake. More would only wait a moment.
@@ -56,6 +62,28 @@ pub struct Connected {
     pub lost: Arc<Mutex<Option<PgFail>>>,
     /// How the session writes dates and intervals now.
     pub styles: Arc<Mutex<Styles>>,
+    pub line: Line,
+}
+
+/// Closes a connection at once, whatever it is doing, and tells when it has closed.
+#[derive(Clone)]
+pub struct Line {
+    close: mpsc::UnboundedSender<PgFail>,
+    /// Its sender lives as long as the connection.
+    open: watch::Receiver<()>,
+}
+
+impl Line {
+    /// Postgres rolls back an open transaction. Whoever waits for an answer gets `reason`.
+    pub async fn close(&self, reason: PgFail) {
+        let _ = self.close.send(reason);
+        self.closed().await;
+    }
+
+    pub async fn closed(&self) {
+        let mut open = self.open.clone();
+        while open.changed().await.is_ok() {}
+    }
 }
 
 /// The only way to stop what a connection is running. It knows how the server is reached.
@@ -64,56 +92,145 @@ pub struct Canceller {
     tls: MakeRustlsConnect,
     host: String,
     port: u16,
-    /// The tunnel that the connection uses. It must not stay open for this.
-    tunnel: Option<Weak<Tunnel>>,
+    way: Way,
 }
+
+/// How the connection reached the server. A request to stop has to go to the same one, so names
+/// are not looked up again.
+enum Way {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Socket(std::path::PathBuf),
+    /// It must not stay open for this.
+    Tunnel(Weak<Tunnel>),
+}
+
+/// A request to stop that was sent. It ends without an error when the server has closed the
+/// connection, and with one when nobody will tell any more what became of the request.
+pub type Sent = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 impl Canceller {
-    /// Asks Postgres to stop the running statement. That may come too late, and Postgres does not
-    /// say whether it did. Fails when the server does not answer in time, because the caller may
-    /// hold a tab meanwhile.
+    /// Asks Postgres to stop the running statement, and waits until it has passed that on. That may
+    /// come too late, and Postgres does not say whether it did. Fails when the server does not
+    /// answer in time, because the caller may hold a tab meanwhile.
     ///
-    /// The request can also stop whatever the connection runs next. Through a tunnel, Postgres has
-    /// acted on it when this returns, so that can only happen to a caller that does not wait for
-    /// the end, or that lets something else run meanwhile. Without a tunnel it may still be on its
-    /// way: the library drops the connection as soon as it has written to it, and keeps to itself
-    /// which address it was.
+    /// The request can also stop whatever the connection runs next, but not after this has returned
+    /// without an error: Postgres closes the connection of a request after it has sent the signal
+    /// to the process that works for ours. A signal that finds it between two statements is
+    /// forgotten before it reads the next one. PgBouncer in session mode passes the request on and
+    /// closes ours after Postgres has closed its own, so nothing comes later there either. Something
+    /// between that closes ours earlier than that looks the same from here, and then the request can
+    /// still stop what comes next.
+    ///
+    /// After an error, or when the caller does not wait, a request that was sent can still arrive.
+    /// `Requests` keeps the statements of a session back for that long.
     pub async fn cancel(&self) -> Result<(), PgFail> {
-        let address = address(&self.host, self.port);
-        let Some(tunnel) = &self.tunnel else {
-            return in_time(&address, self.token.cancel_query(self.tls.clone())).await;
-        };
-        // Without its tunnel the connection has ended, and what it was running too.
-        let Some(tunnel) = tunnel.upgrade() else { return Ok(()) };
         let work = async {
-            let stream = tunnel.stream(&self.host, self.port).await?;
-            Ok::<_, PgFail>(self.ask(stream).await?)
+            // When the connection breaks off, waiting for longer would not tell more.
+            let _ = self.send().await?.await;
+            Ok::<_, PgFail>(())
         };
-        in_time(&address, work).await.map_err(|fail| tunnel.explain(fail))
+        in_time(&self.address(), work).await
     }
 
-    /// Sends the request, and waits until Postgres closes the connection. It does that after it has
-    /// passed the request on.
-    async fn ask(&self, stream: TunnelStream) -> Result<(), tokio_postgres::Error> {
+    /// Sends the request. The caller limits the time. Nothing was sent when this fails, or when it
+    /// is dropped.
+    pub(super) async fn send(&self) -> Result<Sent, PgFail> {
+        let cannot = |e: io::Error| cannot_connect(&e);
+        match &self.way {
+            Way::Tcp(address) => {
+                let stream = TcpStream::connect(address).await.map_err(cannot)?;
+                // It only makes the request faster.
+                let _ = stream.set_nodelay(true);
+                Ok(self.ask(stream).await?)
+            }
+            #[cfg(unix)]
+            Way::Socket(path) => {
+                let stream = tokio::net::UnixStream::connect(path).await.map_err(cannot)?;
+                Ok(self.ask(stream).await?)
+            }
+            Way::Tunnel(tunnel) => {
+                // Without its tunnel the connection has ended, and what it was running too.
+                let Some(tunnel) = tunnel.upgrade() else { return Ok(Box::pin(ready(Ok(())))) };
+                let work = async {
+                    let stream = tunnel.stream(&self.host, self.port).await?;
+                    Ok::<_, PgFail>(self.ask(stream).await?)
+                };
+                work.await.map_err(|fail| tunnel.explain(fail))
+            }
+        }
+    }
+
+    async fn ask<S>(&self, stream: S) -> Result<Sent, tokio_postgres::Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         // The library gets one end of a pipe, because it would close the stream too early.
         let (near, far) = io::duplex(PIPE);
-        let (mut from_library, mut to_library) = io::split(far);
-        let (mut from_postgres, mut to_postgres) = io::split(stream);
-        let there = async {
-            let _ = io::copy(&mut from_library, &mut to_postgres).await;
-            let _ = to_postgres.shutdown().await;
+        let mut carried: Sent = Box::pin(carry(far, stream));
+        let connector = connector::<DuplexStream>(&self.tls, &self.host);
+        let request = self.token.cancel_query_raw(near, connector);
+        tokio::pin!(request);
+        let ended = tokio::select! {
+            biased;
+            sent = &mut request => {
+                sent?;
+                return Ok(carried);
+            }
+            ended = &mut carried => ended,
         };
-        let back = async {
-            let _ = io::copy(&mut from_postgres, &mut to_library).await;
-            let _ = to_library.shutdown().await;
-            // The library has gone if this has not ended yet. With TLS, more can follow.
-            let _ = io::copy(&mut from_postgres, &mut io::sink()).await;
-        };
-        let request =
-            self.token.cancel_query_raw(near, connector::<DuplexStream>(&self.tls, &self.host));
-        tokio::join!(request, there, back).0
+        // The pipe has ended too, so the library does not wait for anything.
+        request.await?;
+        Ok(Box::pin(ready(ended)))
+    }
+
+    fn address(&self) -> String {
+        address(&self.host, self.port)
+    }
+
+    pub(super) fn late(&self) -> PgFail {
+        late(&self.address())
     }
 }
+
+/// Carries a request to the server, and its answers back, until the server closes the connection.
+/// It is never closed from this side, because PgBouncer may take that for a client that has gone.
+async fn carry(pipe: DuplexStream, stream: impl AsyncRead + AsyncWrite + Send) -> io::Result<()> {
+    let (mut from_library, mut to_library) = io::split(pipe);
+    let (mut from_server, mut to_server) = io::split(stream);
+    let there = async {
+        let _ = io::copy(&mut from_library, &mut to_server).await;
+        pending().await
+    };
+    let back = async {
+        let mut part = [0; 1024];
+        loop {
+            match from_server.read(&mut part).await {
+                Ok(0) => return Ok(()),
+                // The library has gone as soon as it has written the request.
+                Ok(length) => drop(to_library.write_all(&part[..length]).await),
+                // The server closed it before it had read everything, such as the goodbye of TLS.
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    tokio::select! {
+        ended = back => ended,
+        never = there => never,
+    }
+}
+
+/// In the words that the library uses.
+fn cannot_connect(e: &io::Error) -> PgFail {
+    let kind = match e.kind() {
+        ErrorKind::ConnectionRefused => FailKind::Refused,
+        _ => FailKind::Connection,
+    };
+    PgFail::new(kind, format!("error connecting to server: {e}"))
+}
+
+type TlsStream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
 
 fn address(host: &str, port: u16) -> String {
     format!("{host}:{port}")
@@ -136,8 +253,11 @@ async fn in_time<T, E: Into<PgFail>>(
     work: impl Future<Output = Result<T, E>>,
 ) -> Result<T, PgFail> {
     let result = tokio::time::timeout(CONNECT_TIMEOUT, work).await;
-    let late = || format!("{address} did not answer in 10 seconds.");
-    result.map_err(|_| PgFail::new(FailKind::Connection, late()))?.map_err(Into::into)
+    result.map_err(|_| late(address))?.map_err(Into::into)
+}
+
+fn late(address: &str) -> PgFail {
+    PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
 }
 
 /// The options of a Postgres address whose values can have an `@`.
@@ -254,8 +374,9 @@ impl ConnConfig {
         let tls = MakeRustlsConnect::new(self.tls_config()?);
         let address = address(&self.host, self.port);
         let Some(shared) = &self.ssh else {
-            let (client, connection) = in_time(&address, config.connect(tls.clone())).await?;
-            return Ok(self.connected(client, connection, tls, None));
+            let work = self.connect_directly(config, &tls);
+            let (client, connection, way) = in_time(&address, work).await?;
+            return Ok(self.connected(client, connection, tls, way, None));
         };
         let tunnel = shared.get().await?;
         let work = async {
@@ -266,7 +387,34 @@ impl ConnConfig {
         };
         let result = in_time(&address, work).await;
         let (client, connection) = result.map_err(|fail| tunnel.explain(fail))?;
-        Ok(self.connected(client, connection, tls, Some(tunnel)))
+        let way = Way::Tunnel(Arc::downgrade(&tunnel));
+        Ok(self.connected(client, connection, tls, way, Some(tunnel)))
+    }
+
+    /// Tries all addresses of the host in turn, as the library does, because it does not tell
+    /// which one it used.
+    async fn connect_directly(
+        &self,
+        config: tokio_postgres::Config,
+        tls: &MakeRustlsConnect,
+    ) -> Result<(Client, Connection<Socket, TlsStream>, Way), PgFail> {
+        #[cfg(unix)]
+        if self.host.starts_with('/') {
+            let (client, connection) = config.connect(tls.clone()).await?;
+            let path = Path::new(&self.host).join(format!(".s.PGSQL.{}", self.port));
+            return Ok((client, connection, Way::Socket(path)));
+        }
+        let found = lookup_host((self.host.as_str(), self.port)).await;
+        let mut fail = None;
+        for address in found.map_err(|e| cannot_connect(&e))? {
+            // The certificate still has to name the host.
+            match config.clone().hostaddr(address.ip()).connect(tls.clone()).await {
+                Ok((client, connection)) => return Ok((client, connection, Way::Tcp(address))),
+                Err(e) => fail = Some(e.into()),
+            }
+        }
+        let none = || cannot_connect(&io::Error::other("the host has no address"));
+        Err(fail.unwrap_or_else(none))
     }
 
     /// Starts the work of a new connection.
@@ -275,6 +423,7 @@ impl ConnConfig {
         client: Client,
         mut connection: Connection<S, T>,
         tls: MakeRustlsConnect,
+        way: Way,
         tunnel: Option<Arc<Tunnel>>,
     ) -> Connected
     where
@@ -286,13 +435,15 @@ impl ConnConfig {
             tls,
             host: self.host.clone(),
             port: self.port,
-            tunnel: tunnel.as_ref().map(Arc::downgrade),
+            way,
         };
         let (sender, notices) = mpsc::channel(NOTICE_LIMIT);
         let lost = Arc::new(Mutex::new(None));
         let reason = lost.clone();
         let styles = Arc::new(Mutex::new(Styles::default()));
         let latest = styles.clone();
+        let (close, mut closing) = mpsc::unbounded_channel();
+        let (is_open, open) = watch::channel(());
         tokio::spawn(async move {
             let next = |cx: &mut Context<'_>| {
                 let message = connection.poll_message(cx);
@@ -303,28 +454,38 @@ impl ConnConfig {
                 message
             };
             let mut messages = futures_util::stream::poll_fn(next);
-            while let Some(message) = messages.next().await {
-                match message {
-                    Ok(AsyncMessage::Notice(notice)) => {
-                        let _ = sender.try_send(Event::Notice {
-                            severity: notice.severity().to_owned(),
-                            message: notice.message().to_owned(),
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        let fail = match &tunnel {
-                            Some(tunnel) => tunnel.explain(e.into()),
-                            None => e.into(),
-                        };
-                        // Record the reason before dropping the connection wakes any waiters.
-                        *reason.lock().unwrap_or_else(PoisonError::into_inner) = Some(fail);
-                        break;
+            let work = async {
+                while let Some(message) = messages.next().await {
+                    match message {
+                        Ok(AsyncMessage::Notice(notice)) => {
+                            let _ = sender.try_send(Event::Notice {
+                                severity: notice.severity().to_owned(),
+                                message: notice.message().to_owned(),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Some(match &tunnel {
+                                Some(tunnel) => tunnel.explain(e.into()),
+                                None => e.into(),
+                            });
+                        }
                     }
                 }
+                None
+            };
+            let fail = tokio::select! {
+                fail = work => fail,
+                Some(why) = closing.recv() => Some(why),
+            };
+            if fail.is_some() {
+                // Record the reason before dropping the connection wakes any waiters.
+                *reason.lock().unwrap_or_else(PoisonError::into_inner) = fail;
             }
+            drop(connection);
+            drop(is_open);
         });
-        Connected { client, canceller, notices, lost, styles }
+        Connected { client, canceller, notices, lost, styles, line: Line { close, open } }
     }
 
     fn tls_config(&self) -> Result<ClientConfig, PgFail> {

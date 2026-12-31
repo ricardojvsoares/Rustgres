@@ -216,6 +216,10 @@ it exports the rows shown.
 - All changes apply in one transaction. Updates and deletes match the primary
   key and the row's original `xmin`. If any statement does not affect exactly
   one row, everything rolls back and the conflicting row is identified.
+- Tables that inherit from another one can have rows with the same key as it has.
+  Then updates and deletes also match the table that the row is in (`tableoid`)
+  and its place there (`ctid`). Partitions need neither, because a key is unique
+  across them.
 - Generated and always-identity columns are read-only. Untouched columns in a
   new row use their defaults.
 - Editing is disabled while the tab has a user-opened transaction.

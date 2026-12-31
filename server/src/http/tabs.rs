@@ -11,10 +11,10 @@ use crate::{
         edit::{self, ApplyFail, Change, Sort},
         event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Styles, Tx},
         export::{Choices, Encoder, Format, Target},
-        exports::{Download, Exported, NotBegun, Order, ended},
+        exports::{Download, Exported, NotBegun, Order, Part, ended},
         refine::Refinement,
         registry::Turn,
-        session::{Options, Session, expired},
+        session::{Options, RowCells, Session, expired},
     },
     sql,
     store::{EditorTab, HistoryStatus, NewHistory, SaveTab, Store},
@@ -133,17 +133,18 @@ pub async fn run(
     let config = resolve(&app, &body.connection_id).await?;
     let session =
         open(&app, asked, &id, &body.connection_id, &config, body.options.reconnect).await?;
-    if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
-        app.sessions.release_results(&id, &config).await;
-    }
+    let Run { connection_id, script, options } = body;
+    let history = Recorder { store: app.store.clone(), connection_id, running: None, last: None };
     let (sender, receiver) = mpsc::channel(QUEUE);
-    tokio::spawn(async move { session.run(&body.script, body.options, sender).await });
-    let history = Recorder {
-        store: app.store.clone(),
-        connection_id: body.connection_id,
-        running: None,
-        last: None,
-    };
+    tokio::spawn(async move {
+        let statements = sql::split(&script);
+        let release = async {
+            if statements.iter().any(|statement| sql::needs_table_alone(&statement.text)) {
+                app.sessions.release_results(&id, &config).await;
+            }
+        };
+        session.run_after(release, &script, options, sender).await;
+    });
     Ok(stream(receiver, Some(history)))
 }
 
@@ -211,7 +212,10 @@ pub async fn table(
     let asked = app.sessions.ask();
     let (config, meta, reason) = body.table.meta(&app).await?;
     let editable = reason.is_none();
-    let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
+    // The column may be gone since the page showed it. An error would keep the page from the rows for
+    // as long as it asks for this, and the description tells it which columns there are.
+    let sort = body.sort.as_ref().filter(|s| meta.columns.iter().any(|c| c.name == s.column));
+    let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), sort)
         .map_err(ApiError::invalid)?;
     let fills = meta.columns.iter().map(|column| column.fill).collect();
     let session = open(&app, asked, &id, &body.table.connection_id, &config, true).await?;
@@ -407,8 +411,8 @@ pub async fn cell(
     Ok(Json(json!({ "value": value })))
 }
 
-/// What the user chose for a file. Step 2 adds the selection here. A field that is not known is
-/// refused, because without it the file could hold more than the user wants.
+/// What the user chose for a file. A field that is not known is refused, because without it the file
+/// could hold more than the user wants.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewExport {
@@ -419,6 +423,8 @@ pub struct NewExport {
     table: Option<Target>,
     #[serde(default)]
     harmless_formulas: bool,
+    #[serde(default)]
+    part: Option<Part>,
 }
 
 /// Checks an export and keeps its result open. The file comes with the key.
@@ -428,9 +434,9 @@ pub async fn prepare_export(
     Json(body): Json<NewExport>,
 ) -> Result<Json<Value>> {
     let session = session(&app, &id)?;
-    let NewExport { format, name, table, harmless_formulas } = body;
+    let NewExport { format, name, table, harmless_formulas, part } = body;
     let choices = Choices { format, table, harmless_formulas };
-    let order = Order { result_id, name, choices };
+    let order = Order { result_id, name, choices, part };
     let key = to_the_end(async move { session.prepare_export(order).await }).await??;
     Ok(Json(json!({ "key": key })))
 }
@@ -448,6 +454,22 @@ pub async fn export_file(
     let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
     let download = session.begin_export(&key).map_err(not_begun)?;
     send_file(session, download).await
+}
+
+#[derive(Deserialize)]
+pub struct CellsAt {
+    cells: Vec<RowCells>,
+}
+
+/// Several values in full, for a copy.
+pub async fn cells(
+    State(app): State<AppState>,
+    Path((id, result)): Path<(String, u64)>,
+    Json(at): Json<CellsAt>,
+) -> Result<Json<Value>> {
+    let session = session(&app, &id)?;
+    let values = to_the_end(async move { session.cells(result, &at.cells).await }).await??;
+    Ok(Json(json!({ "values": values })))
 }
 
 fn not_begun(why: NotBegun) -> ApiError {
@@ -517,26 +539,47 @@ pub struct ExportRows {
     table: Option<Target>,
     #[serde(default)]
     harmless_formulas: bool,
+    /// Whether it is for the clipboard: an `INSERT` has no transaction around it, and the text
+    /// comes as JSON. When that breaks off, the browser notices, whatever is in between.
+    #[serde(default)]
+    clipboard: bool,
     /// These two are as they came with the result.
     columns: Vec<ColumnInfo>,
     #[serde(default)]
     styles: Styles,
-    rows: Vec<Vec<Cell>>,
+    rows: Vec<Vec<Given>>,
+}
+
+/// A cell of the browser.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Given {
+    /// Of a new row, in which the user has left it open.
+    Missing {
+        default: bool,
+    },
+    Cell(Cell),
 }
 
 pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
-    let ExportRows { format, name, table, harmless_formulas, columns, styles, rows } = body;
+    let ExportRows { format, name, table, harmless_formulas, clipboard, columns, styles, rows } =
+        body;
     let choices = Choices { format, table, harmless_formulas };
     let mut encoder = Encoder::new(&choices, &columns, &styles)
         .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
+    if clipboard {
+        encoder = encoder.bare();
+    }
     let mut file = encoder.head();
     for row in &rows {
         if row.len() != columns.len() {
             return Err(ApiError::invalid("A row does not have one value for each column."));
         }
-        let text = |cell: &'_ Cell| match cell {
-            Cell::Null => None,
-            Cell::Text(text) | Cell::Shortened { short: text, .. } => Some(text.clone()),
+        let text = |given: &'_ Given| match given {
+            Given::Missing { .. } | Given::Cell(Cell::Null) => None,
+            Given::Cell(Cell::Text(text) | Cell::Shortened { short: text, .. }) => {
+                Some(text.clone())
+            }
         };
         let values: Vec<Option<String>> = row.iter().map(text).collect();
         let values: Vec<Option<&str>> = values.iter().map(Option::as_deref).collect();
@@ -544,9 +587,14 @@ pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
             // Programs that read a script take it for the end of the line.
             return Err(ApiError::invalid("A value holds a zero character."));
         }
-        file.extend(encoder.row(&values));
+        let lacks = |column: usize| matches!(row[column], Given::Missing { default: true });
+        file.extend(encoder.row_with(&values, lacks));
     }
     file.extend(encoder.tail());
+    if clipboard {
+        let text = String::from_utf8(file).map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(Json(json!({ "text": text })).into_response());
+    }
     Ok((attachment(format, &name), file).into_response())
 }
 

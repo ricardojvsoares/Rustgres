@@ -29,6 +29,10 @@ export async function expire(backend: Backend) {
   expect(await reply.text()).toContain("something else");
 }
 
+/** Waits until Postgres itself sleeps in a statement. A stop before that is told in other words. */
+export const sleeping = (backend: Backend) =>
+  expect.poll(() => backend.sql("select count(*) from pg_stat_activity where wait_event = 'PgSleep' and datname = current_database()")).toEqual([["1"]]);
+
 /** Runs a command by its name. */
 export async function command(page: Page, name: string) {
   await page.keyboard.press("Control+k");

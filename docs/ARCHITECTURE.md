@@ -47,6 +47,19 @@ A request takes its turn from the registry before it reads the settings, so that
 an earlier one cannot end the session of a later one. A session that has ended
 knows why, and refuses whatever has not begun on it.
 
+**Stopping.** Postgres stops whatever runs when it gets a request to stop. It
+closes the connection of the request when it has passed it on, and until then
+nothing else of that tab goes to Postgres: `Requests` in `pg/requests.rs` counts
+the requests, and `Session::client` waits for them. If Postgres does not close it
+within 10 seconds, the session is in doubt, and `Session::ready` decides about
+the next statement. With an open transaction it is refused until Postgres has
+answered or the user rolls back, but after two minutes nobody waits for that
+answer any more. Without a transaction the tab gets a new connection. In the
+page, a stop is only for what goes on when the user asks for it: `Tab.settled`
+holds back what begins later until the server has answered. What is stopped while
+it waits there ends at once and is never sent. When a stop comes after a commit,
+the message says that the changes were saved.
+
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
 sessions, imports and catalog of a saved connection share one SSH connection.
@@ -57,6 +70,9 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - `Tunnels` finds the tunnel of a saved connection by its id. `resolve` in
   `http/connections.rs` asks it while the stored connection is locked. So when a
   connection is deleted, no request can open a tunnel for it that nobody ends.
+- A deleted connection gives its tunnels to nobody new. They end when everything
+  that ran through them has been stopped, or after 10 seconds, because the requests
+  to stop go through them too. The answer to the user does not wait for that.
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.
@@ -67,7 +83,8 @@ a time. A plain query becomes a scrollable server cursor inside a transaction,
 so only the rows on screen are worked out. Going back works them out again,
 unless the plan shows a volatile function, whose rows are kept. Everything else
 runs directly. A query that may change data runs in full. Rows travel as NDJSON,
-defined in `pg/event.rs`, and long values are shortened until someone opens them.
+defined in `pg/event.rs`, and long values are shortened until someone opens or
+copies them.
 
 **Transactions.** `Session` tracks whether one is open, failed or absent. Work
 that starts a transaction of its own must always end it, also when the browser
@@ -89,6 +106,10 @@ third request asks how the export ended. It is answered at once, also while the
 export goes on: a browser opens only six connections to a server that speaks
 HTTP/1.1, and each download has one already. Rows that only the browser holds are
 sent to the server and come back as a file.
+
+An export of the selection is the same with a `Part`: the first row, how many rows,
+and the columns in the order of the file. The server moves the cursor there, so the
+browser needs none of the rows. When Postgres has fewer of them, the export fails.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -138,6 +159,9 @@ what Postgres said, as received.
   ended, because the browser cannot tell a part of a file from the whole.
   `incomplete` says what a result lacks. A result has all of its rows only when that
   is known; any other state is told to the user, also one that is new.
+- `Selection.selected` counts the selected rows as the result does, without the new
+  rows above them. These numbers mean nothing for rows that were read again, so a
+  selection is never used for others than those on the screen.
 - `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
   has pressed a key or clicked meanwhile. Nothing else may open it.
   `lib/export-notes.ts` says beforehand what the server would refuse, but only the
@@ -152,6 +176,22 @@ it through `GridTools`, which the result holds while its grid is on screen.
 the workspace is open, or with the first result when that comes earlier. Until
 then, buttons that need the grid are disabled (`gridIsHere`). The file is fetched
 before it is imported, because some browsers do not try a failed import again.
+
+**Copying.** `grid/copy.ts` takes the selected cells as they are at that moment, has
+the server read long values in full (`Session::cells`), and writes tab-separated
+text itself. CSV, JSON and `INSERT` come from the code that writes files. For an
+`INSERT` the server gets the columns as they came with the rows, because they tell
+what another session could misread. It has not seen staged values, so
+`grid/dates.ts` checks the dates among them. A copy has everything or fails. So the
+server sends its text as JSON: behind some proxies, an answer that breaks off looks
+like a whole one, but a part of JSON is no JSON.
+`grid/clipboard.ts` asks for the clipboard at once, before the text is there,
+because browsers forget a key press after a few seconds. The newest copy wins,
+even when an older one ends later. A copy that waits is soon shown as loading. Stop
+ends it in the browser, so that the result stays open, and `Esc` does so even
+before it is shown. Rows on their way are different: stopping them closes their
+result, so nothing does that before the page shows that it loads.
+`app.remark` holds what is worth knowing about a copy that went well.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
@@ -191,7 +231,11 @@ downloaded only when it is opened.
   type around it. Never put what `expose` returns, or a part of an address that
   could not be read, into a message.
 - Stop a statement with the `Canceller`, never with the cancel token of the
-  library. That one can only connect directly, and not through an SSH tunnel.
+  library. That one can only connect directly, and does not tell when Postgres
+  has got the request.
+- In a `Session`, send everything through `client()`, and wait for `ready()`
+  before work that the user asks for. What must not be stopped goes through
+  `clean_up`.
 - Never put what an SSH server says into a message: a banner, the title of a
   question, or the reason why it closed a connection or refused a channel. And
   do not give up a request for a channel without somebody who closes it when it

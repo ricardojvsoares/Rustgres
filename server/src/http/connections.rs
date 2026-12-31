@@ -6,7 +6,8 @@ use crate::{
     AppState,
     error::ApiError,
     pg::{
-        connect::ConnConfig,
+        connect::{CONNECT_TIMEOUT, ConnConfig},
+        registry::END_WITHIN,
         tunnel::{SharedTunnel, SshServer, Tunnels},
     },
     secret::Secret,
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use ssh::SshForm;
 use std::sync::Arc;
+use tokio::time::timeout;
 
 /// The connection given in `DATABASE_URL`.
 const ENV_ID: &str = "env";
@@ -176,9 +178,8 @@ pub async fn follow(app: &AppState, id: &str) -> Result<()> {
         return Ok(());
     }
     app.catalogs.close(id);
-    // By itself, because the server may not answer.
-    let (sessions, id) = (app.sessions.clone(), id.to_owned());
-    tokio::spawn(async move { sessions.close_all(&id).await });
+    // Nobody waits, because the server may not answer.
+    drop(app.sessions.close_all(id));
     Err(unknown())
 }
 
@@ -357,10 +358,20 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
         app.with_store(move |store| Ok(store.delete_connection(&id)?)).await?;
         // Only now, because until it is deleted a request could open it again. What is still on its
         // way closes in `follow`.
+        let tunnels = app.tunnels.retire(&connection);
         app.catalogs.close(&connection);
-        tokio::join!(app.sessions.close_all(&connection), app.imports.close(&connection));
-        // Last, because stopping a statement needs it.
-        app.tunnels.end(&connection);
+        let sessions = app.sessions.close_all(&connection);
+        let stopped = tokio::spawn(async move {
+            tokio::join!(sessions, app.imports.close(&connection));
+        });
+        // All of this goes on by itself, because the server may not answer.
+        let ended = tokio::spawn(async move {
+            let _ = timeout(CONNECT_TIMEOUT, stopped).await;
+            // Last, because stopping a statement needs them. It could write otherwise, after the
+            // user has deleted the connection.
+            tunnels.end();
+        });
+        let _ = timeout(END_WITHIN, ended).await;
         Ok(StatusCode::NO_CONTENT)
     })
     .await?

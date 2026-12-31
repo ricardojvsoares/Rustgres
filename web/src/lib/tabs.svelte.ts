@@ -27,16 +27,18 @@ class Tabs {
   }
 
   async load() {
+    // After logging in again, tabs may hold text that never reached the server. What is saved while the list is
+    // on its way may be missing there, or be older.
+    const settled = new Set(this.list.filter((tab) => !tab.unsaved));
     const saved = await api<ConstructorParameters<typeof Tab>[0][]>("GET", "/tabs");
-    // After logging in again, tabs may hold text that never reached the server.
     const open = new Map(this.list.map((tab) => [tab.id, tab]));
     const merged = saved.map((tab) => {
       const known = open.get(tab.id);
       open.delete(tab.id);
-      known?.refresh(tab);
+      known?.refresh(tab, settled.has(known));
       return known ?? new Tab(tab);
     });
-    this.list = [...merged, ...[...open.values()].filter((tab) => tab.unsaved)];
+    this.list = [...merged, ...[...open.values()].filter((tab) => tab.unsaved || !settled.has(tab))];
     this.saveAll();
     try {
       this.chosen = JSON.parse(localStorage.getItem("tabs") ?? "{}");
@@ -144,8 +146,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
-    tab.closed = true;
-    tab.stopExport?.();
+    tab.leave();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
@@ -159,7 +160,7 @@ class Tabs {
   forget(connectionId: string) {
     for (const tab of this.list) {
       if (tab.connectionId !== connectionId) continue;
-      tab.closed = true;
+      tab.leave();
       void tab.stopSaving();
       void tab.importing?.leave();
     }

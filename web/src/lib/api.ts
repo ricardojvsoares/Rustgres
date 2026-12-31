@@ -14,16 +14,19 @@ export interface PgFail {
   position: number | null;
 }
 
+/** The page looks at some of this. All of it goes back to the server with the rows of a copy or a file. */
 export interface Column {
   name: string;
   typeName: string;
-  /** Only in a table tab: what gives a new row its value. */
+  /** What gives it a value in a new row that has none. Known only in a table tab, as is `dates`. */
   fill?: "generated" | "identity" | "sequence";
   /** Why another Postgres could misread its values in a script. */
   depends?: "money" | "names" | "floats";
+  /** Whether it holds dates or times. */
+  dates?: boolean;
 }
 
-/** How the session writes dates and intervals, where another Postgres could misread them. */
+/** How the session writes dates and intervals, where another Postgres could misread them. It goes back to the server too. */
 export interface Styles {
   date?: string;
   interval?: string;
@@ -101,7 +104,7 @@ export async function request(
       ...options,
     });
   } catch (e) {
-    if (options.signal?.aborted) throw e;
+    if (options.signal?.aborted && options.signal.reason?.name !== "TimeoutError") throw e;
     throw new ApiFail(0, "offline", "Rustgres is not answering. Check that its container is running.");
   }
   if (response.ok) return response;

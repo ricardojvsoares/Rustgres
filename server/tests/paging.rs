@@ -1,6 +1,11 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run, way::Way};
+use common::{
+    Output, TestDb,
+    app::{sleeping, until},
+    both, collect, run,
+    way::Way,
+};
 use rustgres::pg::{
     edit::ApplyFail,
     event::{FailKind, Tx},
@@ -8,7 +13,7 @@ use rustgres::pg::{
     exports::Order,
     refine::Refinement,
     registry::{Limits, Registry},
-    session::{Options, Session},
+    session::{Options, RowCells, Session},
 };
 use serde_json::json;
 use std::{
@@ -102,6 +107,115 @@ async fn cell_returns_full_value() {
         assert_eq!(s.cell(id, 0, 2).await.unwrap(), None);
         assert_eq!(s.cell(id, 600, 0).await.unwrap_err().kind, FailKind::Rejected);
         assert_eq!(s.cell(id, 0, 3).await.unwrap_err().kind, FailKind::Rejected);
+    })
+    .await;
+}
+
+fn wanted(list: &[(u64, &[usize])]) -> Vec<RowCells> {
+    list.iter().map(|(row, columns)| RowCells { row: *row, columns: columns.to_vec() }).collect()
+}
+
+#[tokio::test]
+async fn cells_returns_full_values_in_the_order_asked() {
+    both(|db| async move {
+        let s = db.session().await;
+        let sql = "select g, repeat('é', 6000) || g, null, '' from generate_series(1,600) g";
+        let id = result_id(&run(&s, sql).await.ok());
+        let long = |row: u64| Some(format!("{}{row}", "é".repeat(6000)));
+        let values =
+            s.cells(id, &wanted(&[(599, &[1, 0]), (0, &[2, 3, 1]), (4, &[]), (0, &[0])])).await;
+        assert_eq!(
+            values.unwrap(),
+            [
+                vec![long(600), Some("600".into())],
+                vec![None, Some(String::new()), long(1)],
+                vec![],
+                vec![Some("1".into())],
+            ]
+        );
+        assert!(s.cells(id, &[]).await.unwrap().is_empty());
+        for missing in [(600, &[0]), (0, &[4]), (u64::MAX, &[0]), (i32::MAX as u64, &[0])] {
+            let some = wanted(&[(0, &[0]), (missing.0, missing.1), (1, &[0])]);
+            let fail = s.cells(id, &some).await.unwrap_err();
+            assert_eq!(
+                (fail.kind, &*fail.message),
+                (FailKind::Rejected, "The result has no such cell.")
+            );
+        }
+        // The result is as good as before.
+        assert_eq!(rows(&s, id, 500).await.ok().rows().len(), 100);
+        run(&s, "select 1").await.ok();
+        assert_eq!(s.cells(id, &wanted(&[(0, &[0])])).await.unwrap_err().kind, FailKind::Expired);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cells_has_limits() {
+    both(|db| async move {
+        let s = db.session().await;
+        let megabyte = "select g, repeat('x', 1048576) from generate_series(1,501) g";
+        let id = result_id(&run(&s, megabyte).await.ok());
+        let first = |rows: u64, column: usize| -> Vec<RowCells> {
+            (0..rows).map(|row| RowCells { row, columns: vec![column] }).collect()
+        };
+        assert_eq!(s.cells(id, &first(500, 0)).await.unwrap()[499], [Some("500".into())]);
+        assert_eq!(s.cells(id, &first(501, 0)).await.unwrap_err().kind, FailKind::Rejected);
+        let one_row = wanted(&[(0, &[0; 501])]);
+        assert_eq!(s.cells(id, &one_row).await.unwrap_err().kind, FailKind::Rejected);
+        let no_columns = vec![RowCells { row: 0, columns: vec![] }; 501];
+        assert_eq!(s.cells(id, &no_columns).await.unwrap_err().kind, FailKind::Rejected);
+        assert_eq!(s.cells(id, &first(10, 1)).await.unwrap().len(), 10);
+        let fail = s.cells(id, &first(11, 1)).await.unwrap_err();
+        assert_eq!(fail.kind, FailKind::Rejected);
+        assert!(fail.message.contains("10 MB"), "{}", fail.message);
+        assert_eq!(rows(&s, id, 500).await.ok().rows().len(), 1);
+    })
+    .await;
+}
+
+/// A mistake or a cancel must not cost the user's transaction more than reading a page does.
+#[tokio::test]
+async fn cells_keeps_an_open_transaction() {
+    both(|db| async move {
+        let s = db.session().await;
+        run(&s, "begin; create table t(x int)").await.ok();
+        let id = result_id(&run(&s, "select g from generate_series(1,600) g").await.ok());
+        s.cells(id, &wanted(&[(9999, &[0])])).await.unwrap_err();
+        s.cells(id, &wanted(&[(0, &[0; 501])])).await.unwrap_err();
+        assert_eq!(s.cells(id, &wanted(&[(9, &[0])])).await.unwrap(), [[Some("10".into())]]);
+        assert_eq!(s.tx(), Tx::Open);
+        run(&s, "select * from t").await.ok();
+    })
+    .await;
+}
+
+/// The values may be further than any row so far, so reading them can take long and can fail.
+#[tokio::test]
+async fn cells_that_cannot_be_read_leave_the_tab_usable() {
+    both(|db| async move {
+        let s = db.session().await;
+        let slow =
+            "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
+        let id = result_id(&run(&s, slow).await.ok());
+        let last = wanted(&[(599, &[0])]);
+        let (read, ()) = tokio::join!(s.cells(id, &last), async {
+            sleep(Duration::from_millis(200)).await;
+            s.cancel().await.unwrap();
+        });
+        assert_eq!(read.unwrap_err().kind, FailKind::Cancelled);
+        assert_eq!(s.tx(), Tx::Auto);
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+        run(&s, "select 1").await.ok();
+
+        run(&s, "begin").await.ok();
+        let id =
+            result_id(&run(&s, "select 1 / (g - 550) from generate_series(1,600) g").await.ok());
+        assert_eq!(s.cells(id, &last).await.unwrap_err().sqlstate.as_deref(), Some("22012"));
+        assert_eq!(s.tx(), Tx::Failed);
+        assert_eq!(s.cells(id, &last).await.unwrap_err().kind, FailKind::Expired);
+        run(&s, "rollback").await.ok();
+        run(&s, "select 1").await.ok();
     })
     .await;
 }
@@ -243,10 +357,10 @@ async fn paging_works_inside_a_user_transaction() {
 #[tokio::test]
 async fn cancel_stops_pg_sleep() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let started = Instant::now();
         let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
@@ -261,10 +375,10 @@ async fn cancel_stops_pg_sleep() {
 #[tokio::test]
 async fn repeated_cancels_leave_no_failed_transaction() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         for _ in 0..10 {
             let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-                sleep(Duration::from_millis(50)).await;
+                until(&client, &sleeping(1)).await;
                 let cancels = (0..12).map(|_| s.cancel());
                 futures_util::future::join_all(cancels).await;
             });
@@ -279,11 +393,11 @@ async fn repeated_cancels_leave_no_failed_transaction() {
 #[tokio::test]
 async fn cancel_during_paging_recovers() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let sql = "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
         let id = result_id(&run(&s, sql).await.ok());
         let (out, ()) = tokio::join!(rows(&s, id, 500), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
@@ -400,7 +514,7 @@ async fn nothing_begins_on_a_session_that_has_ended() {
             let order = || {
                 let choices =
                     Choices { format: Format::Csv, table: None, harmless_formulas: false };
-                Order { result_id: id, name: "t".into(), choices }
+                Order { result_id: id, name: "t".into(), choices, part: None }
             };
             let key = s.prepare_export(order()).await.unwrap();
             let download = s.begin_export(&key).unwrap();
@@ -455,7 +569,7 @@ async fn what_a_tab_left_behind_ends_with_the_tab_or_the_connection() {
             let r = registry(60_000, 60_000);
             let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
             let slow = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
-            sleep(Duration::from_millis(300)).await;
+            until(&db.client().await, &sleeping(1)).await;
             r.get_or_open("tab", "copy", &db.config).await.unwrap();
             match how {
                 "close the tab" => r.close("tab").await,

@@ -91,6 +91,10 @@ pub struct ColumnInfo {
     /// Why another session could misread its values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depends: Option<Depends>,
+    /// Whether it holds dates or times, of which another session could misread what a user has
+    /// typed. Known only in a table tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dates: bool,
 }
 
 /// What the session that reads a value decides about its text.
@@ -166,7 +170,7 @@ impl ColumnInfo {
         };
         let depends =
             [Depends::Money, Depends::Names].into_iter().find(|on| on.is_in(type_, parts));
-        ColumnInfo { name: name.to_owned(), type_name, fill: None, depends }
+        ColumnInfo { name: name.to_owned(), type_name, depends, ..ColumnInfo::default() }
     }
 
     /// Whoever runs a script has settings of their own. The rows are often read already, so only
@@ -236,12 +240,40 @@ const NAMES: [&str; 9] = [
     "regdictionary",
 ];
 
+/// Whether the type is one of these or holds one. Looks into arrays, ranges, domains and composite
+/// types. It cannot look into a `record`, nor into a type of an extension.
+fn holds(type_: &Type, parts: &TypeParts, own: &dyn Fn(&Type) -> bool) -> bool {
+    own(type_)
+        || match type_.kind() {
+            Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
+                holds(of, parts, own)
+            }
+            Kind::Composite(fields) => fields.iter().any(|field| holds(field.type_(), parts, own)),
+            Kind::Simple if Type::from_oid(type_.oid()).is_none() => {
+                parts.get(&type_.oid()).is_some_and(|of| of.iter().any(|t| holds(t, parts, own)))
+            }
+            _ => false,
+        }
+}
+
+/// Whether the type holds dates, times or intervals.
+pub fn holds_dates(type_: &Type, parts: &TypeParts) -> bool {
+    holds(type_, parts, &|type_| {
+        matches!(
+            *type_,
+            Type::DATE
+                | Type::TIMESTAMP
+                | Type::TIMESTAMPTZ
+                | Type::TIME
+                | Type::TIMETZ
+                | Type::INTERVAL
+        )
+    })
+}
+
 impl Depends {
-    /// Looks into arrays, ranges, domains and composite types. It cannot look into a `record`, nor
-    /// into a type of an extension.
     pub fn is_in(self, type_: &Type, parts: &TypeParts) -> bool {
-        let is_known = Type::from_oid(type_.oid()).is_some();
-        let own = match self {
+        holds(type_, parts, &|type_| match self {
             Depends::Floats => matches!(
                 *type_,
                 Type::FLOAT4
@@ -255,19 +287,11 @@ impl Depends {
                     | Type::CIRCLE
             ),
             // `regrole` and `regnamespace` have no schema.
-            Depends::Names => is_known && NAMES.contains(&type_.name()),
+            Depends::Names => {
+                Type::from_oid(type_.oid()).is_some() && NAMES.contains(&type_.name())
+            }
             Depends::Money => *type_ == Type::MONEY,
-        };
-        own || match type_.kind() {
-            Kind::Array(of) | Kind::Range(of) | Kind::Multirange(of) | Kind::Domain(of) => {
-                self.is_in(of, parts)
-            }
-            Kind::Composite(fields) => fields.iter().any(|field| self.is_in(field.type_(), parts)),
-            Kind::Simple if !is_known => {
-                parts.get(&type_.oid()).is_some_and(|of| of.iter().any(|t| self.is_in(t, parts)))
-            }
-            _ => false,
-        }
+        })
     }
 }
 

@@ -22,7 +22,8 @@
     const more = result.total === undefined && result.end !== "all" ? "+" : "";
     return `${known.toLocaleString("en")}${more} ${known === 1 && !more ? "row" : "rows"}`;
   });
-  const state = $derived(tab.running ? "Running…" : tab.exporting ? "Exporting…" : tab.loading ? "Loading…" : "");
+  const work = $derived(tab.running ? "Running…" : tab.exporting ? "Exporting…" : tab.loading ? "Loading…" : "");
+  const state = $derived(work && tab.stopping ? "Stopping…" : work);
   const parts = $derived([
     state || (tab.cancelled ? "Cancelled" : rows),
     !state && !tab.cancelled && result?.limited ? `limited to ${result.limit!.toLocaleString("en")}` : "",

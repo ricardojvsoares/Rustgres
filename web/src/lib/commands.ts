@@ -8,6 +8,7 @@ import { history } from "./history.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
 import { saved } from "./saved.svelte";
+import { takesRows } from "./table.svelte";
 import { tabs } from "./tabs.svelte";
 
 export interface Command {
@@ -101,8 +102,15 @@ const WORKSPACE: Command[] = [
     id: "export", title: "Export…", enabled: () => rows() && !tabs.active!.exporting,
     run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown! })),
   },
+  {
+    id: "export-selection", title: "Export selection…", enabled: () => rows() && !tabs.active!.exporting && !!grid()?.selected(),
+    run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown!, selection: true })),
+  },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
+  { id: "copy-csv", title: "Copy as CSV", enabled: () => !!grid(), run: () => grid()!.copyAs("csv") },
+  { id: "copy-json", title: "Copy as JSON", enabled: () => !!grid(), run: () => grid()!.copyAs("json") },
+  { id: "copy-insert", title: "Copy as INSERT", enabled: () => !!grid() && !!tabs.active?.table && takesRows(tabs.active.table.object), run: () => grid()!.copyAs("insert") },
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },

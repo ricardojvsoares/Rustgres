@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, errorText } from "../lib/api";
   import { report } from "../lib/app.svelte";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
   import { history, type HistoryItem } from "../lib/history.svelte";
   import { openPast } from "../lib/run.svelte";
   import type { Tab, View } from "../lib/tab.svelte";

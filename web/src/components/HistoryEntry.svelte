@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app, report } from "../lib/app.svelte";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
   import { history, type HistoryItem } from "../lib/history.svelte";
   import { duration, rowCount, when } from "../lib/time";
   import Icon from "./Icon.svelte";

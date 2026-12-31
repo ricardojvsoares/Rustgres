@@ -2,7 +2,7 @@
   import { api, errorText } from "../lib/api";
   import { report } from "../lib/app.svelte";
   import { catalog, type CatalogObject } from "../lib/catalog.svelte";
-  import { copyText } from "../lib/grid/text";
+  import { copyText } from "../lib/clipboard";
 
   interface Named {
     name: string;

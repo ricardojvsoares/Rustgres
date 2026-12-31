@@ -5,7 +5,7 @@ pub mod key;
 mod shared;
 mod wire;
 
-pub use shared::{SharedTunnel, Tunnels};
+pub use shared::{Retired, SharedTunnel, Tunnels};
 
 use super::event::{FailKind, PgFail};
 use crate::secret::Secret;

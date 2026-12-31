@@ -761,8 +761,7 @@ fn an_export_is_read_back_unchanged() {
         .map(|(name, type_name)| ColumnInfo {
             name: name.into(),
             type_name: type_name.into(),
-            fill: None,
-            depends: None,
+            ..ColumnInfo::default()
         })
         .into();
     let rows = [

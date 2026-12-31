@@ -3,8 +3,10 @@ mod common;
 use common::{TestDb, app::App, both, collect};
 use rustgres::pg::{
     catalog::{self, TableMeta},
+    connect::ConnConfig,
     edit::{ApplyFail, Change, Sort, edit_sql, not_editable, select_sql},
     event::Tx,
+    session::Session,
 };
 use serde_json::{Value, json};
 
@@ -248,6 +250,200 @@ async fn partitioned_tables_can_be_edited() {
     .await;
 }
 
+/// A table with a key, one that inherits from it and has the key twice itself, and one below that.
+const FAMILY: &str = r#"create table t(id int primary key, a text, b text);
+    create table heir() inherits (t); create schema "o'dd"; create table "o'dd"."the ""last" () inherits (heir);"#;
+/// Each row holds its own name in `a`.
+const TWINS: [&str; 5] = [
+    "insert into t values (1, 'top', '')",
+    "insert into heir values (1, 'heir', '')",
+    "insert into heir values (1, 'again', '')",
+    r#"insert into "o'dd"."the ""last" values (1, 'last', '')"#,
+    "insert into t values (2, 'other', '')",
+];
+
+/// Reads a table as its tab does. Returns the version of the row that has this name in `a`.
+async fn versions(s: &Session, table: &TableMeta) -> impl Fn(&str) -> String + use<> {
+    let sql = select_sql(table, true, None, None).unwrap();
+    let rows = collect(|out| s.browse(sql, 1, vec![], out))
+        .await
+        .ok()
+        .rows()
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    move |name| {
+        let row = rows.iter().find(|row| row[1] == name).unwrap();
+        row.as_array().unwrap().last().unwrap().as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn rows_with_the_same_key_are_told_apart() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(FAMILY).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let update = |version: String, set: Value| update("1", &version, set);
+        let delete = |version: String| json!({ "type": "delete", "key": ["1"], "xmin": version });
+        // Rows written together share their `xmin`.
+        for together in [true, false] {
+            let mut left = Vec::new();
+            for case in 0..5 {
+                client.batch_execute("truncate t").await.unwrap();
+                if together {
+                    client.batch_execute(&TWINS.join(";")).await.unwrap();
+                } else {
+                    for sql in TWINS {
+                        client.batch_execute(sql).await.unwrap();
+                    }
+                }
+                let of = versions(&s, &table).await;
+                let edits = match case {
+                    0 => json!([
+                        update(of("top"), json!({ "a": "TOP" })),
+                        update(of("heir"), json!({ "b": "HEIR" })),
+                    ]),
+                    1 => json!([
+                        update(of("again"), json!({ "b": "AGAIN" })),
+                        update(of("last"), json!({ "b": "LAST" })),
+                        update(of("top"), json!({ "b": "TOP" })),
+                    ]),
+                    2 => json!([delete(of("top")), delete(of("heir"))]),
+                    3 => json!([delete(of("again")), update(of("heir"), json!({ "b": "HEIR" }))]),
+                    _ => json!([delete(of("heir")), update(of("top"), json!({ "id": "3" }))]),
+                };
+                let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+                assert!(result.is_ok(), "{case}, {together}: {result:?}");
+                let rows =
+                    "select concat_ws(' ', id, a, nullif(b, '')) from t order by a collate \"C\"";
+                left.push(values(&db, rows).await);
+            }
+            assert_eq!(left[0], ["1 TOP", "1 again", "1 heir HEIR", "1 last", "2 other"]);
+            assert_eq!(left[1], ["1 again AGAIN", "1 heir", "1 last LAST", "2 other", "1 top TOP"]);
+            assert_eq!(left[2], ["1 again", "1 last", "2 other"]);
+            assert_eq!(left[3], ["1 heir HEIR", "1 last", "2 other", "1 top"]);
+            assert_eq!(left[4], ["1 again", "1 last", "2 other", "3 top"]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_row_with_a_twin_conflicts_once_it_was_changed() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(FAMILY).await.unwrap();
+        client.batch_execute(&TWINS.join(";")).await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let of = versions(&s, &table).await;
+        client.batch_execute("update only heir set b = 'theirs' where a = 'heir'").await.unwrap();
+        let edits = json!([
+            update("1", &of("top"), json!({ "b": "mine" })),
+            update("1", &of("heir"), json!({ "b": "mine" })),
+        ]);
+        let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+        assert!(matches!(result, Err(ApplyFail::Conflict { index: 1 })), "{result:?}");
+        assert_eq!(values(&db, "select a from t where b = 'mine'").await, [""; 0]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_tables_that_others_inherit_from_say_where_a_row_is() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(FAMILY).await.unwrap();
+        client.batch_execute(&TWINS.join(";")).await.unwrap();
+        let s = db.session().await;
+        let mut table = meta(&db, "t").await;
+        let of = versions(&s, &table).await;
+        let sql = |table: &TableMeta, version: &str| {
+            edit_sql(table, &changes(json!([update("1", version, json!({ "b": "x" }))])))
+                .map(|mut sql| sql.remove(0))
+        };
+        let xmin = xmin(&db, "t", 2).await;
+        let row = |name: &str| format!("(select ctid::text from t where a = '{name}')");
+        let [top, last] = [row("top"), row("last")];
+        let places = values(&db, &format!("select unnest(array[{top}, {last}])")).await;
+        assert_eq!(
+            sql(&table, &of("top")).unwrap(),
+            format!(
+                r#"UPDATE "public"."t" SET "b" = 'x' WHERE "id" = '1' AND tableoid = '"public"."t"'::regclass AND ctid = '{}' AND xmin = '{xmin}'"#,
+                places[0]
+            )
+        );
+        assert_eq!(
+            sql(&table, &of("last")).unwrap(),
+            format!(
+                r#"UPDATE "public"."t" SET "b" = 'x' WHERE "id" = '1' AND tableoid = '"o''dd"."the ""last"'::regclass AND ctid = '{}' AND xmin = '{xmin}'"#,
+                places[1]
+            )
+        );
+        let read = select_sql(&table, true, None, None).unwrap();
+        assert!(read.ends_with(r#" ORDER BY "id", tableoid"#), "{read}");
+        // A table that the user may not name is found by its number.
+        let oid = values(&db, "select tableoid::text from t where a = 'last'").await.remove(0);
+        table.heirs.remove(&oid.parse().unwrap()).unwrap();
+        let numbered = sql(&table, &of("last")).unwrap();
+        assert!(numbered.contains(&format!("AND tableoid = '{oid}' AND")), "{numbered}");
+        s.apply(&[numbered]).await.unwrap();
+        assert_eq!(values(&db, "select a from t where b = 'x'").await, ["last"]);
+        // The rows were read before another table inherited from this one.
+        assert!(sql(&table, &xmin).unwrap_err().contains("Reload the table"));
+
+        // The key alone is enough for the last of them, for a table on its own and for one with partitions.
+        client
+            .batch_execute(
+                "create table single(like t including all); create table parts(like t including all) partition by list (id);
+                 create table part partition of parts default",
+            )
+            .await
+            .unwrap();
+        for name in ["single", "parts", "part"] {
+            let table = meta(&db, name).await;
+            assert!(table.heirs.is_empty());
+            let read = select_sql(&table, true, None, None).unwrap();
+            assert_eq!(read, format!(r#"SELECT "id", "a", "b", xmin::text FROM "public"."{name}" ORDER BY "id""#));
+            let sql = sql(&table, "7").unwrap();
+            assert!(sql.ends_with(r#"WHERE "id" = '1' AND xmin = '7'"#), "{sql}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rows_of_a_table_in_a_closed_schema_can_be_edited() {
+    both(|db| async move {
+        let client = db.client().await;
+        let role = format!("r_{}", db.config.database);
+        client.batch_execute(FAMILY).await.unwrap();
+        client.batch_execute(&TWINS.join(";")).await.unwrap();
+        client
+            .batch_execute(&format!(
+                "create role {role} login password 'test'; grant select, update on t to {role}"
+            ))
+            .await
+            .unwrap();
+        let config =
+            ConnConfig { user: role.clone(), password: Some("test".into()), ..db.config.clone() };
+        let catalog = catalog::open(&config).await.unwrap();
+        let table = catalog::table_meta(&catalog, "public", "t").await.unwrap();
+        let s = Session::open(&config).await.unwrap();
+        let of = versions(&s, &table).await;
+        let edits = json!([
+            update("1", &of("last"), json!({ "b": "mine" })),
+            update("1", &of("heir"), json!({ "b": "mine" })),
+        ]);
+        s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
+        let mine = values(&db, "select a from t where b = 'mine' order by a").await;
+        assert_eq!(mine, ["heir", "last"]);
+        drop((s, catalog));
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn reasons_for_being_read_only() {
     both(|db| async move {
@@ -282,6 +478,40 @@ async fn an_open_transaction_refuses_edits() {
         let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
         assert!(matches!(result, Err(ApplyFail::Error { .. })));
         assert_eq!(s.tx(), Tx::Open);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_table_is_read_without_a_sort_by_a_column_that_is_gone() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute("create table t(id int primary key, a int); insert into t values (1, 5), (2, 9)")
+            .await
+            .unwrap();
+        let app = App::new().login().await;
+        let c = &db.config;
+        let form = json!({
+            "name": "shop", "host": c.host, "port": c.port, "database": c.database, "user": c.user,
+            "password": db.password(), "sslMode": "disable", "caCert": null, "readOnly": false, "color": null,
+        });
+        let id = app.post("/api/connections", form).await.ok().json()["id"].clone();
+        let mut open = json!({ "connectionId": id, "schema": "public", "table": "t", "filter": null,
+            "sort": { "column": "a", "descending": true } });
+        let out = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        assert_eq!(out.rows()[0][0], "2");
+
+        client.batch_execute("alter table t rename a to b").await.unwrap();
+        let out = app.post("/api/tabs/t/table", open.clone()).await.ok().lines().ok();
+        let columns = out.0[0]["meta"]["columns"].as_array().unwrap();
+        assert_eq!(columns.iter().map(|c| &c["name"]).collect::<Vec<_>>(), ["id", "b"]);
+        assert_eq!(out.rows().iter().map(|row| &row[0]).collect::<Vec<_>>(), ["1", "2"]);
+
+        // A filter by it cannot be left out, because other rows would come.
+        open["filter"] = json!("a > 5");
+        let out = app.post("/api/tabs/t/table", open).await.ok().lines();
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "42703");
     })
     .await;
 }

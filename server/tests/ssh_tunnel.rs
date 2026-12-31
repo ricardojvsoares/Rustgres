@@ -138,6 +138,19 @@ async fn a_late_request_does_not_stop_the_next_statement() {
             let waited = started.elapsed();
             connected.client.simple_query("select pg_sleep(1)").await.unwrap();
             assert!(waited > Duration::from_millis(400), "{waited:?}");
+
+            // A tab has nobody who waits for that, because the statement ends by itself.
+            let session = db.session().await;
+            let sleeping = "select pg_sleep(0.3), g from generate_series(1, 1) g";
+            let ends = async {
+                run(&session, sleeping).await;
+                run(&session, "select pg_sleep(1)").await.ok();
+            };
+            let stop = async {
+                until(&db.client().await, &running("FETCH 10 ")).await;
+                let _ = timeout(Duration::from_millis(10), session.cancel()).await;
+            };
+            tokio::join!(ends, stop);
         }
     })
     .await;
@@ -204,7 +217,7 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
             String::from_utf8(file).unwrap()
         };
         let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-        let order = Order { result_id: result, name: "t".into(), choices };
+        let order = Order { result_id: result, name: "t".into(), choices, part: None };
         let key = session.prepare_export(order).await.unwrap();
         let download = session.begin_export(&key).unwrap();
         let (file, ()) = tokio::join!(read, session.export(download, out));

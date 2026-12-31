@@ -19,7 +19,7 @@ type Attempt = BoxFuture<'static, Result<Arc<Tunnel>, TunnelFail>>;
 pub struct SharedTunnel {
     server: SshServer,
     state: Arc<Mutex<State>>,
-    /// Whether it may not open any more. Only changed while `state` is locked.
+    /// Whether nobody may get it any more. Only changed while `state` is locked.
     ended: watch::Sender<bool>,
 }
 
@@ -83,11 +83,11 @@ impl SharedTunnel {
         work.boxed().shared()
     }
 
-    /// Closes the tunnel for everybody who uses it, and never opens it again.
-    fn end(&self) {
+    /// Never opens again, and gets no new users. Returns what is still open.
+    fn retire(&self) -> Vec<Weak<Tunnel>> {
         let state = lock(&self.state);
         self.ended.send_replace(true);
-        state.opened.iter().filter_map(Weak::upgrade).for_each(|tunnel| tunnel.end());
+        state.opened.clone()
     }
 }
 
@@ -104,7 +104,7 @@ pub struct Tunnels {
 
 impl Tunnels {
     /// Returns the connection's tunnel to this server, so that everybody shares it. Nobody may
-    /// delete the connection meanwhile, or `end` could miss it.
+    /// delete the connection meanwhile, or `retire` could miss it.
     pub fn of(&self, connection: &str, server: SshServer) -> Arc<SharedTunnel> {
         let mut entries = lock(&self.entries);
         entries.retain(|_, tunnels| {
@@ -120,11 +120,23 @@ impl Tunnels {
         })
     }
 
-    /// Ends every tunnel of a connection that was deleted. Even a request that has read the settings
-    /// before cannot use them any more.
-    pub fn end(&self, connection: &str) {
+    /// Keeps everybody new out of the tunnels of a connection that was deleted, even a request that
+    /// has read the settings before. Whatever uses them already goes on, because stopping it takes
+    /// them too.
+    pub fn retire(&self, connection: &str) -> Retired {
         let tunnels = lock(&self.entries).remove(connection).unwrap_or_default();
-        tunnels.iter().filter_map(Weak::upgrade).for_each(|tunnel| tunnel.end());
+        let tunnels = tunnels.iter().filter_map(Weak::upgrade);
+        Retired(tunnels.flat_map(|tunnel| tunnel.retire()).collect())
+    }
+}
+
+/// The tunnels that only their last users have. It keeps none open.
+pub struct Retired(Vec<Weak<Tunnel>>);
+
+impl Retired {
+    /// Closes them for everybody who still uses them.
+    pub fn end(self) {
+        self.0.iter().filter_map(Weak::upgrade).for_each(|tunnel| tunnel.end());
     }
 }
 
@@ -323,7 +335,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_tunnels_of_a_deleted_connection_end_at_once() {
+    async fn the_tunnels_of_a_deleted_connection_serve_until_they_end() {
         let (server, tunnel, serving) = tunnel(Manner::Quiet, Arc::default()).await;
         let tunnels = Tunnels::default();
         let shared = tunnels.of("a", server.clone());
@@ -332,16 +344,18 @@ mod tests {
         let (_, second, serving_second) = self::tunnel(Manner::Quiet, Arc::default()).await;
         lock(&shared.state).opened.push(Arc::downgrade(&second));
         let other = tunnels.of("b", server);
+        let retired = tunnels.retire("a");
+        let fail = PgFail::from(shared.get().await.err().unwrap());
+        assert_eq!(fail.message, "The connection was deleted.");
+        // Whoever has it can still open a channel, such as for a request to stop.
         let mut stream = tunnel.stream("db", 5432).await.unwrap();
-        tunnels.end("a");
+        retired.end();
         for serving in [serving.boxed_local(), serving_second.boxed_local()] {
             assert!(timeout(Duration::from_secs(1), serving).await.is_ok(), "it is still open");
         }
         // Its users still exist, but nothing works any more.
         assert!(stream.write_all(b"x").await.is_err() || stream.flush().await.is_err());
         assert!(tunnel.is_closed());
-        let fail = PgFail::from(shared.get().await.err().unwrap());
-        assert_eq!(fail.message, "The connection was deleted.");
         let fail = PgFail::from(other.get().await.err().unwrap());
         assert_eq!(fail.message, "The SSH server nowhere.invalid was not found.");
     }
@@ -356,7 +370,7 @@ mod tests {
         let start = Instant::now();
         let (result, mut call) = tokio::join!(shared.get(), async {
             let (call, _) = silent.accept().await.unwrap();
-            tunnels.end("a");
+            tunnels.retire("a");
             call
         });
         assert_eq!(PgFail::from(result.err().unwrap()).message, "The connection was deleted.");

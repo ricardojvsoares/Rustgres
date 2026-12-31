@@ -22,6 +22,8 @@ const KEEPALIVE_LIMIT = 20_000;
 const SHOW_LOADING = 300;
 /** How often arriving rows are drawn. */
 const DRAW_INTERVAL = 50;
+/** The longest wait for the answer to a stop. The server itself gives up on Postgres after 10 seconds. */
+const STOP_WITHIN = 15_000;
 
 /** What a tab shows when it holds neither SQL nor an object. */
 export type View =
@@ -67,13 +69,23 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** What goes on that a stop can reach, but for an export. */
+  private works = new Set<object>();
+  /** How many stops wait for the end of what they are for. */
+  private stopsShown = $state(0);
+  /** Set while a request to stop can be on its way. */
+  private stop: Promise<void> | undefined;
+  /** Each ends something that waits for that, before anything of it is sent. */
+  private readonly unsent = new Set<() => void>();
   /** Whether the user has closed it. */
   closed = false;
   /** Set while the server checks an export whose download would follow. */
   stopExport?: () => void;
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
-  private waiting = 0;
+  private loads = 0;
+  /** Each ends something that waits only in the browser. */
+  private readonly stops = new Set<(why: string) => void>();
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -138,10 +150,13 @@ export class Tab {
     return this.dirty && (this.saveFailed || this.saving !== null || this.sql.length >= KEEPALIVE_LIMIT);
   }
 
-  /** Takes over what the server has saved, unless there is unsaved text here. */
-  refresh(saved: { title: string; sql: string; revision: number; tx?: Tx }) {
+  /**
+   * Takes over what the server has saved, unless there is unsaved text here. `settled` says that there was none
+   * when the server was asked. Otherwise, its answer can be older than what is here.
+   */
+  refresh(saved: { title: string; sql: string; revision: number; tx?: Tx }, settled: boolean) {
     this.tx = saved.tx ?? "auto";
-    if (this.dirty || this.revision === saved.revision) return;
+    if (!settled || this.unsaved || this.revision === saved.revision) return;
     this.title = saved.title;
     this.sql = saved.sql;
     this.revision = saved.revision;
@@ -155,12 +170,18 @@ export class Tab {
 
   /** Whether something goes on here that the user can stop. */
   get canStop() {
-    return this.running || this.exporting || this.loading || !!this.importing?.busy;
+    // What ends in the browser harms nothing, so it can be stopped before it is shown.
+    return this.running || this.exporting || this.loading || this.stops.size + this.unsent.size > 0 || !!this.table?.waits || !!this.importing?.busy;
   }
 
-  /** Whether the server does not have the tab as it is here. */
+  /** Whether the user has stopped what goes on, which can take the server a while. */
+  get stopping() {
+    return this.stopsShown > 0;
+  }
+
+  /** Whether the server may not have the tab as it is here. */
   get unsaved() {
-    return this.dirty || !this.isEditor;
+    return this.dirty || this.saving !== null || !this.isEditor;
   }
 
   rename(title: string) {
@@ -223,7 +244,13 @@ export class Tab {
 
   /** Loads a table's rows. */
   async browse(table: { schema: string; table: string; filter: string | null; sort: Table["sort"] }) {
-    if (!this.running) await this.execute("table", table, null);
+    this.mustBeFree();
+    await this.execute("table", table, null);
+  }
+
+  /** Fails when something else runs, whose rows could be taken for those of a table. */
+  mustBeFree() {
+    if (this.running) throw new Error("The rows were not loaded, because something else still runs in this tab.");
   }
 
   /** Marks where a statement is wrong, unless the text there was changed since it was sent. */
@@ -233,7 +260,7 @@ export class Tab {
 
   private async execute(action: "run" | "table", body: object, sent: { sql: string; base: number } | null) {
     if (tabs.active === this && this.isEditor && !layout.results) setLayout({ results: true });
-    this.running = true;
+    const end = this.begin();
     this.cancelled = false;
     this.results = [];
     this.shown = undefined;
@@ -263,6 +290,7 @@ export class Tab {
       this.pane = "messages";
     };
     try {
+      await this.settled("cancelled");
       const reply = await request("POST", `/tabs/${this.id}/${action}`, { connectionId: this.connectionId, ...body });
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
@@ -273,10 +301,7 @@ export class Tab {
         }
         switch (event.type) {
           case "table":
-            if (this.table) {
-              const { editable, reason, meta } = event;
-              Object.assign(this.table, { editable, reason, meta });
-            }
+            this.table?.describe(event);
             break;
           case "statement":
             sql = event.sql;
@@ -322,10 +347,12 @@ export class Tab {
       const unknown: PgFail = {
         kind: "rejected", message: errorText(e), detail: null, hint: null, sqlstate: null, position: null,
       };
-      fail((e instanceof ApiFail && e.pg) || unknown);
+      const error = (e instanceof ApiFail && e.pg) || unknown;
+      fail(error);
+      this.cancelled = error.kind === "cancelled";
     } finally {
       if (late) draw();
-      this.running = false;
+      end();
       for (const result of this.results) {
         if (!result.end) result.broken = this.endedEarly();
         result.settle();
@@ -355,7 +382,7 @@ export class Tab {
   /** Runs a result's query again, sorted and filtered. When that fails, the rows stay as they were. */
   async refine(old: Result, how: Refinement) {
     if (this.running) return;
-    this.running = true;
+    const end = this.begin();
     this.cancelled = false;
     old.problem = null;
     const rows: Cell[][] = [];
@@ -363,6 +390,7 @@ export class Tab {
     fresh.refinement = how;
     fresh.widths = [...old.widths];
     try {
+      await this.settled("cancelled");
       const body = { connectionId: this.connectionId, statement: old.sql, ...how, options: runOptions() };
       const reply = await request("POST", `/tabs/${this.id}/refine`, body);
       for await (const event of readEvents(reply)) {
@@ -382,9 +410,11 @@ export class Tab {
         this.ms = fresh.ms;
       }
     } catch (e) {
-      old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
+      const error = e instanceof ApiFail ? e.pg : null;
+      old.problem = error ? this.explained(error) : errorText(e);
+      this.cancelled = error?.kind === "cancelled";
     } finally {
-      this.running = false;
+      end();
     }
   }
 
@@ -392,12 +422,13 @@ export class Tab {
   async explain(statement: string, base: number, analyze: boolean) {
     if (this.running) return;
     if (!layout.results) setLayout({ results: true });
-    this.running = true;
+    const end = this.begin();
     this.cancelled = false;
     this.failure = null;
     this.errorAt = null;
     this.messages = [];
     try {
+      await this.settled("cancelled");
       const body = { connectionId: this.connectionId, statement, analyze, options: runOptions() };
       const { plan } = await api<{ plan: string }>("POST", `/tabs/${this.id}/explain`, body);
       this.plan = { text: plan, analyzed: analyze, sql: statement };
@@ -409,32 +440,122 @@ export class Tab {
       if (error) this.markError(error, statement, base);
       this.pane = "messages";
     } finally {
+      end();
+    }
+  }
+
+  /** Counts as running until the returned function is called. */
+  private begin(): () => void {
+    const work = {};
+    this.works.add(work);
+    this.running = true;
+    return () => {
+      this.works.delete(work);
       this.running = false;
-    }
+    };
   }
 
+  /**
+   * Waits until no request to stop is on its way. It was meant for what went on before, but stops whatever
+   * Postgres does for this tab when it arrives. Belongs before everything that is sent there. Fails when the user
+   * stops what waits. Then nothing of it has happened, so what only reads a result is `rejected`, as on the server.
+   */
+  async settled(kind: "cancelled" | "rejected" = "rejected") {
+    if (this.stop) {
+      let giveUp = () => {};
+      const stopped = new Promise<never>((_, reject) => {
+        const message = "Cancelled before this statement ran.";
+        const pg: PgFail = { kind, message, detail: null, hint: null, sqlstate: null, position: null };
+        giveUp = () => reject(new ApiFail(0, "postgres", message, pg));
+      });
+      this.unsent.add(giveUp);
+      try {
+        await Promise.race([this.stop, stopped]);
+      } finally {
+        this.unsent.delete(giveUp);
+      }
+    }
+    // The server would open a new connection for it, and do what nobody can see.
+    if (this.closed) throw new Error("The tab was closed.");
+  }
+
+  /** Stops for the user what goes on now, and what only waits, but nothing that is asked for later. */
   async cancel() {
-    if (this.importing?.busy) return this.importing.cancel();
-    if (this.exporting) {
-      this.stopExport?.();
-      await api("POST", `/tabs/${this.id}/cancel`);
-    }
-    // A request that arrives before the statement starts has no effect, so repeat it.
-    while (this.running || this.waiting) {
-      await api("POST", `/tabs/${this.id}/cancel`);
-      for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    this.table?.stopWaiting();
+    await this.end();
   }
 
-  /** Counts `work` as loading, which can be cancelled. */
-  async waitFor<T>(work: Promise<T>): Promise<T> {
-    this.waiting++;
+  /** Stops what goes on now, and nothing that begins later. */
+  async end() {
+    if (this.importing?.busy) return this.importing.cancel();
+    // Stopping rows on their way closes their result, so that is only for what the user can see.
+    const works = this.running || this.loading ? [...this.works] : [];
+    const { exporting } = this;
+    this.stopWaiting("it was stopped");
+    for (const giveUp of this.unsent) giveUp();
+    if (!exporting && !works.length) return;
+    this.stopExport?.();
+    const goesOn = () => works.some((work) => this.works.has(work));
+    void this.showStop(() => goesOn() || (exporting && this.exporting));
+    const before = this.stop;
+    const ask = async () => {
+      await before;
+      // An export needs it once, also when it has only begun to be checked.
+      if (exporting && (!before || this.exporting)) await this.askToStop();
+      // A request that arrives before the statement starts has no effect, so repeat it.
+      while (goesOn()) {
+        await this.askToStop();
+        for (let i = 0; i < 20 && goesOn(); i++) await soon();
+      }
+    };
+    const asked = ask();
+    const stop = asked.catch(() => {}).then(() => {
+      if (this.stop === stop) this.stop = undefined;
+    });
+    this.stop = stop;
+    await asked;
+  }
+
+  private async askToStop() {
+    await api("POST", `/tabs/${this.id}/cancel`, undefined, { signal: AbortSignal.timeout(STOP_WITHIN) });
+  }
+
+  /** Shows a stop until its end. After an error, the server still tries to stop what goes on. */
+  private async showStop(goesOn: () => boolean) {
+    this.stopsShown++;
+    while (goesOn()) await soon();
+    this.stopsShown--;
+  }
+
+  /** Ends the work that can be stopped in the browser, and tells it why. */
+  private stopWaiting(why: string) {
+    for (const stop of this.stops) stop(why);
+  }
+
+  /** Ends what waits for this tab, which is closed. What still arrives for its results does not matter. */
+  leave() {
+    this.closed = true;
+    this.stopExport?.();
+    this.stopWaiting("the tab was closed");
+    for (const result of this.results) result.pages.clear();
+  }
+
+  /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
+  async waitFor<T>(work: () => Promise<T>, stop?: (why: string) => void): Promise<T> {
+    const loading = {};
+    if (stop) this.stops.add(stop);
+    else this.works.add(loading);
+    this.loads++;
     const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);
     try {
-      return await work;
+      // What ends in the browser waits by itself, right before it asks the server for something.
+      if (!stop) await this.settled();
+      return await work();
     } finally {
       clearTimeout(timer);
-      if (!--this.waiting) this.loading = false;
+      if (stop) this.stops.delete(stop);
+      else this.works.delete(loading);
+      if (!--this.loads) this.loading = false;
     }
   }
 
@@ -445,6 +566,8 @@ export class Tab {
     await this.table?.load();
   }
 }
+
+const soon = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 /** Commands that count rows without returning any. */
 const COUNTED = /^(insert|update|delete|merge|with|select|move|refresh)\b/i;
