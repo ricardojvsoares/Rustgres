@@ -391,7 +391,7 @@ for (const [how, sql, says, rows] of [
       await expect(cell(page, "1").first()).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(status(page)).toContainText("Cancelled");
-    }
+    } else await expect(page.getByRole("alert")).toContainText("division by zero");
     await page.getByRole("tab", { name: "Result", exact: true }).click();
     // The second time as well.
     for (const format of ["CSV", "JSON"]) {
