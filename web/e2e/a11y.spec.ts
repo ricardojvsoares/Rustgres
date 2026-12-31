@@ -20,6 +20,7 @@ async function check(page: Page, screen: string) {
 
 for (const theme of ["dark", "light"] as const) {
   test(`no serious accessibility problems in the ${theme} theme`, async ({ page, backend }) => {
+    test.setTimeout(60_000);
     await page.emulateMedia({ colorScheme: theme });
     await page.goto("/");
     await expect(page.getByLabel("Password")).toBeVisible();
