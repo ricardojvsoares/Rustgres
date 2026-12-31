@@ -505,3 +505,23 @@ test("each limit of duplicating is told, and what is just allowed goes in", asyn
   await grid.duplicate();
   expect(table.inserts).toHaveLength(500);
 });
+
+// Many cells
+
+test.each([
+  ["filled", 10_001, () => grid.fillDown(), 10_000],
+  ["set to NULL", 10_000, () => grid.setNull(), 10_000],
+  ["set", 10_000, () => grid.setAll("new", "stay"), 10_000],
+  ["duplicated", 9_000, () => grid.duplicate(), 9_000],
+])("as many cells as are allowed are %s without a long wait", async (_, rows, action, changed) => {
+  const columns = [column("id", { nullable: false }), ...Array.from({ length: 10 }, (_, i) => column(`c${i}`))];
+  many(rows, columns);
+  for (let i = 1; i <= 10; i++) table.set(result, 0, i, "top");
+  const before = table.count;
+  select(0, 1, rows - 1, 10);
+  const began = performance.now();
+  await action();
+  const took = performance.now() - began;
+  expect(table.count).toBeGreaterThanOrEqual(before + changed - 1);
+  expect(took).toBeLessThan(2_000);
+});
