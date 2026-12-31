@@ -1,7 +1,7 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
 import type { Later } from "../staging";
-import type { Cells, Shown } from "./cells.svelte";
+import { moved, type Cells, type Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
@@ -77,9 +77,12 @@ export class Editing {
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
     }
+    const isSame = this.cells.watch();
     const later = table.noteLater();
     try {
       await this.cells.load(top, bottom, "Nothing was changed");
+      // Another action whose rows came with these may have gone first, and have taken new rows away.
+      if (!isSame()) throw moved("Nothing was changed", table);
       // The text that is typed there is staged by its place, which must not move.
       if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
       // It would not show the change, which would be lost when the others are applied.

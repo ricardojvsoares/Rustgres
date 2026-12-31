@@ -61,7 +61,10 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   if (bottom - top >= MOST_ROWS) throw tooMuch("10,000 rows");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
+  const isSame = cells.watch();
   await cells.load(top, bottom, "Nothing was copied", signal);
+  // Another action whose rows came with these may have gone first, and have taken new rows away.
+  if (!isSame()) throw moved("Nothing was copied", table);
   // More rows can be added while long values are read.
   const { lead } = cells;
   const isHere = cells.stay();

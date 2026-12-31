@@ -63,6 +63,13 @@ beforeEach(() => {
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => void (copied = text) }, platform: "Win32" });
   vi.stubGlobal("document", { activeElement: null, body: {} });
 
+  show();
+  hold();
+});
+afterEach(() => vi.unstubAllGlobals());
+
+/** Two new rows, and so many pages, of which only the first one is here. */
+function show(pages = 2) {
   stops = new Set();
   const waitFor = (work: Promise<unknown>, stop?: (why: string) => void) => {
     if (stop) stops.add(stop);
@@ -72,7 +79,7 @@ beforeEach(() => {
   result = new Result("", tab);
   result.columns = COLUMNS as never;
   result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
-  Object.assign(result, { resultId: 1, total: 2 * PAGE });
+  Object.assign(result, { resultId: 1, total: pages * PAGE });
   tab.shown = result;
   table = new Table(() => tab, { oid: 1, kind: "table", schema: "public", name: "t" } as Table["object"]);
   Object.assign(table, { editable: true, meta: { columns: COLUMNS, primaryKey: ["id"] } });
@@ -80,11 +87,9 @@ beforeEach(() => {
   table.add();
   of = { tab, result, table };
   mount();
-  hold();
-});
-afterEach(() => vi.unstubAllGlobals());
+}
 
-const soon = () => new Promise((next) => setTimeout(next));
+const soon = () => new Promise((next) => setImmediate(next));
 function select(top: number, left: number, bottom = top, right = left) {
   grid.selection.move(top, left, false);
   grid.selection.move(bottom, right, true);
@@ -287,13 +292,14 @@ test("an action that waits does not take an earlier one for the user", async () 
 });
 
 test.each([
-  ["a value", () => table.set(result, ROW, A, "before")],
-  ["a deletion", () => table.remove(result, ROW, ROW)],
-])("%s that the user takes back while an action waits stays so", async (_, stage) => {
+  ["a value", A, () => table.set(result, ROW, A, "before")],
+  // From whichever cell.
+  ["a deletion", B, () => table.remove(result, ROW, ROW)],
+])("%s that the user takes back while an action waits stays so", async (_, column, stage) => {
   stage();
   const done = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
   await soon();
-  table.undo(result, ROW, A);
+  table.undo(result, ROW, column);
   arrive();
   expect(await done).toBe(`Nothing was pasted, ${CELLS}`);
   expect(table.count).toBe(2);
@@ -351,3 +357,100 @@ test("new rows of a paste are not mistaken for the stored ones that were there",
   expect(table.inserts.map(({ values }) => values)).toEqual([{}, { a: "x" }, { a: "y" }]);
   expect(table.value(result, TOP + 2, A)).toBe("mine");
 });
+
+test.each(["copy", "Set NULL", "Delete row"] as const)("rows that arrive for two actions at once do not move under %s", async (name) => {
+  // This one takes a new row away as soon as they are here.
+  const first = ACTIONS["Delete row"].start();
+  const second = ACTIONS[name].start().then(() => "done", (e: Error) => e.message);
+  await soon();
+  arrive();
+  await first;
+  const { changes } = table;
+  expect(await second).toBe(`${ACTIONS[name].nothing}, ${ROWS}`);
+  expect([table.changes, copied]).toEqual([changes, undefined]);
+});
+
+/** What the mix below does. A stored row is counted from the first one, because new rows can come above it. */
+interface Step {
+  kind: string;
+  from: { row: number; isNew: boolean };
+  to: { row: number; isNew: boolean };
+  left: number;
+  right: number;
+  text: string;
+  end?: string;
+}
+const MIXED: Record<string, (step: Step) => Promise<void> | void> = {
+  paste: ({ text }) => grid.paste(text),
+  "Set NULL": () => grid.editing.setNull(),
+  "Delete row": () => grid.editing.deleteRows(),
+  typing: ({ text, left }) => table.set(result, grid.selection.cursor.row, left, text),
+  undo: ({ left }) => table.undo(result, grid.selection.cursor.row, left),
+};
+const placed = (row: number) => ({ row: row < table.inserts.length ? row : row - table.inserts.length, isNew: row < table.inserts.length });
+async function take(step: Step) {
+  const at = ({ row, isNew }: Step["from"]) => (isNew ? row : row + table.inserts.length);
+  select(at(step.to), step.right, at(step.from), step.left);
+  step.end = await Promise.resolve(MIXED[step.kind]!(step)).then(() => "done", (e: Error) => e.message);
+}
+const staged = () => ({
+  inserts: table.inserts.map(({ values }) => values),
+  rows: Object.fromEntries([...table.changes.rows].map(([id, change]) => [id, change.type === "update" ? change.set : change.type]).sort()),
+});
+
+test("whatever order the answers come in, it is as if each action had been done at once or not at all", async () => {
+  let seed = 1;
+  const random = (below: number) => (seed = (seed * 48_271) % 2_147_483_647) % below;
+  const ends = { done: 0, refused: 0 };
+  for (let round = 0; round < 100; round++) {
+    show(4);
+    /** Opens the way for a page. */
+    const gates = new Map<number, () => void>();
+    const doors = [1, 2, 3].map((page) => new Promise<void>((open) => gates.set(page, open)));
+    const rowsAt = (offset: number) => {
+      const lines = [...Array.from({ length: PAGE }, (_, i) => row(offset + i)), { type: "tx", state: "auto" }];
+      return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+    };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+      await doors[offset / PAGE - 1];
+      return rowsAt(offset);
+    });
+    const open = async (page: number) => {
+      gates.get(page)!();
+      gates.delete(page);
+      for (let i = 0; i < 4; i++) await soon();
+    };
+
+    const steps: Step[] = [];
+    const work: Promise<void>[] = [];
+    for (let i = 0; i < 7; i++) {
+      const kind = Object.keys(MIXED)[random(Object.keys(MIXED).length)]!;
+      const [top, left] = [random(8), A + random(2)];
+      const isOne = kind === "typing" || kind === "undo";
+      const bottom = isOne ? top : random(4) * PAGE + 8 + random(4);
+      // Taking back a cell without a change takes back its whole row, which depends on what has arrived by then.
+      if (kind === "undo" && !(table.state(result, top) === "removed" || top < table.inserts.length || table.value(result, top, left) !== undefined)) continue;
+      const step = { kind, from: placed(top), to: placed(bottom), left, right: isOne || left === B ? left : A + random(2), text: `${kind} ${i}` };
+      steps.push(step);
+      work.push(take(step));
+      await soon();
+      if (gates.size && !random(3)) await open([...gates.keys()][random(gates.size)]!);
+    }
+    for (const page of [...gates.keys()]) await open(page);
+    await Promise.all(work);
+    const now = staged();
+    expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
+
+    // The same without a wait, in the order that they were asked for, and without those that did nothing.
+    show(4);
+    vi.stubGlobal("fetch", async (url: string) => rowsAt(Number(new URL(url, "http://x").searchParams.get("offset"))));
+    for (const step of steps) {
+      ends[step.end === "done" ? "done" : "refused"]++;
+      if (step.end === "done") await take({ ...step });
+    }
+    expect(now, `round ${round}: ${JSON.stringify(steps)}`).toEqual(staged());
+  }
+  // Otherwise the mix would prove little.
+  expect(Math.min(ends.done, ends.refused)).toBeGreaterThan(100);
+}, 60_000);
