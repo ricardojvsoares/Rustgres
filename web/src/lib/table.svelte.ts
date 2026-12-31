@@ -30,10 +30,12 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** The column that these rows should have been sorted by, but that the table no longer has. */
+  lostSort = $state<string>();
 
   /** New rows, shown before the others. */
   inserts = $state.raw<{ id: string; values: Values }[]>([]);
-  /** Updates and deletes by primary key. */
+  /** Updates and deletes by row: see `identity`. */
   private staged = $state.raw<ReadonlyMap<string, Exclude<Change, { type: "insert" }>>>(new Map());
 
   /** The statements under review. */
@@ -60,12 +62,22 @@ export class Table {
   async load() {
     this.discard();
     this.outdated = undefined;
+    this.lostSort = undefined;
     await this.tab().browse({
       schema: this.object.schema,
       table: this.object.name,
       filter: this.filter || null,
       sort: this.sort,
     });
+  }
+
+  /** Takes over what the server says about the table before its rows. It does not sort by a column that is gone. */
+  describe({ editable, reason, meta }: Pick<Table, "editable" | "reason"> & { meta: TableMeta }) {
+    Object.assign(this, { editable, reason, meta });
+    const { sort } = this;
+    if (!sort || meta.columns.some(({ name }) => name === sort.column)) return;
+    this.lostSort = sort.column;
+    this.sort = null;
   }
 
   /** Loads again, after asking about changes that would be lost. */
@@ -104,13 +116,17 @@ export class Table {
     return this.meta?.columns[index];
   }
 
-  /** The row's primary key and version, or `null` while it is not loaded. */
+  /**
+   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart,
+   * because those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   */
   private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
     const cells = result.row(row - this.inserts.length);
     if (!cells || !this.meta) return null;
     const { columns, primaryKey } = this.meta;
     const key = primaryKey.map((name) => cells[columns.findIndex((c) => c.name === name)] as string);
-    return { id: JSON.stringify(key), key, xmin: cells[columns.length] as string };
+    const xmin = cells[columns.length] as string;
+    return { id: JSON.stringify([...key, xmin]), key, xmin };
   }
 
   private change(result: Result, row: number) {

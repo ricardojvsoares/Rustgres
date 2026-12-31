@@ -138,10 +138,13 @@ export class Tab {
     return this.dirty && (this.saveFailed || this.saving !== null || this.sql.length >= KEEPALIVE_LIMIT);
   }
 
-  /** Takes over what the server has saved, unless there is unsaved text here. */
-  refresh(saved: { title: string; sql: string; revision: number; tx?: Tx }) {
+  /**
+   * Takes over what the server has saved, unless there is unsaved text here. `settled` says that there was none
+   * when the server was asked. Otherwise, its answer can be older than what is here.
+   */
+  refresh(saved: { title: string; sql: string; revision: number; tx?: Tx }, settled: boolean) {
     this.tx = saved.tx ?? "auto";
-    if (this.dirty || this.revision === saved.revision) return;
+    if (!settled || this.unsaved || this.revision === saved.revision) return;
     this.title = saved.title;
     this.sql = saved.sql;
     this.revision = saved.revision;
@@ -158,9 +161,9 @@ export class Tab {
     return this.running || this.exporting || this.loading || !!this.importing?.busy;
   }
 
-  /** Whether the server does not have the tab as it is here. */
+  /** Whether the server may not have the tab as it is here. */
   get unsaved() {
-    return this.dirty || !this.isEditor;
+    return this.dirty || this.saving !== null || !this.isEditor;
   }
 
   rename(title: string) {
@@ -273,10 +276,7 @@ export class Tab {
         }
         switch (event.type) {
           case "table":
-            if (this.table) {
-              const { editable, reason, meta } = event;
-              Object.assign(this.table, { editable, reason, meta });
-            }
+            this.table?.describe(event);
             break;
           case "statement":
             sql = event.sql;

@@ -87,6 +87,9 @@
       <button onclick={() => report(table.reload())}><Icon name="refresh" />Reload rows</button>
     </p>
   {/if}
+  {#if table.lostSort !== undefined && table.view === "data"}
+    <p class="lost" role="status">The table has no column "{table.lostSort}" any more, so its rows are not sorted by it.</p>
+  {/if}
   <div class="body">
     {#if table.view === "details"}
       <Details connectionId={tab.connectionId} object={table.object} />
@@ -107,7 +110,7 @@
 
 <style>
   .table { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  .outdated { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--selected); color: var(--on-selected); }
+  .outdated, .lost { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--selected); color: var(--on-selected); }
   .outdated button { color: var(--text); }
   .bar { display: flex; flex: none; align-items: center; gap: 6px; min-width: 0; height: 44px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
   [role="tablist"] { display: flex; align-self: stretch; }
