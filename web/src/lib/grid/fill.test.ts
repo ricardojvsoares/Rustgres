@@ -375,7 +375,8 @@ test.each<[string | null, object | null]>([
 
 test.each<[string, () => void]>([
   ["the user went on elsewhere", () => vi.stubGlobal("document", { activeElement: {}, body: {} })],
-  ["the cursor moved", () => grid.selection.move(0, 1, false)],
+  ["the cursor moved to another row", () => grid.selection.move(0, 1, false)],
+  ["the cursor moved to another column", () => grid.selection.move(PAGE - 1, 2, false)],
   ["the rows moved", () => table.add()],
   ["another result is shown", () => (tab.shown = new Result("", tab))],
   ["another cell is edited", () => (grid.editing.open = { value: "other", all: false })],

@@ -67,7 +67,7 @@ export async function setAll(grid: GridState, value: string | null, stays: boole
     await change(grid, value, before, at);
   } catch (e) {
     const { cursor } = selection;
-    const isSame = cells.lead === at.lead && of.tab.shown === at.result && at.result.grid === grid.tools
+    const isSame = cells.lead === at.lead && of.tab.shown === at.result
       && cursor.row === row && cursor.column === column && of.table!.state(at.result, row) !== "removed";
     const isFree = stays && !editing.open && !of.table!.review && document.activeElement === view.box;
     if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
