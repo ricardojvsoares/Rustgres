@@ -6,7 +6,7 @@ import { applied, button, cell, command, menuItem, run, treeItem } from "./helpe
 
 const grid = (page: Page) => page.getByRole("grid");
 const alert = (page: Page) => page.getByRole("alert");
-const said = (page: Page) => page.getByRole("status", { name: "Paste" });
+const said = (page: Page) => page.getByRole("status", { name: "Last action" });
 const remark = (page: Page) => page.getByRole("status", { name: "Remark" });
 const review = (page: Page) => page.getByRole("button", { name: /^Review/ });
 const selected = (page: Page) => page.locator("[role=gridcell][aria-selected=true]");

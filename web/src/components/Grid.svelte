@@ -81,7 +81,7 @@
 <svelte:document onpaste={pasted} />
 
 <div class="wrap">
-  <p class="sr-only" role="status" aria-label="Paste">{grid.said}</p>
+  <p class="sr-only" role="status" aria-label="Last action">{grid.said}</p>
   {#if result.expired}
     <div class="banner" role="status">
       <span>This result is closed, so no more rows can be loaded.</span>

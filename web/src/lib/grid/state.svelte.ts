@@ -1,5 +1,6 @@
 import { report } from "../app.svelte";
 import type { GridTools } from "../result.svelte";
+import type { Aim } from "./action";
 import { Cells, type Shown } from "./cells.svelte";
 import { Columns } from "./columns.svelte";
 import { copy } from "./copy";
@@ -19,10 +20,10 @@ export class GridState {
   /** The value that is shown in full. */
   viewed = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
 
-  /** What a screen reader says about the last paste. */
+  /** What a screen reader says about the last action. */
   said = $state("");
-  /** Ends with the last paste, however that ends. */
-  private pasted = Promise.resolve();
+  /** Ends with the last action, however that ends. */
+  private acted = Promise.resolve();
 
   /** Belongs to the component that creates it, and ends with it. `id` is unique on the page. */
   constructor(
@@ -73,11 +74,15 @@ export class GridState {
     this.viewed = { column: info.name, typeName: info.typeName, ...(await this.cells.full(row, column)) };
   }
 
-  /** Pastes a text, after the pastes that are not over yet. So the later one wins. */
-  paste(text: string, at?: Parameters<typeof paste>[3]): Promise<void> {
-    const work = paste(this, text, this.pasted, at);
-    this.pasted = Promise.allSettled([this.pasted, work]).then(() => {});
+  /** Begins an action, which waits for those that are not over yet. So the later one wins. */
+  private act(begin: (before: Promise<void>) => Promise<void>): Promise<void> {
+    const work = begin(this.acted);
+    this.acted = Promise.allSettled([this.acted, work]).then(() => {});
     return work;
+  }
+
+  paste(text: string, at?: Aim): Promise<void> {
+    return this.act((before) => paste(this, text, before, at));
   }
 
   readonly tools: GridTools = {
