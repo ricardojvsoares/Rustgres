@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
+import type { Later } from "../staging";
 import type { Cells, Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
@@ -39,10 +40,12 @@ export class Editing {
     const table = this.of.table!;
     const { moves } = this.selection;
     const isSame = this.cells.watch();
-    const full = await this.cells.open(row, column);
+    const later = table.noteLater();
+    const full = await this.cells.open(row, column).finally(later.end);
     // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
     if (!full || !isSame() || this.selection.moves !== moves || this.open) return;
-    if (table.state(result, row) === "removed") return;
+    const name = table.column(column)!.name;
+    if (table.state(result, row) === "removed" || table.wasChanged(later, result, row, [name])) return;
     const { value, incomplete } = full;
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
     else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
@@ -62,11 +65,11 @@ export class Editing {
   }
 
   /**
-   * Has every selected row loaded, and then lets `act` change them, or fails. Does nothing when
+   * Has every selected row loaded, and then lets `act` change these columns of them, or fails. Does nothing when
    * there is no row, or too many to change.
    */
-  private async change(act: (top: number, bottom: number) => void) {
-    const { tab } = this.of;
+  private async change(columns: number[], act: (top: number, bottom: number, later: Later) => void) {
+    const { tab, result } = this.of;
     const table = this.of.table!;
     if (!this.cells.total) return;
     const { top, bottom } = this.selection.range;
@@ -74,16 +77,23 @@ export class Editing {
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
     }
+    const later = table.noteLater();
     try {
       await this.cells.load(top, bottom, "Nothing was changed");
       // The text that is typed there is staged by its place, which must not move.
       if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
       // It would not show the change, which would be lost when the others are applied.
       if (table.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
-      act(top, bottom);
+      const names = columns.map((column) => table.column(column)!.name);
+      if (range(top, bottom + 1).some((row) => table.wasChanged(later, result, row, names))) {
+        throw new Error("Nothing was changed, because you changed one of these cells meanwhile.");
+      }
+      act(top, bottom, later);
     } catch (e) {
       // With the tab, everything that could be changed is gone.
       if (!tab.closed) throw e;
+    } finally {
+      later.end();
     }
   }
 
@@ -91,9 +101,9 @@ export class Editing {
     const focus = this.view.focusLater();
     const { left, right } = this.selection.range;
     const columns = range(left, right + 1);
-    await this.change((top, bottom) => {
+    await this.change(columns, (top, bottom, later) => {
       if (!columns.every((column) => this.writable(column))) return;
-      this.of.table!.setNull(this.of.result, top, bottom, columns);
+      this.of.table!.setNull(this.of.result, top, bottom, columns, later);
       focus();
     });
   }
@@ -112,7 +122,8 @@ export class Editing {
     const { cells, selection } = this;
     const { moves } = selection;
     const focus = this.view.focusLater();
-    await this.change((top, bottom) => {
+    const everywhere = range(0, this.of.table!.meta!.columns.length);
+    await this.change(everywhere, (top, bottom) => {
       const { lead } = cells;
       this.of.table!.remove(this.of.result, top, bottom);
       if (selection.moves === moves) return this.stay(focus);

@@ -452,6 +452,7 @@ test("where the clipboard cannot be read, the menu names the keys", async () => 
   vi.stubGlobal("navigator", { platform: "Win32" });
   await expect(pasteClipboard(grid)).rejects.toThrow(why);
   expect(table.count).toBe(0);
+  expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
 });
 
 test("a paste is refused while no rows are here yet", async () => {

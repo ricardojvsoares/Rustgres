@@ -137,6 +137,7 @@ const DONE = "done";
 /** Without a message. */
 const QUIET = "quiet";
 const ROWS = "because the rows changed meanwhile.";
+const CELLS = "because you changed one of these cells meanwhile.";
 const REVIEW = "because the review was opened meanwhile.";
 const EDITED = "because a cell is being edited.";
 const CLOSED = "because the tab was closed.";
@@ -155,6 +156,10 @@ const CASES: [string, () => void, [string, string, string, string, string, strin
   ["something else is selected", () => select(PAGE - 5, B, PAGE - 6), [DONE, DONE, DONE, DONE, QUIET, DONE]],
   ["the same is selected again", () => (select(0, 0), select(ROW, B)), [DONE, DONE, DONE, DONE, QUIET, DONE]],
   ["a cell is being typed in", () => (grid.editing.open = { value: null, typed: "m" }), [DONE, EDITED, EDITED, EDITED, QUIET, DONE]],
+  ["a cell of these was typed in", () => [A, B].forEach((column) => table.set(result, ROW, column, "mine")), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
+  ["a cell of these was set to NULL", () => table.setNull(result, ROW, ROW, [A, B]), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
+  ["a new row of these was typed in", () => table.set(result, TOP, A, "mine"), [DONE, CELLS, CELLS, CELLS, DONE, DONE]],
+  ["another cell of the same row was typed in", () => table.set(result, ROW, 0, "mine"), [DONE, DONE, DONE, CELLS, DONE, DONE]],
   ["a cell of another row was typed in", () => table.set(result, 0, A, "mine"), [DONE, DONE, DONE, DONE, DONE, DONE]],
   ["one of the rows was deleted", () => table.remove(result, ROW, ROW), [DONE, DONE, DONE, DONE, QUIET, DONE]],
   ["one of the rows was typed in and then deleted", () => {
@@ -216,6 +221,8 @@ for (const [i, name] of (Object.keys(ACTIONS) as Name[]).entries()) {
         expect(copied).toBeUndefined();
       }
       expect(app.notice).toBeNull();
+      // Nothing is noted any more for an action that is over.
+      expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
       if (grid !== first) expect(grid.said).toBe("");
     });
   });
@@ -243,6 +250,64 @@ test("who went to a new row above the deleted ones stays there", async () => {
   await soon();
   expect(table.inserts).toHaveLength(2);
   expect(grid.selection.cursor).toEqual({ row: 1, column: A });
+});
+
+test("a change to the last of the rows counts, too", async () => {
+  Object.assign(result, { total: 3 * PAGE });
+  arrive();
+  await result.pages.fetch(2 * PAGE, 2 * PAGE);
+  hold();
+  const last = 2 * PAGE + 9;
+  select(TOP, A, last);
+  const done = grid.editing.setNull().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.set(result, last, A, "mine");
+  arrive();
+  expect(await done).toBe(`Nothing was changed, ${CELLS}`);
+});
+
+test("of two actions that wait, the later one wins, also when it writes what is there already", async () => {
+  const first = ACTIONS["Set NULL"].start();
+  const paste = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
+  const last = ACTIONS["Set NULL"].start();
+  await soon();
+  arrive();
+  await Promise.all([first, last]);
+  expect(await paste).toBe(`Nothing was pasted, ${CELLS}`);
+  expect(cellsOf(A)).toEqual([null, null, null]);
+});
+
+test("an action that waits does not take an earlier one for the user", async () => {
+  const first = ACTIONS["Set NULL"].start();
+  const second = ACTIONS.paste.start();
+  await soon();
+  arrive();
+  await Promise.all([first, second]);
+  expect(cellsOf(A)).toEqual(["x", "x", "x"]);
+});
+
+test.each([
+  ["a value", () => table.set(result, ROW, A, "before")],
+  ["a deletion", () => table.remove(result, ROW, ROW)],
+])("%s that the user takes back while an action waits stays so", async (_, stage) => {
+  stage();
+  const done = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.undo(result, ROW, A);
+  arrive();
+  expect(await done).toBe(`Nothing was pasted, ${CELLS}`);
+  expect(table.count).toBe(2);
+});
+
+test("what the user takes back in another column does not stop an action", async () => {
+  table.set(result, ROW, A, "before");
+  table.set(result, ROW, B, "before");
+  const done = ACTIONS.paste.start();
+  await soon();
+  table.undo(result, ROW, B);
+  arrive();
+  await done;
+  expect(cellsOf(A)).toEqual(["x", "x", "x"]);
 });
 
 test("a copy that waits for a long value ends with its grid", async () => {
@@ -273,4 +338,16 @@ test("a paste says nothing when its tab was closed before the clipboard was read
   await done;
   expect(app.notice).toBeNull();
   expect(table.value(result, ROW, A)).toBeUndefined();
+});
+
+test("new rows of a paste are not mistaken for the stored ones that were there", async () => {
+  const give = clipboard();
+  select(TOP, A);
+  const done = pasteClipboard(grid);
+  // The second line becomes a new row, where this one is now.
+  table.set(result, TOP + 1, A, "mine");
+  give("x\ny");
+  await done;
+  expect(table.inserts.map(({ values }) => values)).toEqual([{}, { a: "x" }, { a: "y" }]);
+  expect(table.value(result, TOP + 2, A)).toBe("mine");
 });

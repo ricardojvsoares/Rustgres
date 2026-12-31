@@ -1,7 +1,7 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
 import { shortcutText } from "../shortcut";
-import type { Line } from "../staging";
+import type { Later, Line } from "../staging";
 import type { Table } from "../table.svelte";
 import { moved, type Shown } from "./cells.svelte";
 import { cellsOf, MOST_PASTED, type Copied } from "./clipboard";
@@ -31,7 +31,7 @@ interface Place {
 
 function aim({ of, cells, selection, view }: GridState) {
   return {
-    tab: of.tab, table: of.table, lead: cells.lead, isSame: cells.watch(),
+    tab: of.tab, table: of.table, lead: cells.lead, isSame: cells.watch(), later: of.table?.noteLater(),
     chosen: { ...selection.range }, moves: selection.moves, focus: view.focusLater(),
   };
 }
@@ -43,6 +43,7 @@ export async function pasteClipboard(grid: GridState) {
   try {
     text = await navigator.clipboard.readText();
   } catch {
+    at.later?.end();
     // Without HTTPS there is nothing to ask. Elsewhere the user can refuse it.
     throw new Error(`Nothing was pasted, because the browser does not let Rustgres read the clipboard. Select the cell and press ${shortcutText("Ctrl+V")}.`);
   }
@@ -53,7 +54,15 @@ export async function pasteClipboard(grid: GridState) {
  * Stages the cells of a text where it was asked for. All of them or nothing. It begins once `before` has ended,
  * which never fails.
  */
-export async function paste(grid: GridState, text: string, before: Promise<void>, { tab, table, lead, isSame, chosen, moves, focus }: Aim = aim(grid)) {
+export async function paste(grid: GridState, text: string, before: Promise<void>, at: Aim = aim(grid)) {
+  try {
+    await pasteAt(grid, text, before, at);
+  } finally {
+    at.later?.end();
+  }
+}
+
+async function pasteAt(grid: GridState, text: string, before: Promise<void>, { tab, table, lead, isSame, later, chosen, moves, focus }: Aim) {
   const { of, cells, selection, editing } = grid;
   // With the tab, everything that could be changed is gone.
   if (tab.closed) return;
@@ -81,7 +90,7 @@ export async function paste(grid: GridState, text: string, before: Promise<void>
   const at = await tab.waitFor(ready, (why) => stop.abort(why));
   check();
   const wasEmpty = !cells.total;
-  const { written, remark } = stage(of, table, at, lines, lead);
+  const { written, remark } = stage(of, table, at, lines, lead, later!);
   // Who selected something else meanwhile goes on there. What they type next must not land in what was pasted.
   if (wasEmpty || selection.moves === moves) selection.select(at);
   else selection.follow(lead, at.added);
@@ -149,7 +158,7 @@ async function place({ of, cells }: GridState, chosen: Aim["chosen"], lines: Cop
 }
 
 /** Writes the lines there, all at once. Returns how many cells that were, and what the user should know. */
-function stage({ result }: Shown, table: Table, { top, left, height, width, added, single }: Place, lines: Copied, lead: number) {
+function stage({ result }: Shown, table: Table, { top, left, height, width, added, single }: Place, lines: Copied, lead: number, later: Later) {
   const columns = range(left, left + width).map((column) => table.column(column)!);
   const kept = columns.map((_, i) => i).filter((i) => columns[i]!.writable);
   const filled = columns.filter(({ writable }) => !writable).map(({ name }) => name);
@@ -162,6 +171,10 @@ function stage({ result }: Shown, table: Table, { top, left, height, width, adde
     const isNew = i >= height - added || top + i < lead;
     // A shorter line leaves the other cells as they are.
     const given = line ? kept.filter((column) => column < line.length) : kept;
+    const isThere = i < height - added;
+    if (isThere && table.wasChanged(later, result, top + i, given.map((column) => columns[column]!.name))) {
+      throw new Error("Nothing was pasted, because you changed one of these cells meanwhile.");
+    }
     if (!isNew && table.state(result, top + i) === "removed") removed++;
     else written += given.length;
     return Object.fromEntries(given.map((column) => {
@@ -171,7 +184,7 @@ function stage({ result }: Shown, table: Table, { top, left, height, width, adde
       return [name, value === null && isNew && !nullable ? undefined : value];
     }));
   });
-  table.write(result, top, values.slice(0, height - added), values.slice(height - added));
+  table.write(result, top, values.slice(0, height - added), values.slice(height - added), later);
 
   const remark = [
     filled.length && `Pasted without ${filled.join(", ")}, because Postgres sets ${filled.length === 1 ? "this column" : "these columns"} itself.`,

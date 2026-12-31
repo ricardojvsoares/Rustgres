@@ -326,6 +326,22 @@ test("what is typed below while a paste waits goes into its own cell", async ({ 
   await expect(review(page)).toHaveText(/Review 1 change/);
 });
 
+test("a paste does not overwrite what was changed while it waited", async ({ workspace: page, backend }) => {
+  await open(page, backend, MANY, "many");
+  await select(page, [0, 1]);
+  const { asked, go } = await hold(page);
+  await paste(page, lines(700));
+  await asked;
+  await cell(page, "name 3").click();
+  await page.keyboard.type("mine");
+  await page.keyboard.press("Enter");
+  go();
+  await expect(alert(page)).toContainText("Nothing was pasted, because you changed one of these cells meanwhile.");
+  await expect(at(page, 2, 1)).toHaveText("mine");
+  await apply(page);
+  expect(await backend.sql("select id, name from many where name not like 'name %'")).toEqual([["3", "mine"]]);
+});
+
 /** Selects two new rows and the stored ones down to the 1990th, and deletes them, which has to wait for rows. */
 async function deleteMany(page: Page, backend: Backend) {
   await open(page, backend, MANY, "many");
