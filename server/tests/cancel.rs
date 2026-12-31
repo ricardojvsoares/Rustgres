@@ -1136,10 +1136,10 @@ async fn a_plan_that_is_stopped_early_is_not_made() {
 
 const COUNTED: &str = "create table t(a int, b int); insert into t values (1, 0), (2, 0)";
 
-fn applying(
-    session: &Arc<Session>,
-    statements: &[&str],
-) -> JoinHandle<Result<(), (Option<usize>, FailKind, String)>> {
+/// Which statement failed, if it was one, and what the user reads.
+type Told = (Option<usize>, FailKind, String);
+
+fn applying(session: &Arc<Session>, statements: &[&str]) -> JoinHandle<Result<(), Told>> {
     let session = session.clone();
     let statements: Vec<String> = statements.iter().map(|&s| s.to_owned()).collect();
     tokio::spawn(async move {
