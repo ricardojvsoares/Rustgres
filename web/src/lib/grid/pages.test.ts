@@ -93,3 +93,18 @@ test("clear ignores replies that arrive late", async () => {
   expect(cache.row(0)).toBeUndefined();
   expect(cache.size).toBe(0);
 });
+
+test("nothing more is asked for once the cache was cleared", async () => {
+  const asked: number[] = [];
+  let answer!: () => void;
+  const cache = new PageCache((offset) => {
+    asked.push(offset);
+    return new Promise((done) => (answer = () => done([])));
+  });
+  cache.onError = () => expect.unreachable();
+  const work = cache.fetch(0, 3 * PAGE);
+  cache.clear();
+  answer();
+  await work;
+  expect(asked).toEqual([0]);
+});
