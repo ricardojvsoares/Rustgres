@@ -19,6 +19,9 @@ export class GridState {
   /** The value that is shown in full. */
   viewed = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
 
+  /** Counts the values that were asked for. */
+  private views = 0;
+
   /** What a screen reader says about the last paste. */
   said = $state("");
   /** Ends with the last paste, however that ends. */
@@ -65,13 +68,14 @@ export class GridState {
     focus();
   }
 
-  /** Shows the value at the cursor in full. */
+  /** Shows the value at the cursor in full. The one that was asked for last counts. */
   async viewValue() {
     const { row, column } = this.selection.cursor;
     const info = this.of.result.columns[column];
     if (!info || !this.cells.has(row)) return;
+    const view = ++this.views;
     const full = await this.cells.open(row, column);
-    if (full) this.viewed = { column: info.name, typeName: info.typeName, ...full };
+    if (full && view === this.views) this.viewed = { column: info.name, typeName: info.typeName, ...full };
   }
 
   /** Pastes a text, after the pastes that are not over yet. So the later one wins. */

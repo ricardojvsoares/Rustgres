@@ -358,6 +358,20 @@ test("new rows of a paste are not mistaken for the stored ones that were there",
   expect(table.value(result, TOP + 2, A)).toBe("mine");
 });
 
+test("of two values that are looked at, the later one stays", async () => {
+  select(ROW, B);
+  const first = grid.viewValue();
+  await soon();
+  const arrived = arrive;
+  hold();
+  select(TOP + 1, B);
+  await grid.viewValue();
+  expect(grid.viewed?.value).toBe("b0");
+  arrived();
+  await first;
+  expect(grid.viewed?.value).toBe("b0");
+});
+
 test.each(["copy", "Set NULL", "Delete row"] as const)("rows that arrive for two actions at once do not move under %s", async (name) => {
   // This one takes a new row away as soon as they are here.
   const first = ACTIONS["Delete row"].start();
