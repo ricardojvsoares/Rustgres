@@ -182,7 +182,7 @@ test("a jump host is removed, and the others keep what was written", async ({ pa
   await expect(one.byPassword).toBeChecked();
   await expect(one.password).toHaveValue("typed");
   await expect(last.group.getByRole("radio", { name: "Private key" })).toBeChecked();
-  await button(page, "Remove jump host 1").click();
+  await button(page, "Remove jump host 1").press("Enter");
   await expect(removes(page)).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "SSH server" })).toHaveCount(0);
 
@@ -198,6 +198,48 @@ test("a jump host is removed, and the others keep what was written", async ({ pa
   await accept(page);
   await expect(tunnel(page)).toHaveCount(0);
   expect((await saved(backend)).ssh).toMatchObject({ host: HOST, port: 26, through: null });
+});
+
+test("a key that is held adds or removes only one jump host", async ({ page, backend }) => {
+  await login(page);
+  await fillDatabase(page, backend);
+  await tunnel(page).check();
+  const hold = async () => {
+    for (let i = 0; i < 5; i++) {
+      await page.keyboard.down("Enter");
+      await page.waitForTimeout(50);
+    }
+    await page.keyboard.up("Enter");
+  };
+  await add(page).click();
+  await add(page).focus();
+  await hold();
+  await expect(removes(page)).toHaveCount(2);
+  await expect(fields(page, "Jump host 2").host).toBeFocused();
+  await button(page, "Remove jump host 2").focus();
+  await hold();
+  await expect(removes(page)).toHaveCount(1);
+  await expect(add(page)).toBeFocused();
+  // The form was not sent either, which would mark what is missing.
+  await expect(page.locator("[aria-invalid=true]")).toHaveCount(0);
+  await add(page).press("Enter");
+  await expect(removes(page)).toHaveCount(2);
+});
+
+test("a double click removes only one jump host", async ({ page, backend }) => {
+  await page.setViewportSize({ width: 1280, height: 2000 });
+  await backend.connect({ ssh: await far(backend, { first: {} }) });
+  await login(page);
+  await edit(page);
+  const remove = button(page, "Remove jump host 1");
+  const { x, y, width, height } = (await remove.boundingBox())!;
+  const at = [x + width / 2, y + height / 2] as const;
+  await page.mouse.click(...at, { clickCount: 2, delay: 30 });
+  await expect(removes(page)).toHaveCount(1);
+  // The next one is at the same place, and can be removed a little later.
+  await page.waitForTimeout(1000);
+  await page.mouse.click(...at);
+  await expect(removes(page)).toHaveCount(0);
 });
 
 test("jump hosts stay as they are while something goes on", async ({ page, backend }) => {

@@ -6,6 +6,8 @@
 <script lang="ts">
   import { tick } from "svelte";
   import type { SavedSsh } from "../lib/api";
+  import { doubleClicks } from "../lib/clicks";
+  import { ignoreHeldKey } from "../lib/dialog";
   import { knownKey, sshFields, ways, type Confirmed, type SshFields as Fields, type SshProblems } from "../lib/ssh";
   import SshFields from "./SshFields.svelte";
 
@@ -28,10 +30,14 @@
 
   let list: HTMLElement;
   let add = $state<HTMLButtonElement>();
+  /** The next server moves to the place of the one that was removed. */
+  const clicks = doubleClicks();
 
   /** The new one is the last before the SSH server, so the others are still reached as before. */
   async function insert() {
     if (busy) return;
+    // The focus moves on, to where a key that is still held would send the form.
+    ignoreHeldKey();
     const n = servers.length - 1;
     servers.splice(n, 0, sshFields());
     problems = [];
@@ -39,8 +45,10 @@
     list.querySelector<HTMLElement>(`#jump${n + 1}-host`)?.focus();
   }
 
-  async function remove(n: number) {
-    if (busy) return;
+  async function remove(n: number, event: MouseEvent) {
+    if (busy || clicks.isSecond(event)) return;
+    clicks.begin(event);
+    ignoreHeldKey();
     servers.splice(n, 1);
     problems = [];
     await tick();
@@ -59,7 +67,7 @@
       confirmed={knownKey(way, saved, confirmed)}
       {busy}
       {reading}
-      remove={() => remove(n)}
+      remove={(event) => remove(n, event)}
     />
   {/each}
   {#if servers.length <= JUMPS}

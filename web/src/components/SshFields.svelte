@@ -17,7 +17,7 @@
     busy: boolean;
     /** Told about a file that is being read. */
     reading: (work: Promise<void>) => void;
-    remove: () => void;
+    remove: (event: MouseEvent) => void;
   }
   let { ssh = $bindable(), way, jump, saved, problems, confirmed, busy, reading, remove }: Props = $props();
 

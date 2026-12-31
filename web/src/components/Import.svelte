@@ -3,6 +3,7 @@
   import { ApiFail, errorText, keyChanged } from "../lib/api";
   import { report } from "../lib/app.svelte";
   import { catalog } from "../lib/catalog.svelte";
+  import { doubleClicks } from "../lib/clicks";
   import { ENCODINGS, type Encoding, type FileType } from "../lib/import/decode";
   import { ImportState, problemsOf } from "../lib/import/state.svelte";
   import type { End, Now } from "../lib/import/transfer";
@@ -83,11 +84,8 @@
   /** The first one that can be used now. */
   const focusFirst = () => box.querySelector<HTMLElement>("[data-first]:not(:disabled)")?.focus();
 
-  /** Where and when the review was asked for with the mouse. */
-  let pressed = { x: 0, y: 0, at: -Infinity };
-  /** Whether this is the second half of a double click there. It would confirm what nobody has seen. */
-  const again = ({ clientX, clientY, detail, timeStamp }: MouseEvent) =>
-    detail > 0 && timeStamp - pressed.at < 1000 && Math.hypot(clientX - pressed.x, clientY - pressed.y) < 8;
+  /** A double click on the button for the review must not confirm what nobody has seen. */
+  const clicks = doubleClicks();
 
   /** The focus moves on to the next button. A key that is still held must not press that one too. */
   function hold(event: KeyboardEvent) {
@@ -96,7 +94,7 @@
   }
 
   function review(event: MouseEvent) {
-    pressed = { x: event.clientX, y: event.clientY, at: event.timeStamp };
+    clicks.begin(event);
     report(screen.review());
   }
 
@@ -154,7 +152,7 @@
         class="primary"
         data-first={step.sql ? "" : undefined}
         disabled={!step.sql}
-        onclick={(event) => again(event) || report(screen.run())}
+        onclick={(event) => clicks.isSecond(event) || report(screen.run())}
       >Import</button>
     </header>
     <div class="scroll">
