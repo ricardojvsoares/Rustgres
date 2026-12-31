@@ -1,5 +1,5 @@
 import type { Cell } from "../api";
-import { act, aim, checkCount, number, type Aim, type Words } from "./action";
+import { act, aim, changed, checkCount, number, type Aim, type Words } from "./action";
 import { MOST_PASTED } from "./clipboard";
 import { inFull } from "./copy";
 import { range } from "./scroll";
@@ -23,6 +23,7 @@ export async function fillDown(grid: GridState, before: Promise<void>) {
     const { table } = grid.of;
     const places = range(left, right + 1).filter((column) => table!.column(column)!.writable);
     const [values] = await valuesOf(grid, FILL, [top], places, height, signal);
+    checkSource(grid, FILL, at, [top], places);
     const line = Array<string | null | undefined>(width).fill(undefined);
     places.forEach((column, i) => (line[column - left] = values![i]));
     return { top: top + 1, left, height, width, added: 0, lines: [line] };
@@ -60,13 +61,15 @@ export async function editAll({ of: { result, table }, selection, editing }: Gri
 /** Writes what the editor held to all selected cells. If that fails, the editor opens again with the text. */
 export async function setAll(grid: GridState, value: string | null, stays: boolean, before: Promise<void>) {
   const { of, selection, editing, view } = grid;
-  const { row } = selection.cursor;
+  const { row, column } = selection.cursor;
   // Who went on elsewhere keeps the focus there.
   const at = aim(grid, stays ? undefined : () => {});
   try {
     await change(grid, value, before, at);
   } catch (e) {
-    const isSame = at.isSame() && selection.moves === at.moves && of.table!.state(at.result, row) !== "removed";
+    // What is in the editor would be written there, over what the user did later. A deletion counts as well.
+    const isSame = at.isSame() && selection.moves === at.moves
+      && !of.table!.wasChanged(at.later!, at.result, row, [of.table!.column(column)!.name]);
     const isFree = stays && !editing.open && !of.table!.review && document.activeElement === view.box;
     if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
     throw e;
@@ -94,6 +97,7 @@ export async function duplicate(grid: GridState, before: Promise<void>) {
     const keys = columns.map((_, i) => i).filter((i) => primaryKey.includes(columns[i]!.name));
     const places = range(0, width).filter((i) => columns[i]!.writable && !(keys.includes(i) && isMade(i)));
     const values = await valuesOf(grid, DUPLICATE, rows, places, 1, signal);
+    checkSource(grid, DUPLICATE, at, range(top, bottom + 1), places);
     const lines = values.map((row) => {
       const line = Array<string | null | undefined>(width).fill(undefined);
       places.forEach((column, i) => (line[column] = row[i]));
@@ -118,14 +122,21 @@ export async function duplicate(grid: GridState, before: Promise<void>) {
  */
 async function valuesOf(grid: GridState, words: Words, rows: number[], places: number[], times: number, signal: AbortSignal) {
   const { of, cells } = grid;
-  const { changes } = of.table!;
   const shown = rows.map((row) => places.map((column) => cells.current(row, column)));
   checkSize(words, sizeOf(shown) * times, shown.flat().some((cell) => cell !== null && typeof cell === "object"));
   const tooMuch = (most: string) => new Error(`${words.verb} up to ${most} at a time. ${words.more}`);
   const full = await inFull(of, shown, rows.map((row) => row - cells.lead), places, tooMuch, signal, `Nothing was ${words.done}`);
-  if (of.table!.changes !== changes) throw new Error(`Nothing was ${words.done}, because something else was changed meanwhile.`);
   checkSize(words, sizeOf(full) * times);
   return full.map((values, i) => values.map((value, j) => (cells.isOpen(rows[i]!, places[j]!) ? undefined : value)));
+}
+
+/**
+ * Fails when the user has changed one of the cells to copy since that was asked for, or deleted its row. The copies
+ * would differ from what is on screen.
+ */
+function checkSource({ of }: GridState, words: Words, { result, later }: Aim, rows: number[], places: number[]) {
+  const names = places.map((column) => of.table!.column(column)!.name);
+  if (rows.some((row) => of.table!.wasChanged(later!, result, row, names))) throw changed(words.done);
 }
 
 /** How many characters these are, or at least are: what is a character here has at most three bytes. */

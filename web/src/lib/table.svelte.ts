@@ -5,7 +5,7 @@ import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
 import { leaving } from "./leaving.svelte";
 import type { Result, Selected } from "./result.svelte";
-import { filled, replace, valueIn, written, type Line, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
+import { filled, Later, replace, valueIn, written, type Line, type Patch, type RowChange, type Staged, type StoredRow, type Touched } from "./staging";
 import type { Tab } from "./tab.svelte";
 
 export type RowState = "added" | "changed" | "removed" | undefined;
@@ -247,10 +247,30 @@ export class Table {
     return change?.type === "update" ? valueIn(change.set, name) : undefined;
   }
 
-  /** Stages what an action does, all at once. Every change goes through here. */
-  private stage(patch: Patch) {
+  /** What was written later than each action was asked for that still waits, in the order asked for. */
+  private readonly waiting = new Set<Later>();
+
+  /** Notes from now on what is written, for an action that has to wait. */
+  noteLater(): Later {
+    const later: Later = new Later(() => this.waiting.delete(later));
+    this.waiting.add(later);
+    return later;
+  }
+
+  /** Whether one of these cells was changed later, or its row deleted. */
+  wasChanged(later: Later, result: Result, row: number, columns: readonly string[]): boolean {
+    return later.has(this.inserts[row]?.id ?? this.stored(result, row)?.id ?? "", columns);
+  }
+
+  /** Stages what an action does, all at once. Every change goes through here. `by` belongs to an action that waited. */
+  private stage(patch: Patch, touched: Touched, by?: Later) {
     const before = this.changes;
     this.changes = replace(before, patch);
+    for (const later of this.waiting) {
+      // Those that were asked for after it may write over it.
+      if (later === by) break;
+      later.note(touched);
+    }
     const id = this.failed?.id;
     if (id === undefined) return;
     const insert = ({ inserts }: Staged) => inserts.find((insert) => insert.id === id);
@@ -262,18 +282,20 @@ export class Table {
    * Stages new values in the rows from `top` on, which must be loaded. A row that is to be deleted stays so.
    * The `added` lines become new rows, below those that are there.
    */
-  write(result: Result, top: number, lines: readonly Line[], added: readonly Line[] = []) {
+  write(result: Result, top: number, lines: readonly Line[], added: readonly Line[] = [], by?: Later) {
     const lead = this.inserts.length;
     const rows: [string, RowChange | undefined][] = [];
+    const touched = new Map(lines.slice(0, Math.max(0, lead - top)).map((line, i) => [this.inserts[top + i]!.id, Object.keys(line)]));
     for (let i = Math.max(0, lead - top); i < lines.length; i++) {
       const row = this.stored(result, top + i)!;
+      touched.set(row.id, Object.keys(lines[i]!));
       rows.push([row.id, written(this.changes.rows.get(row.id), row, lines[i]!)]);
     }
     const inserts = [
       ...this.inserts.map((insert, i) => (lines[i - top] ? { ...insert, values: filled(insert.values, lines[i - top]!) } : insert)),
       ...added.map((line) => ({ id: newId(), values: filled({}, line) })),
     ];
-    this.stage({ rows: new Map(rows), inserts: top < lead || added.length ? inserts : undefined });
+    this.stage({ rows: new Map(rows), inserts: top < lead || added.length ? inserts : undefined }, touched, by);
   }
 
   /** Stages a new value for one cell. */
@@ -282,7 +304,7 @@ export class Table {
   }
 
   add() {
-    this.stage({ rows: new Map(), inserts: [...this.inserts, { id: newId(), values: {} }] });
+    this.stage({ rows: new Map(), inserts: [...this.inserts, { id: newId(), values: {} }] }, new Map());
   }
 
   /** Stages the deletion of some rows, which must be loaded. */
@@ -293,12 +315,13 @@ export class Table {
       const { id, key, xmin } = this.stored(result, row)!;
       rows.set(id, { type: "delete", key, xmin });
     }
-    this.stage({ rows, inserts: first < lead ? this.inserts.filter((_, i) => i < first || i > last) : undefined });
+    const inserts = first < lead ? this.inserts.filter((_, i) => i < first || i > last) : undefined;
+    this.stage({ rows, inserts }, new Map([...rows.keys()].map((id) => [id, "all"])));
   }
 
   /** Undoes the change to a cell, or to its whole row when the cell itself has none. */
   undo(result: Result, row: number, column: number) {
-    if (row < this.inserts.length) return this.stage({ rows: new Map(), inserts: this.inserts.filter((_, i) => i !== row) });
+    if (row < this.inserts.length) return this.stage({ rows: new Map(), inserts: this.inserts.filter((_, i) => i !== row) }, new Map());
     const id = this.stored(result, row)?.id ?? "";
     const change = this.changes.rows.get(id);
     if (!change) return;
@@ -308,7 +331,7 @@ export class Table {
       const { [name]: _, ...set } = change.set;
       left = { ...change, set };
     }
-    this.stage({ rows: new Map([[id, left]]) });
+    this.stage({ rows: new Map([[id, left]]) }, new Map([[id, left ? [name] : "all"]]));
   }
 
   /** Deletes come first, so that a new row may take a deleted row's place. */

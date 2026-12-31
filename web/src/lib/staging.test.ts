@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Cell } from "./api";
-import { filled, replace, valueIn, written, type Insert, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
+import { filled, Later, replace, valueIn, written, type Insert, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
 
 /** A row as Postgres has it. */
 const stored = (id: string, cells: Record<string, Cell>): StoredRow => ({ key: [id], xmin: "7", value: (name) => cells[name] });
@@ -83,4 +83,13 @@ test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are staged at on
   }
   expect(performance.now() - began).toBeLessThan(2000);
   expect(now.rows.size).toBe(rows);
+});
+
+test("what was written later adds up, and a whole row stays one", () => {
+  const later = new Later(() => {});
+  later.note(new Map([["1", ["a"]]]));
+  later.note(new Map<string, string[] | "all">([["1", ["b"]], ["2", "all"]]));
+  later.note(new Map([["2", ["a"]]]));
+  expect([later.has("1", ["a"]), later.has("1", ["c", "b"]), later.has("1", ["c"])]).toEqual([true, true, false]);
+  expect([later.has("2", ["c"]), later.has("3", ["a"])]).toEqual([true, false]);
 });

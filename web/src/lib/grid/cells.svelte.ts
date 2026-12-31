@@ -17,6 +17,10 @@ export interface Shown {
   readonly table?: Table;
 }
 
+/** The error of an action whose rows are not where they were, or not on screen any more. */
+export const moved = (otherwise: string, table?: Table) =>
+  new Error(`${otherwise}, because ${table?.review ? "the review was opened" : "the rows changed"} meanwhile.`);
+
 /** What the cells hold. Rows are counted as on screen: new ones first, then those of the result. */
 export class Cells {
   /** New rows come before the rows of the result. */
@@ -57,7 +61,18 @@ export class Cells {
     return displayText(cell, this.of.result.columns[column]!.typeName, preferences);
   }
 
-  async full(row: number, column: number): Promise<{ value: string | null; incomplete: boolean }> {
+  /** Reads a value in full. Returns nothing when this grid is gone by then, whether that worked or not. */
+  async open(row: number, column: number) {
+    const isHere = this.stay();
+    try {
+      const value = await this.full(row, column);
+      return isHere() ? value : undefined;
+    } catch (e) {
+      if (isHere()) throw e;
+    }
+  }
+
+  private async full(row: number, column: number): Promise<{ value: string | null; incomplete: boolean }> {
     const { tab, result, table } = this.of;
     const staged = table?.value(result, row, column);
     if (staged !== undefined) return { value: staged, incomplete: false };
@@ -71,25 +86,37 @@ export class Cells {
     return { value, incomplete: false };
   }
 
+  /**
+   * Tells at any later time whether this grid still shows this result. Who leaves the rows and comes back has
+   * another grid, with a cursor and an editor of its own that an action of the first one knows nothing about.
+   */
+  stay(): () => boolean {
+    const { result } = this.of;
+    const { grid } = result;
+    // The tab is asked for anew. Who left it is on another one, while the old one still shows this result. After
+    // logging out there is none.
+    return () => (this.of.tab as Tab | undefined)?.shown === result && result.grid === grid;
+  }
+
   /** Tells at any later time whether all rows are still where they are now. As many new rows can be other ones. */
   watch(): () => boolean {
-    const { result, table } = this.of;
+    const { table } = this.of;
+    const isHere = this.stay();
     const before = table?.inserts.map(({ id }) => id) ?? [];
     return () => {
       const now = table?.inserts ?? [];
-      // The tab is asked for anew. Who left it is on another one, while the old one still shows this result.
-      return this.of.tab.shown === result && now.length === before.length && now.every(({ id }, i) => id === before[i]);
+      return isHere() && now.length === before.length && now.every(({ id }, i) => id === before[i]);
     };
   }
 
   /** Loads some rows. When one of them cannot be had, fails and says what that means. */
   async load(top: number, bottom: number, otherwise: string, signal?: AbortSignal) {
     const { lead } = this;
-    const { result } = this.of;
+    const { result, table } = this.of;
     const isSame = this.watch();
     if (result.canPage && bottom >= lead) await result.pages.fetch(Math.max(0, top - lead), bottom - lead, signal);
     // Meanwhile the rows may have moved, or been loaded again.
-    if (!isSame()) throw new Error(`${otherwise}, because the rows changed meanwhile.`);
+    if (!isSame()) throw moved(otherwise, table);
     for (let row = Math.max(top, lead); row <= bottom; row++) {
       if (!this.has(row)) throw new Error(`${otherwise}, because some of the selected rows could not be loaded.`);
     }

@@ -159,7 +159,7 @@ test("a page that is on its way ends quietly when the rows are left", async ({ w
   expect(errors).toEqual([]);
 });
 
-test("a change that waits for its rows ends quietly when the rows are left", async ({ workspace: page, backend }) => {
+test("a change that waits for its rows ends when the rows are left, and says so", async ({ workspace: page, backend }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await openTable(page, backend, LONG, "long");
@@ -174,8 +174,9 @@ test("a change that waits for its rows ends quietly when the rows are left", asy
   await expect(grid(page)).toHaveCount(0);
   rows.release();
   await page.getByRole("tab", { name: "Data" }).click();
-  await expect(review(page)).toHaveText("Review 3,000 changes");
-  await expect(alert(page)).toHaveCount(0);
+  await expect(alert(page)).toContainText("Nothing was changed, because the rows changed meanwhile.");
+  await expect(cell(page, "1")).toBeVisible();
+  await expect(review(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

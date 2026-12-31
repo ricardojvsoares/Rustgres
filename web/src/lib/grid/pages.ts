@@ -52,6 +52,7 @@ export class PageCache {
 
   /** Loads the pages that hold these rows and waits for them. When it is aborted, it asks for no more pages. */
   async fetch(first: number, last: number, signal?: AbortSignal) {
+    const { generation } = this;
     const missing: number[] = [];
     for (let page = Math.floor(first / PAGE); page <= Math.floor(last / PAGE); page++) {
       const rows = this.pages.get(page);
@@ -62,6 +63,8 @@ export class PageCache {
     for (const page of missing) {
       if (!this.pages.has(page)) await (this.loading.get(page) ?? this.start(page));
       signal?.throwIfAborted();
+      // The rows are gone, and so is the tab that they belonged to.
+      if (generation !== this.generation) return;
     }
   }
 

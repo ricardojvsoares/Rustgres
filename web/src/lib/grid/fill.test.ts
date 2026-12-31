@@ -185,7 +185,7 @@ test("long values are read in full, and only those that are needed", async () =>
   expect(staged()[1]).toEqual([["2", { id: "1", a: "full 0 1\r", b: "b" }], ["3", { id: "1", a: "full 0 1\r" }]]);
 });
 
-test("nothing is copied when something else is staged while long values are read", async () => {
+test("nothing is copied when what is copied changes while long values are read", async () => {
   show([["1", long(9000), "b", "g"], ["2", "a", "b", "g"]]);
   for (const action of [() => grid.fillDown(), () => grid.duplicate()]) {
     const { arrive } = longValues(() => "full");
@@ -195,7 +195,7 @@ test("nothing is copied when something else is staged while long values are read
     table.set(result, 0, 1, `mine ${action}`);
     const { changes } = table;
     arrive();
-    expect(await done).toMatch(/^Nothing was (filled|duplicated), because something else was changed meanwhile\.$/);
+    expect(await done).toMatch(/^Nothing was (filled|duplicated), because you changed one of these cells meanwhile\.$/);
     expect(table.changes).toBe(changes);
     table.undo(result, 0, 1);
   }
@@ -382,6 +382,8 @@ test.each<[string, () => void]>([
   ["another cell is edited", () => (grid.editing.open = { value: "other", all: false })],
   ["the review was opened", () => (table.review = ["statement"])],
   ["the row is to be deleted", () => table.remove(result, PAGE - 1, PAGE - 1)],
+  // As in a new row, where Enter leaves the cursor.
+  ["the user wrote to this cell", () => table.set(result, PAGE - 1, 1, "mine")],
 ])("a value that could not be set stays out of the editor when %s", async (_, meanwhile) => {
   const arrive = paged(PAGE + 5);
   select(PAGE + 1, 1, PAGE - 1, 1);

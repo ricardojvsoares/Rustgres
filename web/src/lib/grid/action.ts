@@ -1,8 +1,8 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
-import type { Line } from "../staging";
+import type { Later, Line } from "../staging";
 import type { Table } from "../table.svelte";
-import type { Shown } from "./cells.svelte";
+import { moved, type Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 
@@ -45,7 +45,10 @@ export const some = (count: number, what: string) => `${number(count)} ${what}${
 /** Where an action was asked for. Later the cursor can be elsewhere. */
 export type Aim = ReturnType<typeof aim>;
 export function aim({ of, cells, selection, view }: GridState, focus = view.focusLater()) {
-  return { result: of.result, lead: cells.lead, isSame: cells.watch(), chosen: { ...selection.range }, moves: selection.moves, focus };
+  return {
+    tab: of.tab, table: of.table, result: of.result, lead: cells.lead, isSame: cells.watch(), later: of.table?.noteLater(),
+    chosen: { ...selection.range }, moves: selection.moves, focus,
+  };
 }
 
 /** Whether these rows can be edited. Says why when they cannot. */
@@ -62,17 +65,19 @@ export function checkCount({ verb, more }: Words, height: number, width: number)
 
 /**
  * Stages what `find` says once it is known. It is asked when `before` has ended, which never fails, and has
- * the rows here that are written. The rows must be editable. All of it is staged as one operation, or nothing is.
+ * the rows here that are written. The rows must be editable. All of it is staged as one operation, or nothing is,
+ * also when the user changed one of the cells since.
  */
 export async function act(
-  grid: GridState, words: Words, before: Promise<void>, { result, lead, isSame, moves, focus }: Aim, find: (signal: AbortSignal) => Promise<Write>,
+  grid: GridState, words: Words, before: Promise<void>, at: Aim, find: (signal: AbortSignal) => Promise<Write>,
 ) {
   const { of, cells, selection, editing } = grid;
-  const { tab } = of;
-  const table = of.table!;
+  const { tab, lead, moves } = at;
+  const table = at.table!;
+  const later = at.later!;
   const nothing = `Nothing was ${words.done}, because`;
   const check = () => {
-    if (!isSame() || result.grid !== grid.tools) throw new Error(`${nothing} the rows changed meanwhile.`);
+    if (!at.isSame()) throw moved(`Nothing was ${words.done}`, table);
     // The text that is typed there is staged by its place, which must not move.
     if (editing.open) throw new Error(`${nothing} a cell is being edited.`);
     // It would not show what is staged now, which would be lost when the others are applied.
@@ -87,23 +92,31 @@ export async function act(
     .catch((e) => {
       throw stop.signal.aborted ? new Error(`${nothing} ${stop.signal.reason}.`) : e;
     });
-  const write = await tab.waitFor(ready, (why) => stop.abort(why));
-  check();
   const wasEmpty = !cells.total;
-  const { written, remark } = stage(of, table, write, words, lead);
+  let write: Write;
+  let staged: ReturnType<typeof stage>;
+  try {
+    write = await tab.waitFor(ready, (why) => stop.abort(why));
+    check();
+    staged = stage(of, table, write, words, lead, later);
+  } finally {
+    later.end();
+  }
   // Who selected something else meanwhile goes on there. What they type next must not land in what was written.
   if (selection.moves !== moves && !wasEmpty) selection.follow(lead, write.added);
   else if (write.select) selection.select(write);
-  focus();
-  app.remark = remark || null;
+  at.focus();
+  app.remark = staged.remark || null;
   // The same words are said again only when they were gone in between.
   grid.said = "";
   await tick();
-  grid.said = write.said ?? `${some(written, "cell")} ${words.done}.`;
+  grid.said = write.said ?? `${some(staged.written, "cell")} ${words.done}.`;
 }
 
+export const changed = (done: string) => new Error(`Nothing was ${done}, because you changed one of these cells meanwhile.`);
+
 /** Writes the lines there, all at once. Returns how many cells that were, and what the user should know. */
-function stage({ result }: Shown, table: Table, { top, left, height, width, added, lines, remarks = [] }: Write, { done }: Words, lead: number) {
+function stage({ result }: Shown, table: Table, { top, left, height, width, added, lines, remarks = [] }: Write, { done }: Words, lead: number, later: Later) {
   const columns = range(left, left + width).map((column) => table.column(column)!);
   const kept = columns.map((_, i) => i).filter((i) => columns[i]!.writable);
   const filled = columns.filter(({ writable }) => !writable).map(({ name }) => name);
@@ -131,10 +144,12 @@ function stage({ result }: Shown, table: Table, { top, left, height, width, adde
       given.push([name, value === null && isNew && !nullable ? undefined : value]);
       written++;
     }
+    const isThere = !isRemoved && i < height - added;
+    if (isThere && table.wasChanged(later, result, top + i, given.map(([name]) => name))) throw changed(done);
     return Object.fromEntries(given);
   });
   if (open.size && !written) throw new Error(`Nothing was ${done}, because the first selected row has no value here yet.`);
-  table.write(result, top, values.slice(0, height - added), values.slice(height - added));
+  table.write(result, top, values.slice(0, height - added), values.slice(height - added), later);
 
   const remark = [
     filled.length && `${done[0]!.toUpperCase()}${done.slice(1)} without ${filled.join(", ")}, because Postgres sets ${filled.length === 1 ? "this column" : "these columns"} itself.`,

@@ -52,6 +52,33 @@ export function replace(staged: Staged, { rows, inserts = staged.inserts }: Patc
   return { inserts, rows: next };
 }
 
+/** Cells that an action writes to, by row, stored or new: the columns, or all of them. */
+export type Touched = ReadonlyMap<string, readonly string[] | "all">;
+
+/**
+ * The cells that were written to since an action was asked for that still waits. The action must not write to them,
+ * or it would undo what the user did later. It does not matter whether they had the same value before.
+ */
+export class Later {
+  private readonly cells = new Map<string, Set<string> | "all">();
+
+  /** `end` has to be called when the action is over. */
+  constructor(readonly end: () => void) {}
+
+  note(touched: Touched) {
+    for (const [id, columns] of touched) {
+      const before = this.cells.get(id);
+      if (before === "all") continue;
+      this.cells.set(id, columns === "all" ? columns : new Set([...(before ?? []), ...columns]));
+    }
+  }
+
+  has(id: string, columns: readonly string[]): boolean {
+    const names = this.cells.get(id);
+    return names === "all" || (!!names && columns.some((name) => names.has(name)));
+  }
+}
+
 /** The values of a new row once a line is written to it. */
 export function filled(before: Values, line: Line): Values {
   const kept = Object.entries({ ...before, ...line }).filter(([, value]) => value !== undefined);

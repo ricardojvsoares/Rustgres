@@ -1,6 +1,7 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
 import type { Cells, Shown } from "./cells.svelte";
+import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
 import type { Viewport } from "./viewport.svelte";
@@ -34,15 +35,20 @@ export class Editing {
       this.open = { value: null, typed };
       return;
     }
-    const { result, table } = this.of;
-    const { lead } = this.cells;
-    const { value, incomplete } = await this.cells.full(row, column);
-    const { cursor } = this.selection;
-    // Meanwhile the cursor may be on another row, although it did not move, or on one that is to be deleted.
-    if (this.cells.lead !== lead || this.of.tab.shown !== result || table!.state(result, row) === "removed") return;
+    const { result } = this.of;
+    const table = this.of.table!;
+    const { moves } = this.selection;
+    const isSame = this.cells.watch();
+    const later = table.noteLater();
+    const full = await this.cells.open(row, column).finally(later.end);
+    // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
+    if (!full || !isSame() || this.selection.moves !== moves || this.open) return;
+    const name = table.column(column)!.name;
+    if (table.wasChanged(later, result, row, [name])) return;
+    const { value, incomplete } = full;
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
     else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
-    else if (cursor.row === row && cursor.column === column) this.open = { value, all };
+    else this.open = { value, all };
   }
 
   /** Closes the editor. The grid gets the focus, unless something else has just got it. */
@@ -57,22 +63,6 @@ export class Editing {
     if (to !== "elsewhere") view.focus();
   }
 
-  /** Loads every selected row, or fails. Returns nothing when there is none, or too many to change. */
-  private async wholeSelection() {
-    if (!this.cells.total) return;
-    const { top, bottom } = this.selection.range;
-    if (bottom - top >= 10_000) {
-      app.notice = "Change up to 10,000 rows at a time, or use SQL.";
-      return;
-    }
-    await this.cells.load(top, bottom, "Nothing was changed");
-    // The text that is typed there is staged by its place, which must not move.
-    if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
-    // It would not show the change, which would be lost when the others are applied.
-    if (this.of.table!.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
-    return { top, bottom };
-  }
-
   addRow() {
     const table = this.of.table!;
     table.add();
@@ -85,15 +75,41 @@ export class Editing {
 
   async deleteRows() {
     const { cells, selection } = this;
+    const { tab, result } = this.of;
+    const table = this.of.table!;
+    if (!cells.total) return;
     const { moves } = selection;
+    const { top, bottom } = selection.range;
+    if (bottom - top >= 10_000) {
+      app.notice = "Change up to 10,000 rows at a time, or use SQL.";
+      return;
+    }
     const focus = this.view.focusLater();
-    const chosen = await this.wholeSelection();
-    if (!chosen) return;
+    const later = table.noteLater();
+    try {
+      await cells.load(top, bottom, "Nothing was changed");
+      // The text that is typed there is staged by its place, which must not move.
+      if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
+      // It would not show the change, which would be lost when the others are applied.
+      if (table.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
+      // What was typed into any column would be gone.
+      const names = table.meta!.columns.map(({ name }) => name);
+      const isChanged = (row: number) => table.state(result, row) !== "removed" && table.wasChanged(later, result, row, names);
+      if (range(top, bottom + 1).some(isChanged)) {
+        throw new Error("Nothing was changed, because you changed one of these cells meanwhile.");
+      }
+    } catch (e) {
+      // With the tab, everything that could be changed is gone.
+      if (tab.closed) return;
+      throw e;
+    } finally {
+      later.end();
+    }
     const { lead } = cells;
-    this.of.table!.remove(this.of.result, chosen.top, chosen.bottom);
+    table.remove(result, top, bottom);
     if (selection.moves === moves) return this.stay(focus);
     // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
-    selection.follow(chosen.top, cells.lead - lead);
+    selection.follow(top, cells.lead - lead);
     focus();
   }
 

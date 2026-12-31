@@ -95,6 +95,7 @@ The target is the selection when the event comes. The rows are loaded, then ever
 | NULL into a NOT NULL column | New row: the cell is "default" again, also when it had a value. Stored row: NULL is staged, and Postgres refuses it, as with "Set NULL" |
 | The value that the database has | No change is staged, and one that was there goes away |
 | The rows are read again meanwhile, a new row was added, the tab was left | "Nothing was pasted, because the rows changed meanwhile." |
+| One of the cells was changed meanwhile | "Nothing was pasted, because you changed one of these cells meanwhile." |
 | A second paste while one waits | It waits for the first, so the later one wins |
 | A filter or sort that does not fit the new values | Staged rows stay where they are until they are applied. After that the filter counts. If rows were added or changed while a filter is on, a message says that it may hide some of them |
 
@@ -135,6 +136,39 @@ export function written(before: RowChange | undefined, row: StoredRow, values: V
 - `Staged` and what it holds are never changed in place.
 - **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. It does nothing under an open review either, since step 3a. A paste follows the same rules. A long value that is read to be edited does not open its cell once the rows have moved.
 - **Undo can build on it.** The patch that takes an action back is what `staged` holds for the same keys before `replace`, and the old `inserts`. Applying that gives the patch for redo in the same way. It holds references, not copies. Step 3 does not build it, because nothing would use it yet.
+
+## Decisions: what happens while an action waits
+
+Rows or a value can take a while, and the user goes on meanwhile. Four rules hold for every action:
+
+1. **It acts where it was asked for,** on the rows and columns that were selected then.
+2. **It ends with its grid.** Another grid shows the rows after a review, after another tab and after reading again, also when it is the same result. Its cursor and its editor are its own.
+3. **It never overwrites what the user did later.** What was written since counts, also when the value was the same before. All or nothing stays: one such cell among those it would write, and it changes nothing. The same holds between two actions that wait: the later one wins.
+4. **It leaves the selection to who went on.** When rows above go away or are added, the selection stays on its rows.
+
+"Rows" stands for "…, because the rows changed meanwhile.", "cells" for "…, because you changed one of these cells meanwhile.", "edited" for "…, because a cell is being edited." While the review is open, "rows" says "…, because the review was opened meanwhile." After each of these nothing was done. "Quiet" means that nothing is done and nothing is said.
+
+| Meanwhile | Copy | Paste | Set NULL | Delete row | Opening a cell | View value |
+|---|---|---|---|---|---|---|
+| Something else is selected | done | done | done | done | quiet | done |
+| A cell is being typed in | done, without it | edited | edited | edited | quiet | done |
+| One of its cells was typed in, set to NULL or taken back | done, without it | cells | cells | cells | quiet | done |
+| Another cell of these rows was changed | done | done | done | cells | done | done |
+| A cell of another row was changed | done | done | done | done | done | done |
+| One of its rows was deleted, also after typing in it | done, with it | done, left out and counted | done, left out | done | quiet | done |
+| A new row was added or taken away, or one took the place of another | rows | rows | rows | rows | quiet | done |
+| Sorted, filtered, read again, run again | rows | rows | rows | rows | quiet | quiet |
+| Another tab, the review or "Details", whether the user came back or not | rows | rows | rows | rows | quiet | quiet |
+| The tab was closed, or the user logged out | "…, because the tab was closed." | the same | quiet | quiet | quiet | quiet |
+
+- `lib/grid/waiting.test.ts` has a test for each of these cells. Whoever adds an action adds a column there and here.
+- "Delete row" takes away everything that is staged in its rows, so each column of them counts. Typed values in new rows would be gone without a trace.
+- A copy takes the staged values of the moment of the press. So changes do not stop it, and rows that move do.
+- A paste whose clipboard is read only after its tab was closed is quiet as well: there is nothing to tell any more.
+- **The export of a selection** does not wait for rows. The panel gets the numbers of the rows and columns at the press, and the server reads them. New rows are not among them. If the user went on while the panel was loaded, it does not open and a message says so (`export.test.ts`).
+- **"Go to row" and "Go to end"** are older than this step. They do nothing while a cell is edited, but move the cursor of who went on. Step 4 brings them, filling and duplicating under these rules.
+
+How it is done: `Cells.stay()` tells whether the grid is still there, `Cells.watch()` whether its rows are still in their places as well. `Table.noteLater()` gives an action a list of the cells that are written from then on. Every change goes through `Table.stage`, which adds to the lists of all actions that wait, except those that were asked for after the one that writes.
 
 ## Decisions: applying
 

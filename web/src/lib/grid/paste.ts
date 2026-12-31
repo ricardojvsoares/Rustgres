@@ -15,6 +15,7 @@ export async function pasteClipboard(grid: GridState) {
   try {
     text = await navigator.clipboard.readText();
   } catch {
+    at.later?.end();
     // Without HTTPS there is nothing to ask. Elsewhere the user can refuse it.
     throw new Error(`Nothing was pasted, because the browser does not let Rustgres read the clipboard. Select the cell and press ${shortcutText("Ctrl+V")}.`);
   }
@@ -26,14 +27,19 @@ export async function pasteClipboard(grid: GridState) {
  * which never fails.
  */
 export async function paste(grid: GridState, text: string, before: Promise<void>, at: Aim = aim(grid)) {
-  if (!canEdit(grid)) return;
-  const lines = read(text);
-  await act(grid, PASTE, before, at, async (signal) => {
-    // One value fills all of its place.
-    const isSingle = lines.length === 1 && lines[0]!.length === 1;
-    const place = await find(grid, at.chosen, lines, isSingle, signal);
-    return { ...place, lines: isSingle ? [Array(place.width).fill(lines[0]![0])] : lines };
-  });
+  try {
+    // With the tab, everything that could be changed is gone.
+    if (at.tab.closed || !canEdit(grid)) return;
+    const lines = read(text);
+    await act(grid, PASTE, before, at, async (signal) => {
+      // One value fills all of its place.
+      const isSingle = lines.length === 1 && lines[0]!.length === 1;
+      const place = await find(grid, at.chosen, lines, isSingle, signal);
+      return { ...place, lines: isSingle ? [Array(place.width).fill(lines[0]![0])] : lines };
+    });
+  } finally {
+    at.later?.end();
+  }
 }
 
 function read(text: string): Copied {
@@ -78,9 +84,10 @@ async function find({ of, cells }: GridState, chosen: Aim["chosen"], lines: Copi
   fits();
   const bottom = at.top + at.height - 1;
   if (!at.added && bottom >= lead) {
+    const isSame = cells.watch();
     await cells.load(at.top, bottom, "Nothing was pasted", signal).catch((e) => {
-      // Only now the end is known.
-      fits();
+      // Only now the end is known. Other rows that are shown meanwhile say nothing about it.
+      if (isSame()) fits();
       throw e;
     });
   }
