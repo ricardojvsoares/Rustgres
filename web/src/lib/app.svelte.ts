@@ -1,8 +1,6 @@
 import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
-import type { Format } from "./export";
-import type { Result } from "./result.svelte";
-import type { Tab } from "./tab.svelte";
+import type { ExportOf } from "./export";
 
 export type Theme = "system" | "dark" | "light";
 const THEMES: Theme[] = ["system", "dark", "light"];
@@ -33,7 +31,7 @@ export const app = $state({
   /** The settings, when they are open. */
   settings: null as Category | null,
   /** What the export panel is about, when it is open. */
-  exportPanel: null as null | { tab: Tab; result: Result; format?: Format },
+  exportPanel: null as null | ExportOf,
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
@@ -113,6 +111,7 @@ export async function enter() {
   setConnections(connections);
   // It is about a copy from before the login.
   app.remark = null;
+  app.form = connections.length ? null : "new";
   app.loggedIn = true;
   for (const work of whenEntered) work();
 }
@@ -122,12 +121,16 @@ function setConnections(connections: Connection[]) {
   const wanted = app.connectionId ?? localStorage.getItem("connection");
   const found = connections.find((c) => c.id === wanted) ?? connections[0];
   app.connectionId = found?.id ?? null;
-  app.form = found ? null : "new";
 }
 
+/** A form that is open stays, with what was written in it, unless its connection is gone. */
 export async function refreshConnections(select?: string) {
   if (select) selectConnection(select);
-  setConnections(await api<Connection[]>("GET", "/connections"));
+  const connections = await api<Connection[]>("GET", "/connections");
+  setConnections(connections);
+  const { form } = app;
+  const stays = form === "new" || (form && form !== "choose" && connections.some(({ id }) => id === form.id));
+  if (!stays) app.form = connections.length ? null : "new";
 }
 
 export function selectConnection(id: string) {

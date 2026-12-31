@@ -1,9 +1,9 @@
 //! The exports of one tab by their keys, from the user's choices to the end of the download.
 
 use super::export::Choices;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -23,6 +23,39 @@ pub struct Order {
     /// The file name, without its extension.
     pub name: String,
     pub choices: Choices,
+    /// Absent for everything.
+    pub part: Option<Part>,
+}
+
+/// Some rows and columns of a result, counted from 0.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub first: u64,
+    pub rows: u64,
+    /// In the order of the file.
+    pub columns: Vec<usize>,
+}
+
+impl Part {
+    /// Whether a result with so many columns can have it. Its rows are not known until they are read.
+    pub fn fits(&self, columns: usize) -> Result<(), &'static str> {
+        if self.rows == 0 || self.columns.is_empty() {
+            return Err("Choose at least one row and one column.");
+        }
+        // Postgres takes no larger number here.
+        if self.first.checked_add(self.rows).is_none_or(|end| end > i32::MAX as u64) {
+            return Err("The result has no such rows.");
+        }
+        if self.columns.iter().any(|column| *column >= columns) {
+            return Err("The result has no such column.");
+        }
+        let mut once = HashSet::new();
+        if !self.columns.iter().all(|column| once.insert(column)) {
+            return Err("A column was chosen twice.");
+        }
+        Ok(())
+    }
 }
 
 /// How an export ended.
@@ -231,7 +264,7 @@ mod tests {
 
     fn order() -> Order {
         let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-        Order { result_id: 1, name: "t".into(), choices }
+        Order { result_id: 1, name: "t".into(), choices, part: None }
     }
 
     /// Several that nobody asks about count no longer than one, and only from when they ended.

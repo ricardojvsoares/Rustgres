@@ -28,6 +28,11 @@ export class PageCache {
     return this.pages.get(Math.floor(index / PAGE))?.[index % PAGE];
   }
 
+  /** The numbers of all rows that are here. */
+  *places(): Generator<number> {
+    for (const [page, rows] of this.pages) for (const i of rows.keys()) yield page * PAGE + i;
+  }
+
   put(page: number, rows: Cell[][]) {
     this.pages.delete(page);
     this.pages.set(page, rows);

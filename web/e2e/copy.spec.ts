@@ -493,12 +493,12 @@ test("too much is not copied, and nothing is read for it", async ({ workspace: p
   await run(page, `select repeat('x', ${LONG}) as body from generate_series(1, 10) g`);
   await selectAll(page, 10);
   await page.keyboard.press("Control+c");
-  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the selection.");
   await run(page, "select g as n, repeat('x', 10300) as body from generate_series(1, 703) g");
   // The first 101 values of each page come in full.
   await selectAll(page, 703);
   await page.keyboard.press("Control+c");
-  await expect(alert(page)).toContainText("Copy up to 500 long values at a time, or export the result.");
+  await expect(alert(page)).toContainText("Copy up to 500 long values at a time, or export the selection.");
   expect(asked).toBe(0);
   expect(await copied(page)).toBe("before");
   for (let i = 0; i < 102; i++) await page.keyboard.press("Shift+ArrowDown");
@@ -514,7 +514,7 @@ test("the names that JSON repeats count too, and short values as much as long on
   await run(page, `select ${names.join()} from generate_series(1, 1000)`);
   await selectAll(page, 1000);
   await command(page, "copy as json");
-  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the selection.");
   expect(asked).toBe(0);
   await command(page, "copy as csv");
   await expect.poll(async () => (await copied(page)).split("\n").length).toBe(1002);
@@ -523,7 +523,7 @@ test("the names that JSON repeats count too, and short values as much as long on
   await selectAll(page, 1400);
   asked = 0;
   await page.keyboard.press("Control+c");
-  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the selection.");
   expect(asked).toBe(0);
 });
 

@@ -61,7 +61,7 @@ impl Script {
             }
         }
         if places.is_empty() && !columns.is_empty() {
-            let message = "Postgres generates all columns of this table, so a script would have \
+            let message = "Postgres generates all of these columns, so a script would have \
                            nothing to write.";
             return Err(message.into());
         }

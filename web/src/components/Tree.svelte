@@ -7,6 +7,7 @@
   import { treeMenu } from "../lib/menus";
   import { preferences } from "../lib/preferences.svelte";
   import { tabs } from "../lib/tabs.svelte";
+  import EditConnection from "./EditConnection.svelte";
   import Icon from "./Icon.svelte";
 
   const HEIGHT = $derived(preferences.density === "compact" ? 24 : 28);
@@ -130,7 +131,11 @@
   {#if catalog.error}
     <div class="error message" role="alert">
       <p>{catalog.error}</p>
-      <button onclick={() => catalog.refresh()}>Try again</button>
+      {#if catalog.keyChanged}
+        <EditConnection id={app.connectionId} />
+      {:else}
+        <button onclick={() => catalog.refresh()}>Try again</button>
+      {/if}
     </div>
   {:else if catalog.filter && !rows.length && !catalog.loading}
     <p class="muted message">No matches</p>

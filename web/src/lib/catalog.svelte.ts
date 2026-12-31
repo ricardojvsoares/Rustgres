@@ -1,5 +1,5 @@
 import type { Known } from "./completion";
-import { api, ApiFail, errorText } from "./api";
+import { api, ApiFail, errorText, keyChanged } from "./api";
 import { preferences } from "./preferences.svelte";
 import { groupTables } from "./table-groups";
 
@@ -62,6 +62,8 @@ class Catalog {
   filter = $state("");
   loading = $state(false);
   error = $state<string | null>(null);
+  /** Whether that is about the key of the SSH server. */
+  keyChanged = $state(false);
   private connectionId: string | null = null;
   schemas = $state.raw<{ name: string; system: boolean; tables: number }[]>([]);
   private objects = $state.raw<Record<string, CatalogObject[]>>({});
@@ -234,6 +236,7 @@ class Catalog {
     } catch (e) {
       if (id === this.connectionId && !(e instanceof ApiFail && e.code === "login_required")) {
         this.error = errorText(e);
+        this.keyChanged = keyChanged(e);
       }
     } finally {
       if (id === this.connectionId) this.loading = false;

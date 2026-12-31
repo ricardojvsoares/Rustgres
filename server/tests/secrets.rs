@@ -2,10 +2,16 @@
 
 mod common;
 
-use common::both;
+use common::{
+    both,
+    old::{VERSION_1, VERSION_2, contains},
+};
 use rustgres::{
     pg::connect::ConnConfig,
-    store::{EditorTab, HistoryStatus, NewHistory, NewSavedQuery, Store},
+    store::{
+        EditorTab, HistoryStatus, NewHistory, NewSavedQuery, SavedConnection, Secrets, SslMode,
+        Store,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +39,11 @@ fn program(data: &Path, port: u16, url: &str) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
+}
+
+async fn free_port() -> u16 {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    free.local_addr().unwrap().port()
 }
 
 fn text(output: &Output) -> String {
@@ -64,10 +75,12 @@ impl Drop for Running {
 
 impl Running {
     async fn start(data: &Path, url: &str) -> Running {
-        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let child = Some(program(data, port, url).spawn().unwrap());
+        let port = free_port().await;
+        Running::started(&mut program(data, port, url), port).await
+    }
+
+    async fn started(command: &mut Command, port: u16) -> Running {
+        let child = Some(command.spawn().unwrap());
         let running = Running { child, port, cookie: String::new() };
         for _ in 0..200 {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -98,6 +111,163 @@ impl Running {
         let mut child = self.child.take().unwrap();
         child.kill().unwrap();
         text(&child.wait_with_output().unwrap())
+    }
+}
+
+/// A file of an earlier release, too large for SQLite to write anew in memory.
+fn old_data(release: &str, secret: &str) -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    let mut db = rusqlite::Connection::open(data.path().join("rustgres.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    db.execute_batch(VERSION_1).unwrap();
+    let tx = db.transaction().unwrap();
+    let insert = "INSERT INTO history (connection_id, sql) VALUES (?1, ?2)";
+    for n in 0..20_000 {
+        let role = format!("create role r{n} password '{secret}'");
+        tx.execute(insert, ["gone", &role]).unwrap();
+        match release {
+            "0.1" => tx.execute(insert, ["a", &role]).unwrap(),
+            _ => tx.execute(insert, ["a", &format!("select {n}, '{}'", "x".repeat(200))]).unwrap(),
+        };
+    }
+    // The secrets of deleted statements stay in the file.
+    tx.execute("DELETE FROM history WHERE connection_id = 'gone'", []).unwrap();
+    tx.commit().unwrap();
+    if release == "0.2" {
+        db.execute_batch(VERSION_2).unwrap();
+    }
+    drop(db);
+    assert!(contains(data.path(), secret), "the test must leave something behind");
+    data
+}
+
+#[tokio::test]
+async fn passwords_from_the_history_of_old_releases_leave_the_file() {
+    let secret = common::word();
+    for release in ["0.1", "0.2"] {
+        let data = old_data(release, &secret);
+        let printed = Running::start(data.path(), "").await.end();
+        assert!(!contains(data.path(), &secret), "{release}");
+        assert!(!printed.contains("Cannot clean"), "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_is_killed_leaves_no_passwords_behind() {
+    let secret = common::word();
+    for release in ["0.1", "0.2"] {
+        for ms in [0, 10, 30, 60, 100, 200, 400] {
+            let data = old_data(release, &secret);
+            let mut child = program(data.path(), 1, "").spawn().unwrap();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let names = std::fs::read_dir(data.path()).unwrap().map(|f| f.unwrap().file_name());
+            let names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+            let known = |name: &String| name.contains("rustgres.db") || name == "key";
+            let left: Vec<_> = names.iter().filter(|name| !known(name)).collect();
+            // A probe without anything in it, whether the folder can be written to.
+            assert!(left.iter().all(|name| *name == ".write-test"), "{left:?}");
+            Running::start(data.path(), "").await.end();
+            assert!(!contains(data.path(), &secret), "{release}, killed after {ms} ms");
+        }
+    }
+}
+
+/// Like a full disk: no file can grow beyond a limit.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_cannot_be_cleaned_is_cleaned_at_a_later_start() {
+    let secret = common::word();
+    let data = old_data("0.2", &secret);
+    let port = free_port().await;
+    let plain = program(data.path(), port, "");
+    let mut limited = Command::new("sh");
+    limited.args(["-c", "trap '' XFSZ; ulimit -f 2048; exec \"$0\""]).arg(plain.get_program());
+    for (name, value) in plain.get_envs() {
+        limited.env(name, value.unwrap());
+    }
+    limited.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for _ in 0..2 {
+        let printed = Running::started(&mut limited, port).await.end();
+        assert!(printed.contains("Rustgres is ready on port"), "{printed}");
+        assert!(printed.contains("Cannot clean the saved data"), "{printed}");
+        assert!(!printed.contains(&secret), "a secret was printed");
+        assert!(contains(data.path(), &secret), "the limit must have an effect");
+    }
+    let printed = Running::start(data.path(), "").await.end();
+    assert!(!printed.contains("Cannot clean"), "{printed}");
+    assert!(!contains(data.path(), &secret));
+}
+
+/// It starts all the same, because everything else can still be used.
+#[tokio::test]
+async fn a_lost_key_is_told_at_every_start_until_nothing_needs_it() {
+    let data = tempfile::tempdir().unwrap();
+    let (key, kept) = (data.path().join("key"), data.path().join("kept"));
+    let start = async |own_key: bool| {
+        let port = free_port().await;
+        let mut command = program(data.path(), port, "");
+        if !own_key {
+            command.env_remove("RUSTGRES_KEY");
+        }
+        Running::started(&mut command, port).await.end()
+    };
+    let save = |password: &str| {
+        let secrets = Secrets { password: Some(password.into()), ..Secrets::default() };
+        Store::open(data.path(), None).unwrap().save_connection(&shop(), &secrets).unwrap();
+    };
+    let read = || {
+        let stored = Store::open(data.path(), None).unwrap().connection("a").unwrap().unwrap();
+        stored.password().ok().flatten().map(|password| password.expose().clone())
+    };
+    let missing = format!("because the key file {} is missing.", key.display());
+    let other = format!("because {} is not the key they were saved with.", key.display());
+    let given = "because RUSTGRES_KEY is not the key they were saved with.";
+
+    // Without anything to read, a new key is nothing to talk about.
+    assert!(!start(false).await.contains("cannot be read"));
+    let password = common::word();
+    save(&password);
+    assert!(!start(false).await.contains("cannot be read"));
+
+    std::fs::rename(&key, &kept).unwrap();
+    let printed = start(false).await;
+    assert!(printed.contains(&missing) && printed.contains("put the old key file back"));
+    assert!(printed.contains("Rustgres is ready on port"));
+    assert_absent(&printed, &[&password]);
+    assert!(start(false).await.contains(&other));
+    assert!(start(true).await.contains(given));
+
+    // The way back.
+    std::fs::rename(&kept, &key).unwrap();
+    assert!(!start(false).await.contains("cannot be read"));
+    assert!(read() == Some(password));
+
+    // The other way.
+    std::fs::remove_file(&key).unwrap();
+    assert!(start(false).await.contains(&missing));
+    let password = common::word();
+    save(&password);
+    assert!(!start(false).await.contains("cannot be read"));
+    assert!(read() == Some(password));
+}
+
+fn shop() -> SavedConnection {
+    SavedConnection {
+        id: "a".into(),
+        name: "shop".into(),
+        host: "db".into(),
+        port: 5432,
+        database: "shop".into(),
+        user: "ana".into(),
+        ssl_mode: SslMode::Disable,
+        ca_cert: None,
+        read_only: false,
+        color: None,
+        default_schema: None,
+        has_password: false,
+        ssh: None,
     }
 }
 

@@ -60,7 +60,12 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.
-- The form has no fields for an SSH server yet.
+- The fields for an SSH server are downloaded when they are wanted. The rules
+  behind them are in `lib/ssh.ts`. A key that was confirmed in the form is kept
+  with the host and port that showed it, and sent only for those.
+- `KeyDialog.svelte` asks about a key. It stands outside of the form on the page, where
+  Enter would save the connection. A key can be accepted only by a box and a button,
+  because the question can come while somebody types.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -94,6 +99,10 @@ third request asks how the export ended. It is answered at once, also while the
 export goes on: a browser opens only six connections to a server that speaks
 HTTP/1.1, and each download has one already. Rows that only the browser holds are
 sent to the server and come back as a file.
+
+An export of the selection is the same with a `Part`: the first row, how many rows,
+and the columns in the order of the file. The server moves the cursor there, so the
+browser needs none of the rows. When Postgres has fewer of them, the export fails.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -143,6 +152,9 @@ what Postgres said, as received.
   ended, because the browser cannot tell a part of a file from the whole.
   `incomplete` says what a result lacks. A result has all of its rows only when that
   is known; any other state is told to the user, also one that is new.
+- `Selection.selected` counts the selected rows as the result does, without the new
+  rows above them. These numbers mean nothing for rows that were read again, so a
+  selection is never used for others than those on the screen.
 - `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
   has pressed a key or clicked meanwhile. Nothing else may open it.
   `lib/export-notes.ts` says beforehand what the server would refuse, but only the
@@ -257,7 +269,7 @@ downloaded only when it is opened.
 | `server/src`, unit tests | SQL scanning, encoding | Nothing |
 | `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist`. The tests of TLS and SSH also need `ssh`, `pg15tls` and `pg19tls` |
 | `web/**/*.test.ts` | Arithmetic and parsing | Nothing |
-| `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
+| `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `pg19tls`, `ssh`, `app` |
 | `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |
 
 How to run them is in the [README](../README.md#development).

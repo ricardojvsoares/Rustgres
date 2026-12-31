@@ -84,6 +84,37 @@ connections from Docker's network: check `listen_addresses` and `pg_hba.conf`.
 **A database in another container:** put both containers on one Docker network
 and use the other container's name as the host.
 
+**A database behind an SSH server:** turn on **Connect through SSH** and enter the
+SSH server. The host and port of the database are then as seen from that server,
+so `localhost` means the SSH server itself. For an SSH server on your own computer
+use `host.docker.internal`, as above. Log in with a private key, pasted or read
+from a file, or with a password. Agents, hardware tokens, certificates and
+one-time codes are not supported.
+
+The first time, Rustgres shows the fingerprint of the server's key and a command
+that prints it on the server. Trust the key only if both are the same. If the key
+changes later, every connection is refused until you have compared the new one
+under **Edit connection**, **Test**.
+
+Make a key that only Rustgres uses, and let it open connections to one database only:
+
+```sh
+ssh-keygen -t ed25519 -f rustgres_key -C rustgres
+```
+
+Paste `rustgres_key` into the form. On the SSH server, add the text of
+`rustgres_key.pub` to `~/.ssh/authorized_keys`, with this in front of it on the
+same line. The first address is the one that you enter as the host and port of the
+database:
+
+```
+restrict,port-forwarding,permitopen="db.internal:5432",permitlisten="localhost:1",command="/bin/false" ssh-ed25519 AAAA… rustgres
+```
+
+Without `permitlisten`, whoever has the key could also listen on ports of the SSH
+server. It cannot be turned off, but on Linux only root may listen on port 1. So
+use a login that is not root. The line needs OpenSSH 7.8 or later.
+
 Rustgres supports Postgres 15 to 19. Each tab keeps its own connection, so
 poolers in transaction mode, such as PgBouncer with `pool_mode = transaction`,
 do not work.
@@ -108,7 +139,10 @@ a table can also be copied as `INSERT` statements. Move by page or scroll.
 
 **Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
 with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
-palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the
+palette, "Export CSV" and "Export JSON" do it at once. **Export selection…** in the
+menu of the cells saves only what is selected, also rows that you have not scrolled
+to. A file has what is in the database: changes that you have not applied are not
+in it, and Rustgres counts them before. When Postgres has closed the
 result, it can read the rows again. A script is refused when another Postgres could
 misread its values, and the message says how to change the query. When a download
 breaks off, Rustgres says so, also if your browser kept a part of the file.
@@ -234,7 +268,7 @@ On a Mac, use `Cmd` instead of `Ctrl`. The full list is under **Settings**,
 |---|---|---|
 | `RUSTGRES_PASSWORD` | none, required | The password to log in with |
 | `RUSTGRES_PASSWORD_FILE` | | A file that holds the password, instead of the variable above |
-| `DATABASE_URL` | | A connection that is always in the list. In a password, write `@` as `%40`, `/` as `%2F` and `?` as `%3F` |
+| `DATABASE_URL` | | A connection that is always in the list. It cannot go through SSH. In a password, write `@` as `%40`, `/` as `%2F` and `?` as `%3F` |
 | `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved passwords and keys. Create one with `openssl rand -hex 32` |
 | `RUSTGRES_SECURE_COOKIE` | `false` | Set to `true` behind HTTPS |
 | `RUSTGRES_PORT` | `8432` | The port inside the container |
@@ -264,6 +298,13 @@ and start are `docker compose stop` and `docker compose start`.
 stored data when it first starts, and the old version refuses to open it
 afterwards. Your connections, tabs, history and settings are kept.
 
+The history of 0.1 stored passwords in statements such as `ALTER ROLE … PASSWORD
+'…'` as they were. 0.2 took them out, but in larger files some of the old text
+stayed where it is no longer shown. The first start therefore writes the whole
+file anew, once. It needs free space for two more copies of the file, and takes a
+few seconds when that has hundreds of megabytes. If it fails, the log says so,
+and the next start tries again. Backups from before still hold those passwords.
+
 If you mount a folder instead of a volume, user 10001 must be able to write to
 it: `sudo chown 10001:10001 <folder>`.
 
@@ -276,10 +317,17 @@ it: `sudo chown 10001:10001 <folder>`.
   other sites are not allowed", make the proxy pass on the `Host` header.
   With nginx, also set `proxy_http_version 1.1`. Most versions use HTTP/1.0
   otherwise, where an export that fails midway looks like a whole file.
-- **The generated key is stored beside what it protects.** Saved database
-  passwords are encrypted, but anyone who copies the whole volume can decrypt
-  them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the
-  key, you have to enter the passwords again.
+- **The generated key is stored beside what it protects.** Saved passwords,
+  private keys and passphrases are encrypted, but anyone who copies the whole
+  volume can decrypt them, unless you supply `RUSTGRES_KEY` from somewhere else.
+  If the key is missing, Rustgres starts with a new one and says so in its log.
+  Put the old one back before you save anything secret, or enter all of it again
+  if the key is lost.
+- **The passphrase of a private key is stored beside it.** It does not protect the
+  key inside Rustgres. A key that can only
+  [reach one database](#connecting-to-your-databases) does less harm when it is
+  lost. Without that limit, whoever is logged in to Rustgres can try to reach
+  everything behind the SSH server.
 - **History is not encrypted.** The last 1,000 statements of each connection are
   stored, and pinned ones are kept for longer. Rustgres replaces the password in
   `PASSWORD '…'` and in connection strings with stars first, and does not run

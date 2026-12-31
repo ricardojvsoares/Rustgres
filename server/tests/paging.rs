@@ -507,7 +507,7 @@ async fn nothing_begins_on_a_session_that_has_ended() {
             let order = || {
                 let choices =
                     Choices { format: Format::Csv, table: None, harmless_formulas: false };
-                Order { result_id: id, name: "t".into(), choices }
+                Order { result_id: id, name: "t".into(), choices, part: None }
             };
             let key = s.prepare_export(order()).await.unwrap();
             let download = s.begin_export(&key).unwrap();

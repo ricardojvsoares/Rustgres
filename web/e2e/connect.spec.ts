@@ -74,24 +74,115 @@ test("a wrong address is not saved as the one before it", async ({ page, backend
   await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
 });
 
-test("an address that is replaced while saving waits is not saved", async ({ page, backend }) => {
+/** Fills in everything but the name. */
+async function fill(page: Page, database: string) {
+  await page.getByLabel("Host", { exact: true }).fill(server.host);
+  await page.getByLabel("Port", { exact: true }).fill(String(server.port));
+  await page.getByLabel("Database").fill(database);
+  await page.getByLabel("User", { exact: true }).fill(server.user);
+  await page.getByLabel("Password", { exact: true }).fill(server.password);
+  await page.getByLabel("SSL mode").selectOption("disable");
+}
+
+test("nothing in the form changes while it is saved, and the focus stays", async ({ page, backend }) => {
   await login(page);
-  const [first, second] = [gate(), gate()];
-  await page.route(reading, async (route) => {
-    await (route.request().postDataJSON().url === "postgres://ana@db/old" ? first : second).opened;
+  await fill(page, backend.database);
+  const { open, opened } = gate();
+  const sent: unknown[] = [];
+  await page.route("**/connections/test", async (route) => {
+    sent.push(route.request().postDataJSON());
+    await opened;
     await route.continue();
   });
-  const address = page.getByLabel("Address");
-  await address.fill("postgres://ana@db/old");
-  await button(page, "Save and connect").click();
-  await address.fill(
-    `postgres://${server.user}:${server.password}@${server.host}:${server.port}/${backend.database}?sslmode=disable`,
-  );
-  first.open();
-  await page.waitForResponse((r) => r.url().endsWith("/parse-url"));
-  await expect(page.getByLabel("Database")).toHaveAccessibleDescription("");
-  second.open();
+  await page.route("**/connections", async (route) => {
+    if (route.request().method() === "POST") sent.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  await button(page, "Save and connect").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("status")).toHaveText("Connecting…");
+  await expect(button(page, "Save and connect")).toBeFocused();
+  await expect(button(page, "Save and connect")).toBeDisabled();
+  await expect(button(page, "Test")).toBeDisabled();
+  for (const label of ["Address", "Host", "Port", "Database", "User", "Password", "Name", "Default schema"]) {
+    const field = page.getByLabel(label, { exact: true });
+    const before = await field.inputValue();
+    await field.click();
+    await expect(field).toBeFocused();
+    await page.keyboard.type("1");
+    await page.keyboard.press("ArrowUp");
+    await expect(field).toHaveValue(before);
+  }
+  const mode = page.getByLabel("SSL mode");
+  await mode.focus();
+  for (const key of ["ArrowDown", "r", "End"]) await page.keyboard.press(key);
+  await mode.click({ force: true });
+  await page.keyboard.press("ArrowUp");
+  await expect(mode).toHaveValue("disable");
+  await page.getByRole("radio", { name: "Red" }).click({ force: true });
+  await page.getByRole("radio", { name: "None" }).focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("radio", { name: "None" })).toBeChecked();
+  await page.getByRole("checkbox", { name: "Read-only" }).click({ force: true });
+  await expect(page.getByRole("checkbox", { name: "Read-only" })).not.toBeChecked();
+  // Tab still leads out of the list.
+  await mode.focus();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Name", { exact: true })).toBeFocused();
+  open();
   await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+  // What was saved is what was tested.
+  expect(sent).toHaveLength(2);
+  expect({ ...(sent[1] as object), id: undefined }).toEqual({ ...(sent[0] as object), id: undefined });
+});
+
+test("a save that was cancelled saves nothing and closes no other form", async ({ page, backend }) => {
+  await backend.connect();
+  await login(page);
+  await expect(editor(page)).toBeVisible();
+  const saved = async () => (await (await backend.api.get("/api/connections")).json()).map((c: { name: string }) => c.name);
+  for (const how of ["Cancel", "Escape"]) {
+    await page.getByRole("button", { name: "Add connection" }).click();
+    await fill(page, backend.database);
+    await page.getByLabel("Name", { exact: true }).fill("cancelled");
+    const { open, opened } = gate();
+    let answered = () => {};
+    const answer = new Promise<void>((done) => (answered = done));
+    await page.route("**/connections/test", async (route) => {
+      await opened;
+      await route.continue().catch(() => {});
+      answered();
+    });
+    await button(page, "Save and connect").click();
+    await expect(page.getByRole("status")).toHaveText("Connecting…");
+    if (how === "Cancel") await button(page, how).click();
+    else await page.keyboard.press(how);
+    await expect(editor(page)).toBeVisible();
+    await page.getByRole("button", { name: "Edit connection" }).click();
+    await page.getByLabel("Name", { exact: true }).fill("still being written");
+    open();
+    await answer;
+    await page.waitForTimeout(1000);
+    await expect(page.getByLabel("Name", { exact: true })).toHaveValue("still being written");
+    expect(await saved()).toEqual(["shop"]);
+    await page.unroute("**/connections/test");
+    await button(page, "Cancel").click();
+  }
+});
+
+test("a form stays open when another connection is deleted", async ({ page, backend }) => {
+  await backend.connect();
+  await backend.connect({ name: "other" });
+  await login(page);
+  await expect(editor(page)).toBeVisible();
+  await page.getByRole("button", { name: "Add connection" }).click();
+  await page.getByLabel("Name", { exact: true }).fill("still being written");
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Delete connection");
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog").getByRole("button", { name: "Delete connection" }).click();
+  await expect(page.getByRole("combobox", { name: "Connection" }).locator("option")).toHaveCount(1);
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("still being written");
 });
 
 for (const [kind, old] of [["one", "postgres://ana@db/old"], ["a wrong one", "http://old"]] as const) {
@@ -271,3 +362,53 @@ test("leaving the palette or Settings with Escape keeps what the form holds", as
   await page.keyboard.press("Escape");
   await expect(editor(page)).toBeVisible();
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`buttons that rest look the same as disabled ones in the ${theme} theme, and a save leads to the tab`, async ({ page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await login(page);
+    await fill(page, backend.database);
+    const { open, opened } = gate();
+    let tests = 0;
+    await page.route("**/connections/test", async (route) => {
+      tests++;
+      await opened;
+      await route.continue();
+    });
+    const save = button(page, "Save and connect");
+    /** How it looks under the mouse, once every transition is over. */
+    const look = async (name: string) => {
+      await button(page, name).hover({ force: true });
+      return button(page, name).evaluate(async (e) => {
+        await Promise.all(e.getAnimations().map((animation) => animation.finished));
+        const { opacity, cursor, backgroundColor, filter } = getComputedStyle(e);
+        return { opacity, cursor, backgroundColor, filter };
+      });
+    };
+    const usable = { Test: await look("Test"), "Save and connect": await look("Save and connect") };
+    await page.mouse.move(0, 0);
+    await save.focus();
+    await page.keyboard.down("Enter");
+    await expect(page.getByRole("status")).toHaveText("Connecting…");
+    for (const name of ["Test", "Save and connect"] as const) {
+      const resting = await look(name);
+      expect(resting).toMatchObject({ opacity: "0.5", cursor: "default" });
+      expect(resting.backgroundColor).not.toBe(usable[name].backgroundColor);
+      // Exactly what `disabled` would give it.
+      await button(page, name).evaluate((e: HTMLButtonElement) => (e.disabled = true));
+      expect(await look(name)).toEqual(resting);
+      await button(page, name).evaluate((e: HTMLButtonElement) => (e.disabled = false));
+      await button(page, name).click({ force: true });
+    }
+    await save.focus();
+    // The key is still held down when the form goes away.
+    await page.keyboard.down("Enter");
+    open();
+    await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    expect(tests).toBe(1);
+    // Nothing had the focus once the form was gone, so the tab got it, and from there the editor.
+    await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+  });
+}
