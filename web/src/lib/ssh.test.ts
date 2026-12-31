@@ -51,6 +51,8 @@ test("the server has to show its key when nobody confirmed it for this address",
   expect(knownKey(way({ host: "other" }), [saved], [])).toBeNull();
   expect(knownKey(way({ host: "other" }), [saved], [{ key: question, way: [{ host: "other", port: 22 }] }])).toBe(question);
   expect(knownKey(way({}), [], [])).toBeNull();
+  // The newly confirmed one replaces the saved one.
+  expect(knownKey(way({}), [saved], confirmed)).toBe(question);
 });
 
 test("behind another jump host, every key has to be confirmed again", () => {
