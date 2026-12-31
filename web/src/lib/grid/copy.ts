@@ -82,7 +82,8 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
     return values;
   });
   if (as === "insert") checkDates(columns, shown, staged);
-  const rows = await inFull(of, shown, top - lead, places, signal);
+  const tooMuch = (most: string) => new Error(`Copy up to ${most} at a time, or export the result.`);
+  const rows = await inFull(of, shown, range(top - lead, bottom + 1 - lead), places, tooMuch, signal, "Nothing was copied");
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
@@ -123,21 +124,25 @@ function checkDates(columns: Column[], rows: Cell[][], staged: (row: number, col
   });
 }
 
-/** Reads the values that are here only in part. `top` is the first row in the result, and `places` are the columns there. */
-async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, places: number[], signal: AbortSignal): Promise<(string | null)[][]> {
+/** Reads the values that are here only in part. `numbers` are those of the rows in the result, and `places` the columns there. */
+export async function inFull(
+  { tab, result }: Shown, rows: Cell[][], numbers: number[], places: number[], tooMuch: (most: string) => Error, signal: AbortSignal,
+  nothing: string,
+): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   const wanted = rows
-    .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [places[column]!] : [])) }))
+    .map((row, i) => ({ row, number: numbers[i]!, columns: row.flatMap((cell, column) => (isLong(cell) ? [column] : [])) }))
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
-    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the result.`);
+    if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
     if (!result.canOpenCells) {
-      throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
+      throw new Error(`${nothing}, because the result is closed and only the start of its long values is here.`);
     }
     const path = `/tabs/${tab.id}/results/${result.resultId}/cells`;
-    const { values } = await whole<{ values: (string | null)[][] }>(path, { cells: wanted }, signal);
-    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![places.indexOf(column)] = values[i]![j]!)));
+    const wish = wanted.map(({ number, columns }) => ({ row: number, columns: columns.map((column) => places[column]!) }));
+    const { values } = await whole<{ values: (string | null)[][] }>(path, { cells: wish }, signal);
+    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (row[column] = values[i]![j]!)));
   }
   return rows as (string | null)[][];
 }

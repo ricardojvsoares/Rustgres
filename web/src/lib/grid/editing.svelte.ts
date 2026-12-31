@@ -1,15 +1,14 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
 import type { Cells, Shown } from "./cells.svelte";
-import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
 import type { Viewport } from "./viewport.svelte";
 
 /** Every change to cells and rows. They are staged in the table, and reach the database after a review. */
 export class Editing {
-  /** What the editor of the cell at the cursor starts with, while it is open. */
-  open = $state<{ value: string | null; typed?: string } | null>(null);
+  /** What the editor of the cell at the cursor starts with, while it is open, and whether it is for `all` selected cells. */
+  open = $state<{ value: string | null; typed?: string; all?: boolean } | null>(null);
 
   constructor(
     private readonly of: Shown,
@@ -26,8 +25,8 @@ export class Editing {
     return false;
   }
 
-  /** Opens the editor, with the text that was typed or else with the value. */
-  async edit(typed?: string) {
+  /** Opens the editor, with the text that was typed or else with the value. What it takes can be for `all` selected cells. */
+  async edit(typed?: string, all = false) {
     const { row, column } = this.selection.cursor;
     if (!this.cells.total || this.of.table!.state(this.of.result, row) === "removed" || !this.writable(column)) return;
     if (!this.cells.has(row)) return;
@@ -43,11 +42,11 @@ export class Editing {
     if (this.cells.lead !== lead || this.of.tab.shown !== result || table!.state(result, row) === "removed") return;
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
     else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
-    else if (cursor.row === row && cursor.column === column) this.open = { value };
+    else if (cursor.row === row && cursor.column === column) this.open = { value, all };
   }
 
   /** Closes the editor. The grid gets the focus, unless something else has just got it. */
-  done(value: string | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
+  done(value: string | null | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
     this.open = null;
@@ -61,7 +60,7 @@ export class Editing {
   /** Loads every selected row, or fails. Returns nothing when there is none, or too many to change. */
   private async wholeSelection() {
     if (!this.cells.total) return;
-    const { top, bottom, left, right } = this.selection.range;
+    const { top, bottom } = this.selection.range;
     if (bottom - top >= 10_000) {
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
@@ -71,17 +70,7 @@ export class Editing {
     if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
     // It would not show the change, which would be lost when the others are applied.
     if (this.of.table!.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
-    return { top, bottom, left, right };
-  }
-
-  async setNull() {
-    const focus = this.view.focusLater();
-    const chosen = await this.wholeSelection();
-    if (!chosen) return;
-    const columns = range(chosen.left, chosen.right + 1);
-    if (!columns.every((column) => this.writable(column))) return;
-    this.of.table!.setNull(this.of.result, chosen.top, chosen.bottom, columns);
-    focus();
+    return { top, bottom };
   }
 
   addRow() {

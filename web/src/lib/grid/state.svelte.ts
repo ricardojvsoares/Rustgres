@@ -5,6 +5,7 @@ import { Cells, type Shown } from "./cells.svelte";
 import { Columns } from "./columns.svelte";
 import { copy } from "./copy";
 import { Editing } from "./editing.svelte";
+import { duplicate, editAll, fillDown, setAll, setNull } from "./fill";
 import { paste, pasteClipboard } from "./paste";
 import { Selection } from "./selection.svelte";
 import { sortBy } from "./sort";
@@ -85,6 +86,17 @@ export class GridState {
     return this.act((before) => paste(this, text, before, at));
   }
 
+  fillDown = () => this.act((before) => fillDown(this, before));
+  setNull = () => this.act((before) => setNull(this, before));
+  duplicate = () => this.act((before) => duplicate(this, before));
+  editAll = () => editAll(this);
+
+  /** Closes the editor, and writes its value to all selected cells. */
+  setAll(value: string | null, to: "stay" | "elsewhere"): Promise<void> {
+    this.editing.done(undefined, to);
+    return this.act((before) => setAll(this, value, to === "stay", before));
+  }
+
   readonly tools: GridTools = {
     goToEnd: () => this.goToEnd(),
     goTo: (row) => report(this.goTo(row)),
@@ -97,7 +109,10 @@ export class GridState {
     sort: (descending) => sortBy(this.of, this.selection.cursor.column, descending),
     addRow: () => this.editing.addRow(),
     deleteRows: () => report(this.editing.deleteRows()),
-    setNull: () => report(this.editing.setNull()),
+    setNull: () => report(this.setNull()),
+    editAll: () => report(this.editAll()),
+    fillDown: () => report(this.fillDown()),
+    duplicate: () => report(this.duplicate()),
     undo: () => this.editing.undo(),
     isEditing: () => this.editing.open !== null,
   };

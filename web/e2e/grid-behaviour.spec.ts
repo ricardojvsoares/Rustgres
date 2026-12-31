@@ -500,7 +500,7 @@ test("rows are deleted and set to NULL together, new ones as well", async ({ wor
   await expect(grid(page)).toBeFocused();
   await cell(page, "NULL").first().click({ button: "right" });
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "View value", "Sort ascending", "Sort descending", "Edit value", "Paste", "Fill down", "Set all selected cells…", "Set NULL", "Duplicate rows", "Delete row"]);
   await menuItem(page, "Delete row").click();
   await expect(rowHeader(page, "deleted")).toHaveCount(4);
 });

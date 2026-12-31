@@ -45,34 +45,27 @@ beforeEach(() => {
   editing = new Editing(of, cells, selection, view);
 });
 
-for (const [name, act, kinds] of [
-  ["Delete row", () => editing.deleteRows(), { deleted: 2, changed: 0, new: 0 }],
-  ["Set NULL", () => editing.setNull(), { deleted: 0, changed: 2, new: 0 }],
-] as const) {
-  test(`"${name}" that waited for rows changes nothing under a review`, async () => {
-    const done = act();
-    arrive();
-    await done;
-    expect(table.kinds).toEqual(kinds);
+test("\"Delete row\" that waited for rows changes nothing under a review", async () => {
+  const done = editing.deleteRows();
+  arrive();
+  await done;
+  expect(table.kinds).toEqual({ deleted: 2, changed: 0, new: 0 });
 
-    const { changes } = table;
-    const late = act();
-    table.review = ["statement"];
-    arrive();
-    await expect(late).rejects.toThrow("Nothing was changed, because the review was opened meanwhile.");
-    expect(table.changes).toEqual(changes);
-  });
-}
+  const { changes } = table;
+  const late = editing.deleteRows();
+  table.review = ["statement"];
+  arrive();
+  await expect(late).rejects.toThrow("Nothing was changed, because the review was opened meanwhile.");
+  expect(table.changes).toEqual(changes);
+});
 
-for (const [name, act] of [["Delete row", () => editing.deleteRows()], ["Set NULL", () => editing.setNull()]] as const) {
-  test(`"${name}" that waited for rows changes nothing while a cell is edited`, async () => {
-    const late = act();
-    editing.open = { value: "x" };
-    arrive();
-    await expect(late).rejects.toThrow("Nothing was changed, because a cell is being edited.");
-    expect(table.count).toBe(0);
-  });
-}
+test("\"Delete row\" that waited for rows changes nothing while a cell is edited", async () => {
+  const late = editing.deleteRows();
+  editing.open = { value: "x" };
+  arrive();
+  await expect(late).rejects.toThrow("Nothing was changed, because a cell is being edited.");
+  expect(table.count).toBe(0);
+});
 
 test("a cell is not opened when its value arrives after the rows have moved", async () => {
   const { result, tab } = of;
@@ -91,12 +84,12 @@ test("a cell is not opened when its value arrives after the rows have moved", as
     editing.open = null;
     return open;
   };
-  expect(await opening(() => {})).toEqual({ value: "long" });
+  expect(await opening(() => {})).toEqual({ value: "long", all: false });
   // Another row is then where the cursor is.
   expect(await opening(() => table.add())).toBeNull();
   expect(await opening(() => table.remove(result, cells.lead + 1, cells.lead + 1))).toBeNull();
   table.undo(result, cells.lead + 1, 1);
-  expect(await opening(() => {})).toEqual({ value: "long" });
+  expect(await opening(() => {})).toEqual({ value: "long", all: false });
   expect(await opening(() => (tab.shown = undefined))).toBeNull();
   vi.unstubAllGlobals();
 });
@@ -140,7 +133,7 @@ test("a row keeps its failure until it is changed itself", () => {
   table.add();
   table.add();
   const added = { id: table.inserts[0]!.id, touch: () => table.set(result, 0, 1, "y"), other: () => table.set(result, 1, 1, "y") };
-  const stored = { id: '["1","7"]', touch: () => table.setNull(result, 2, 2, [1]), other: () => table.remove(result, 3, 3) };
+  const stored = { id: '["1","7"]', touch: () => table.set(result, 2, 1, null), other: () => table.remove(result, 3, 3) };
   for (const { id, touch, other } of [added, stored]) {
     table.failed = { id, index: 0, message: "refused" };
     other();

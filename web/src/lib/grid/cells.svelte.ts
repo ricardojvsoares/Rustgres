@@ -42,6 +42,11 @@ export class Cells {
     return staged === undefined ? (this.stored(row, column) ?? null) : staged;
   }
 
+  /** Whether this is a cell of a new row that has no value yet, not even NULL. */
+  isOpen(row: number, column: number): boolean {
+    return row < this.lead && this.of.table!.value(this.of.result, row, column) === undefined;
+  }
+
   /** Whether the row is here: a new one, or one that is loaded. */
   has(row: number): boolean {
     return row < this.lead || !!this.of.result.row(row - this.lead);

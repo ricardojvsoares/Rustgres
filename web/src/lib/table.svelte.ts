@@ -262,12 +262,6 @@ export class Table {
     this.write(result, row, [{ [this.column(column)!.name]: value }]);
   }
 
-  /** Stages NULL in every given column of some rows, which must be loaded. */
-  setNull(result: Result, first: number, last: number, columns: number[]) {
-    const nulls = Object.fromEntries(columns.map((column) => [this.column(column)!.name, null]));
-    this.write(result, first, Array.from({ length: last - first + 1 }, () => nulls));
-  }
-
   add() {
     this.stage({ rows: new Map(), inserts: [...this.inserts, { id: newId(), values: {} }] });
   }

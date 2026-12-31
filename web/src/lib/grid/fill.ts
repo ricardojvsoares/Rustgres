@@ -1,0 +1,139 @@
+import type { Cell } from "../api";
+import { act, aim, checkCount, number, type Aim, type Words } from "./action";
+import { MOST_PASTED } from "./clipboard";
+import { inFull } from "./copy";
+import { range } from "./scroll";
+import type { GridState } from "./state.svelte";
+
+const more = "For more, use SQL.";
+const FILL: Words = { verb: "Fill", done: "filled", more };
+const CHANGE: Words = { verb: "Change", done: "changed", more };
+const DUPLICATE: Words = { verb: "Duplicate", done: "duplicated", more };
+
+/** Copies the top row of the selection to the rows below it. */
+export async function fillDown(grid: GridState, before: Promise<void>) {
+  const at = aim(grid);
+  const { top, bottom, left, right } = at.chosen;
+  const height = bottom - top;
+  const width = right - left + 1;
+  await act(grid, FILL, before, at, async (signal) => {
+    if (!height) throw new Error("Nothing was filled. Select the row to copy and the rows below it.");
+    checkCount(FILL, height, width);
+    await grid.cells.load(top, bottom, "Nothing was filled", signal);
+    const { table } = grid.of;
+    const places = range(left, right + 1).filter((column) => table!.column(column)!.writable);
+    const [values] = await valuesOf(grid, FILL, [top], places, height, signal);
+    const line = Array<string | null | undefined>(width).fill(undefined);
+    places.forEach((column, i) => (line[column - left] = values![i]));
+    return { top: top + 1, left, height, width, added: 0, lines: [line] };
+  });
+}
+
+/** Writes one value to all selected cells. */
+async function change(grid: GridState, value: string | null, before: Promise<void>, at: Aim) {
+  const { top, bottom, left, right } = at.chosen;
+  const height = bottom - top + 1;
+  const width = right - left + 1;
+  await act(grid, CHANGE, before, at, async (signal) => {
+    checkCount(CHANGE, height, width);
+    checkSize(CHANGE, (value?.length ?? 0) * height * width);
+    await grid.cells.load(top, bottom, "Nothing was changed", signal);
+    return { top, left, height, width, added: 0, lines: [Array(width).fill(value)] };
+  });
+}
+
+export async function setNull(grid: GridState, before: Promise<void>) {
+  if (grid.cells.total) await change(grid, null, before, aim(grid));
+}
+
+/** Opens the editor for a value that goes into all selected cells. */
+export async function editAll({ of: { result, table }, selection, editing }: GridState) {
+  const { top, bottom, left, right } = selection.range;
+  // Nobody should type first and then be told.
+  checkCount(CHANGE, bottom - top + 1, right - left + 1);
+  if (table!.state(result, selection.cursor.row) === "removed") {
+    throw new Error("Nothing was changed, because the row with the cursor is marked as deleted.");
+  }
+  await editing.edit(undefined, true);
+}
+
+/** Writes what the editor held to all selected cells. If that fails, the editor opens again with the text. */
+export async function setAll(grid: GridState, value: string | null, stays: boolean, before: Promise<void>) {
+  const { of, cells, selection, editing, view } = grid;
+  const { row, column } = selection.cursor;
+  // Who went on elsewhere keeps the focus there.
+  const at = aim(grid, stays ? undefined : () => {});
+  try {
+    await change(grid, value, before, at);
+  } catch (e) {
+    const { cursor } = selection;
+    const isSame = cells.lead === at.lead && of.tab.shown === at.result && at.result.grid === grid.tools
+      && cursor.row === row && cursor.column === column && of.table!.state(at.result, row) !== "removed";
+    const isFree = stays && !editing.open && !of.table!.review && document.activeElement === view.box;
+    if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
+    throw e;
+  }
+}
+
+/** Adds new rows with the values of the selected ones. */
+export async function duplicate(grid: GridState, before: Promise<void>) {
+  const { of, cells } = grid;
+  const at = aim(grid);
+  const { top, bottom } = at.chosen;
+  await act(grid, DUPLICATE, before, at, async (signal) => {
+    const { columns, primaryKey } = of.table!.meta!;
+    const width = columns.length;
+    checkCount(DUPLICATE, bottom - top + 1, width);
+    await cells.load(top, bottom, "Nothing was duplicated", signal);
+
+    const rows = range(top, bottom + 1).filter((row) => of.table!.state(at.result, row) !== "removed");
+    const removed = bottom + 1 - top - rows.length;
+    if (!rows.length) {
+      throw new Error(`Nothing was duplicated, because ${removed === 1 ? "this row is" : "all of these rows are"} marked as deleted.`);
+    }
+    /** Whether Postgres gives this key column a value of its own. An identity has no default, but the rows say so. */
+    const isMade = (i: number) => !columns[i]!.writable || columns[i]!.default !== null || !!at.result.columns[i]!.fill;
+    const keys = columns.map((_, i) => i).filter((i) => primaryKey.includes(columns[i]!.name));
+    const places = range(0, width).filter((i) => columns[i]!.writable && !(keys.includes(i) && isMade(i)));
+    const values = await valuesOf(grid, DUPLICATE, rows, places, 1, signal);
+    const lines = values.map((row) => {
+      const line = Array<string | null | undefined>(width).fill(undefined);
+      places.forEach((column, i) => (line[column] = row[i]));
+      return line;
+    });
+
+    const height = rows.length;
+    const remarks: string[] = [];
+    if (removed) remarks.push(`${number(removed)} ${removed === 1 ? "row is marked as deleted and was" : "rows are marked as deleted and were"} not duplicated.`);
+    if (!keys.some(isMade)) {
+      const names = primaryKey.join(" or ");
+      remarks.push(`Change ${names} in the new ${height === 1 ? "row" : "rows"} before you apply, because two rows cannot have the same key.`);
+    }
+    const said = `${number(height)} ${height === 1 ? "row" : "rows"} duplicated.`;
+    return { top: cells.lead, left: 0, height, width, added: height, lines, remarks, said, select: true };
+  });
+}
+
+/**
+ * The values of some rows as they are on screen, long ones in full. `undefined` stands for a cell of a new row
+ * that has none yet. They are to be written so many `times`.
+ */
+async function valuesOf(grid: GridState, words: Words, rows: number[], places: number[], times: number, signal: AbortSignal) {
+  const { of, cells } = grid;
+  const { changes } = of.table!;
+  const shown = rows.map((row) => places.map((column) => cells.current(row, column)));
+  checkSize(words, sizeOf(shown) * times, shown.flat().some((cell) => cell !== null && typeof cell === "object"));
+  const tooMuch = (most: string) => new Error(`${words.verb} up to ${most} at a time. ${words.more}`);
+  const full = await inFull(of, shown, rows.map((row) => row - cells.lead), places, tooMuch, signal, `Nothing was ${words.done}`);
+  if (of.table!.changes !== changes) throw new Error(`Nothing was ${words.done}, because something else was changed meanwhile.`);
+  checkSize(words, sizeOf(full) * times);
+  return full.map((values, i) => values.map((value, j) => (cells.isOpen(rows[i]!, places[j]!) ? undefined : value)));
+}
+
+/** How many characters these are, or at least are: what is a character here has at most three bytes. */
+const sizeOf = (rows: Cell[][]) =>
+  rows.flat().reduce<number>((sum, cell) => sum + (cell === null ? 0 : typeof cell === "string" ? cell.length : Math.ceil(cell.bytes / 3)), 0);
+
+function checkSize({ verb, more }: Words, size: number, isLeast = false) {
+  if (size > MOST_PASTED) throw new Error(`${verb} up to 4 million characters at a time. These are ${isLeast ? "at least " : ""}${number(size)}. ${more}`);
+}

@@ -47,7 +47,7 @@ test("the same column of two rows with one key gets two values", async () => {
   table.set(result, 1, 1, "c");
   table.set(result, 0, 1, "p");
   expect([table.value(result, 0, 1), table.value(result, 1, 1)]).toEqual(["p", "c"]);
-  table.setNull(result, 1, 1, [2]);
+  table.set(result, 1, 2, null);
   expect([table.value(result, 0, 2), table.value(result, 1, 2)]).toEqual([undefined, null]);
 });
 

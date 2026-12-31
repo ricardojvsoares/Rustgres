@@ -72,6 +72,11 @@
     report(grid.paste(event.clipboardData?.getData("text/plain") ?? ""));
   }
 
+  function keep(value: string | null | undefined, to: Parameters<typeof editing.done>[1], all: boolean) {
+    if (all && value !== undefined) report(grid.setAll(value, to === "elsewhere" ? to : "stay"));
+    else editing.done(value, to);
+  }
+
   function closeValue() {
     grid.viewed = null;
     view.focus();
@@ -118,7 +123,7 @@
             top={view.top + (selection.cursor.row - view.first) * view.rowHeight}
             height={view.rowHeight}
             width={columns.widths[selection.cursor.column]!}
-            done={(value, to) => editing.done(value, to)}
+            done={keep}
           />
         {/key}
       {/if}
