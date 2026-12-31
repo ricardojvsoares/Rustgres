@@ -68,11 +68,12 @@ export class Cells {
 
   /** Tells at any later time whether all rows are still where they are now. As many new rows can be other ones. */
   watch(): () => boolean {
-    const { tab, result, table } = this.of;
+    const { result, table } = this.of;
     const before = table?.inserts.map(({ id }) => id) ?? [];
     return () => {
       const now = table?.inserts ?? [];
-      return this.of.result === result && tab.shown === result && now.length === before.length && now.every(({ id }, i) => id === before[i]);
+      // The tab is asked for anew. Who left it is on another one, while the old one still shows this result.
+      return this.of.tab.shown === result && now.length === before.length && now.every(({ id }, i) => id === before[i]);
     };
   }
 

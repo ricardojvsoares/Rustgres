@@ -102,6 +102,8 @@ test.each(ACTIONS.flatMap(([name, act]) => [
   // As many new rows as before, but not the same ones.
   [name, "another new row took the place", act, () => (table.undo(of.result, 0, 0), table.add())],
   [name, "the last new row is gone", act, () => table.undo(of.result, 1, 0)],
+  // A grid that is gone sees the new tab, but still its own result, which the old tab goes on showing.
+  [name, "the tab was left", act, () => Object.assign(of, { tab: { id: "u" } })],
   [name, "the grid shows another tab", act, () => {
     const tab = { id: "u" } as Tab;
     Object.assign(of, { tab, result: (tab.shown = new Result("", tab)) });
