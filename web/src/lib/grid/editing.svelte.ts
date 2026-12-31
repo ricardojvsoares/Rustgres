@@ -38,11 +38,11 @@ export class Editing {
     const { result } = this.of;
     const table = this.of.table!;
     const { moves } = this.selection;
-    const isSame = this.cells.watch();
+    const moved = this.cells.watch();
     const later = table.noteLater();
     const full = await this.cells.open(row, column).finally(later.end);
     // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
-    if (!full || !isSame() || this.selection.moves !== moves || this.open) return;
+    if (!full || moved() || this.selection.moves !== moves || this.open) return;
     const name = table.column(column)!.name;
     if (table.wasChanged(later, result, row, [name])) return;
     const { value, incomplete } = full;
@@ -90,8 +90,6 @@ export class Editing {
       await cells.load(top, bottom, "Nothing was changed");
       // The text that is typed there is staged by its place, which must not move.
       if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
-      // It would not show the change, which would be lost when the others are applied.
-      if (table.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
       // What was typed into any column would be gone.
       const names = table.meta!.columns.map(({ name }) => name);
       const isChanged = (row: number) => table.state(result, row) !== "removed" && table.wasChanged(later, result, row, names);

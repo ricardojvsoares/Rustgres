@@ -2,7 +2,7 @@ import { tick } from "svelte";
 import { app } from "../app.svelte";
 import type { Later, Line } from "../staging";
 import type { Table } from "../table.svelte";
-import { moved, type Shown } from "./cells.svelte";
+import type { Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 
@@ -46,7 +46,7 @@ export const some = (count: number, what: string) => `${number(count)} ${what}${
 export type Aim = ReturnType<typeof aim>;
 export function aim({ of, cells, selection, view }: GridState, focus = view.focusLater()) {
   return {
-    tab: of.tab, table: of.table, result: of.result, lead: cells.lead, isSame: cells.watch(), later: of.table?.noteLater(),
+    tab: of.tab, table: of.table, result: of.result, lead: cells.lead, moved: cells.watch(), later: of.table?.noteLater(),
     chosen: { ...selection.range }, moves: selection.moves, focus,
   };
 }
@@ -77,11 +77,10 @@ export async function act(
   const later = at.later!;
   const nothing = `Nothing was ${words.done}, because`;
   const check = () => {
-    if (!at.isSame()) throw moved(`Nothing was ${words.done}`, table);
+    const why = at.moved();
+    if (why) throw new Error(`${nothing} ${why}.`);
     // The text that is typed there is staged by its place, which must not move.
     if (editing.open) throw new Error(`${nothing} a cell is being edited.`);
-    // It would not show what is staged now, which would be lost when the others are applied.
-    if (table.review) throw new Error(`${nothing} the review was opened meanwhile.`);
   };
   const stop = new AbortController();
   const ready = before

@@ -68,9 +68,9 @@ export async function setAll(grid: GridState, value: string | null, stays: boole
     await change(grid, value, before, at);
   } catch (e) {
     // What is in the editor would be written there, over what the user did later. A deletion counts as well.
-    const isSame = at.isSame() && selection.moves === at.moves
+    const isSame = !at.moved() && selection.moves === at.moves
       && !of.table!.wasChanged(at.later!, at.result, row, [of.table!.column(column)!.name]);
-    const isFree = stays && !editing.open && !of.table!.review && document.activeElement === view.box;
+    const isFree = stays && !editing.open && document.activeElement === view.box;
     if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
     throw e;
   }

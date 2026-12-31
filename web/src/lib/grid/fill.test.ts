@@ -34,7 +34,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 function show(rows: Cell[][], { more = false, columns = COLUMNS, primaryKey = ["id"] } = {}) {
   tab = {
-    id: "t", closed: false,
+    id: "t", closed: false, results: [],
     // Pages wait here as well, and cannot be stopped alone.
     waitFor: (work: Promise<unknown>, how = stop) => ((stop = how), work),
   } as unknown as Tab;

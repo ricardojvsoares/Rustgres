@@ -68,7 +68,7 @@ beforeEach(() => {
     if (stop) stops.add(stop);
     return work;
   };
-  tab = { id: "t", closed: false, waitFor } as unknown as typeof tab;
+  tab = { id: "t", closed: false, results: [], waitFor } as unknown as typeof tab;
   result = new Result("", tab);
   result.columns = COLUMNS as never;
   result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
@@ -152,6 +152,7 @@ const DONE = "done";
 /** Without a message. */
 const QUIET = "quiet";
 const ROWS = "because the rows changed meanwhile.";
+const LEFT = "because you left these rows meanwhile.";
 const CELLS = "because you changed one of these cells meanwhile.";
 const REVIEW = "because the review was opened meanwhile.";
 const EDITED = "because a cell is being edited.";
@@ -195,10 +196,15 @@ const CASES: [string, () => void, string[]][] = [
     result.grid = undefined;
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
   }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  ["another result of the query is shown", () => {
+    result.grid = undefined;
+    Object.assign(of, { result: (tab.shown = new Result("", tab)) });
+    tab.results = [result, tab.shown];
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
   ["the tab was left", () => {
     result.grid = undefined;
     of.tab = { id: "u" } as Tab;
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
   ["the review was opened", () => {
     result.grid = undefined;
     table.review = ["x"];
@@ -207,7 +213,7 @@ const CASES: [string, () => void, string[]][] = [
   ["the rows were left, and are shown again", () => {
     result.grid = undefined;
     mount();
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
   ["the tab was closed", () => {
     close();
     of.tab = { id: "u" } as Tab;
@@ -347,7 +353,7 @@ test("a copy that waits for a long value ends with its grid", async () => {
   result.grid = undefined;
   mount();
   arrive();
-  expect(await done).toBe(`Nothing was copied, ${ROWS}`);
+  expect(await done).toBe(`Nothing was copied, ${LEFT}`);
   expect(copied).toBeUndefined();
 });
 

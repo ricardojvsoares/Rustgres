@@ -31,7 +31,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 function show(rows: Cell[][], { more = false } = {}) {
   tab = {
-    id: "t", closed: false,
+    id: "t", closed: false, results: [],
     // Pages wait here as well, and cannot be stopped alone.
     waitFor: (work: Promise<unknown>, how = stop) => ((stop = how), work),
   } as unknown as Tab;
@@ -256,7 +256,7 @@ test("a paste that waits can be stopped", async () => {
 test.each<[string, () => void, string]>([
   ["a new row was added", () => table.add(), "the rows changed meanwhile"],
   ["the rows were read again", () => (tab.shown = new Result("", tab)), "the rows changed meanwhile"],
-  ["the tab was left", () => (result.grid = undefined), "the rows changed meanwhile"],
+  ["the tab was left", () => (result.grid = undefined), "you left these rows meanwhile"],
   ["a cell is edited", () => (grid.editing.open = { value: "x" }), "a cell is being edited"],
   ["the review was opened", () => (table.review = ["x"]), "the review was opened meanwhile"],
 ])("nothing is pasted once %s", async (_, meanwhile, why) => {

@@ -25,7 +25,7 @@ let arrive: () => void;
 
 /** A grid of an editable table with two rows, both selected. Actions wait until the rows `arrive`. */
 beforeEach(() => {
-  const tab = { id: "t" } as Tab;
+  const tab = { id: "t", results: [] } as unknown as Tab;
   const result = new Result("", tab);
   result.columns = COLUMNS;
   result.finish([["1", "x", "7"], ["2", "y", "8"]], "all", 2, 1, true);
@@ -110,7 +110,7 @@ test.each(ACTIONS.flatMap(([name, act]) => [
   meanwhile();
   const { changes } = table;
   come();
-  await expect(late).rejects.toThrow("Nothing was changed, because the rows changed meanwhile.");
+  await expect(late).rejects.toThrow(/^Nothing was changed, because (the rows changed|you left these rows) meanwhile\.$/);
   expect(table.changes).toBe(changes);
   vi.unstubAllGlobals();
 });

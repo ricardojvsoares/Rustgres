@@ -54,7 +54,7 @@ beforeEach(() => begin(true));
 
 /** Copies cells of a grid that holds nothing else. */
 function copyCells(rows: Cell[][], how: Parameters<typeof copy>[1] = {}) {
-  const tab = { id: "t", waitFor: (work: Promise<unknown>) => work } as Tab;
+  const tab = { id: "t", results: [], waitFor: (work: Promise<unknown>) => work } as unknown as Tab;
   const result = new Result("", tab);
   result.columns = rows[0]!.map((_, i) => ({ name: `c${i}`, typeName: "text" })) as Column[];
   result.finish(rows, "all", rows.length, 1, true);

@@ -84,10 +84,10 @@ async function find({ of, cells }: GridState, chosen: Aim["chosen"], lines: Copi
   fits();
   const bottom = at.top + at.height - 1;
   if (!at.added && bottom >= lead) {
-    const isSame = cells.watch();
+    const moved = cells.watch();
     await cells.load(at.top, bottom, "Nothing was pasted", signal).catch((e) => {
       // Only now the end is known. Other rows that are shown meanwhile say nothing about it.
-      if (isSame()) fits();
+      if (!moved()) fits();
       throw e;
     });
   }

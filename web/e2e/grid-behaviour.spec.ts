@@ -370,7 +370,7 @@ test("a copy that waits for its rows ends with the result", async ({ workspace: 
   await button(page, "New tab").click();
   await expect(grid(page)).toHaveCount(0);
   release();
-  await expect(page.getByRole("alert")).toContainText("Nothing was copied, because the rows changed meanwhile.");
+  await expect(page.getByRole("alert")).toContainText("Nothing was copied, because you left these rows meanwhile.");
   expect(await copied(page)).toBe("before");
 });
 
