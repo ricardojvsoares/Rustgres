@@ -40,6 +40,7 @@ function hold() {
   vi.stubGlobal("fetch", async (url: string) => {
     await held;
     if (tab.closed) return Response.json({ error: { code: "not_found", message: "This tab is closed." } }, { status: 404 });
+    if (url.endsWith("/count")) return Response.json({ count: 2 * PAGE });
     if (url.endsWith("/cells")) return Response.json({ values: [["long"]] });
     if (!url.includes("/rows?")) return Response.json({ value: "long" });
     const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
@@ -94,6 +95,8 @@ function select(top: number, left: number, bottom = top, right = left) {
   grid.selection.move(top, left, false);
   grid.selection.move(bottom, right, true);
 }
+
+const unknownEnd = () => Object.assign(result, { total: undefined });
 
 interface Action {
   start: () => Promise<void>;
@@ -150,6 +153,16 @@ const ACTIONS = {
     nothing: "They are only not shown",
     isDone: () => grid.viewed?.value === "long",
   },
+  "Go to row": {
+    start: () => (unknownEnd(), select(ROW, B), grid.goTo(PAGE + 20)),
+    nothing: "It only does not go",
+    isDone: () => grid.selection.cursor.row === PAGE + 20,
+  },
+  "Go to end": {
+    start: () => (unknownEnd(), select(ROW, B), grid.goToEnd()),
+    nothing: "It only does not go",
+    isDone: () => grid.selection.cursor.row === 2 * PAGE - 1 + table.inserts.length,
+  },
 } satisfies Record<string, Action>;
 type Name = keyof typeof ACTIONS;
 
@@ -174,59 +187,59 @@ function close() {
 /** The actions that end in the same way. */
 const COLUMNS_OF: Record<Name, number> = {
   copy: 0, paste: 1, "Set NULL": 1, "setting all cells": 1, "Fill down": 1, duplicating: 2, "Delete row": 3,
-  "opening a cell": 4, "the details": 5,
+  "opening a cell": 4, "the details": 5, "Go to row": 6, "Go to end": 6,
 };
 
-/** What happens, and how the actions end then: copying, writing, duplicating, deleting, opening a cell, the details. */
+/** What happens, and how the actions end then: copying, writing, duplicating, deleting, opening a cell, the details, jumping. */
 const CASES: [string, () => void, string[]][] = [
-  ["nothing", () => {}, [DONE, DONE, DONE, DONE, DONE, DONE]],
-  ["something else is selected", () => select(PAGE - 5, B, PAGE - 6), [DONE, DONE, DONE, DONE, QUIET, DONE]],
-  ["the same is selected again", () => (select(0, 0), select(ROW, B)), [DONE, DONE, DONE, DONE, QUIET, DONE]],
-  ["a cell is being typed in", () => (grid.editing.open = { value: null, typed: "m" }), [DONE, EDITED, EDITED, EDITED, QUIET, DONE]],
-  ["a cell of these was typed in", () => [A, B].forEach((column) => table.set(result, ROW, column, "mine")), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
-  ["a cell of these was set to NULL", () => table.write(result, ROW, [{ a: null, b: null }]), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
-  ["a new row of these was typed in", () => table.set(result, TOP, A, "mine"), [DONE, CELLS, CELLS, CELLS, DONE, DONE]],
-  ["another cell of the same row was typed in", () => table.set(result, ROW, 0, "mine"), [DONE, DONE, CELLS, CELLS, DONE, DONE]],
-  ["a cell of another row was typed in", () => table.set(result, 0, A, "mine"), [DONE, DONE, DONE, DONE, DONE, DONE]],
-  ["one of the rows was deleted", () => table.remove(result, ROW, ROW), [DONE, DONE, CELLS, DONE, QUIET, DONE]],
+  ["nothing", () => {}, [DONE, DONE, DONE, DONE, DONE, DONE, DONE]],
+  ["something else is selected", () => select(PAGE - 5, B, PAGE - 6), [DONE, DONE, DONE, DONE, QUIET, DONE, QUIET]],
+  ["the same is selected again", () => (select(0, 0), select(ROW, B)), [DONE, DONE, DONE, DONE, QUIET, DONE, QUIET]],
+  ["a cell is being typed in", () => (grid.editing.open = { value: null, typed: "m" }), [DONE, EDITED, EDITED, EDITED, QUIET, DONE, QUIET]],
+  ["a cell of these was typed in", () => [A, B].forEach((column) => table.set(result, ROW, column, "mine")), [DONE, CELLS, CELLS, CELLS, QUIET, DONE, DONE]],
+  ["a cell of these was set to NULL", () => table.write(result, ROW, [{ a: null, b: null }]), [DONE, CELLS, CELLS, CELLS, QUIET, DONE, DONE]],
+  ["a new row of these was typed in", () => table.set(result, TOP, A, "mine"), [DONE, CELLS, CELLS, CELLS, DONE, DONE, DONE]],
+  ["another cell of the same row was typed in", () => table.set(result, ROW, 0, "mine"), [DONE, DONE, CELLS, CELLS, DONE, DONE, DONE]],
+  ["a cell of another row was typed in", () => table.set(result, 0, A, "mine"), [DONE, DONE, DONE, DONE, DONE, DONE, DONE]],
+  ["one of the rows was deleted", () => table.remove(result, ROW, ROW), [DONE, DONE, CELLS, DONE, QUIET, DONE, DONE]],
   ["one of the rows was typed in and then deleted", () => {
     table.set(result, ROW, A, "mine");
     table.remove(result, ROW, ROW);
-  }, [DONE, DONE, CELLS, DONE, QUIET, DONE]],
-  ["a new row was added", () => table.add(), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
-  ["a new row was taken away", () => table.undo(result, 0, 0), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
-  ["another new row took the place of one", () => (table.undo(result, 0, 0), table.add()), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
+  }, [DONE, DONE, CELLS, DONE, QUIET, DONE, DONE]],
+  ["a new row was added", () => table.add(), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
+  ["a new row was taken away", () => table.undo(result, 0, 0), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
+  ["another new row took the place of one", () => (table.undo(result, 0, 0), table.add()), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
   // Sorting, filtering, reading again and running all show another result.
   ["another result is shown", () => {
     result.grid = undefined;
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET, QUIET]],
   ["another result of the query is shown", () => {
     result.grid = undefined;
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
     tab.results = [result, tab.shown];
-  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the tab was left", () => {
     result.grid = undefined;
     of.tab = { id: "u" } as Tab;
-  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the review was opened", () => {
     result.grid = undefined;
     table.review = ["x"];
-  }, [REVIEW, REVIEW, REVIEW, REVIEW, QUIET, QUIET]],
+  }, [REVIEW, REVIEW, REVIEW, REVIEW, QUIET, QUIET, QUIET]],
   // The same for the review, "Details" and another tab: the grid is a new one, with a cursor of its own.
   ["the rows were left, and are shown again", () => {
     result.grid = undefined;
     mount();
-  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the tab was closed", () => {
     close();
     of.tab = { id: "u" } as Tab;
-  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET]],
+  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
   ["the user logged out", () => {
     close();
     Object.assign(of, { tab: undefined });
-  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET]],
+  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
 ];
 
 for (const name of Object.keys(ACTIONS) as Name[]) {
