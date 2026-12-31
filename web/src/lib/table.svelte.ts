@@ -228,7 +228,7 @@ export class Table {
 
   /** Why nothing can be applied at the moment, if that is so. */
   get held() {
-    return leaving.why(this.connectionId);
+    return leaving.why(this.connectionId, "applied");
   }
 
   /** The staged value of a cell, now or as it was. `undefined` means that it has none. */

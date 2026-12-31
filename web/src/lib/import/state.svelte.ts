@@ -3,6 +3,7 @@ import { api, ApiFail, errorText, request, wordless, type Cell, type Connection 
 import { app, ask } from "../app.svelte";
 import { catalog, type CatalogObject } from "../catalog.svelte";
 import { tellToo } from "../farewell";
+import { leaving } from "../leaving.svelte";
 import type { Importing, Tab, View } from "../tab.svelte";
 import { tabs } from "../tabs.svelte";
 import { drafted, nameFrom, type Draft, type Kind } from "./create";
@@ -672,6 +673,11 @@ export class ImportState implements Importing {
     return this.step.name === "run";
   }
 
+  /** Why no import can begin at the moment, if that is so. */
+  get held() {
+    return leaving.why(this.tab.connectionId, "imported");
+  }
+
   async run() {
     if (this.step.name !== "review" || !this.step.id) return;
     const { step, file, object } = this;
@@ -687,6 +693,7 @@ export class ImportState implements Importing {
       // The connection may have been changed behind the question.
       if (!sure || this.step !== step) return;
     }
+    if (this.held) throw new Error(this.held);
     const calls = {
       part: async (number: number, text: string, signal: AbortSignal) => {
         const taken = await api<{ rows: number }>("PUT", `/imports/${id}/chunks/${number}`, text, { signal });

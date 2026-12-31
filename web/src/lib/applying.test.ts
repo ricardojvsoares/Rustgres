@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { app } from "./app.svelte";
 import { deleteConnection } from "./commands";
+import { ImportState } from "./import/state.svelte";
 import type { Result } from "./result.svelte";
 import { Tab } from "./tab.svelte";
 import type { Table } from "./table.svelte";
@@ -52,6 +53,7 @@ beforeEach(() => {
     // As a real one does.
     if (signal?.aborted) throw signal.reason;
     const givenUp = new Promise<never>((_, fail) => signal?.addEventListener("abort", () => (sent.push("gave up"), fail(signal.reason))));
+    givenUp.catch(() => {});
     if (answer) return Promise.race([answer(), givenUp]);
     if (path === "preview") return Response.json({ sql: ["x"], digest: "d" });
     if (path === "table") return new Response(`${JSON.stringify({ type: "tx", state: "auto" })}\n`);
@@ -456,13 +458,57 @@ test("a message about something else stays", async () => {
 
 test("a server that refuses to stop is asked five times in a second", async () => {
   vi.useFakeTimers();
-  const { tab } = await applying();
+  const { tab, answer } = await applying();
   answers.cancel = () => new Response("", { status: 502 });
-  void tabs.close(tab);
+  const closed = tabs.close(tab);
   await pass(4_000);
   expect(since(0, "POST cancel")).toBeGreaterThan(10);
   expect(since(0, "POST cancel")).toBeLessThan(25);
+  answer(saved);
+  await pass(1_000);
+  await closed;
 });
+
+/** An import that was reviewed, in a tab of its own. */
+function reviewedImport() {
+  const object = { oid: 9, kind: "table", schema: "public", name: "people" } as Table["object"];
+  tabs.list.push(new Tab({ id: "i", connectionId: "c", title: "Import", sql: "", revision: 0, view: { kind: "import", schema: "public", object } }));
+  const tab = tabs.list.at(-1)!;
+  // `open` needs what Svelte does only in a browser.
+  const screen: ImportState = Reflect.construct(ImportState, [tab, { kind: "import", schema: "public", object }]);
+  tab.importing = screen;
+  screen.setFile(new File(["id\n1\n"], "people.csv"));
+  screen.step = { name: "review", id: "i", sql: "x", affects: [] };
+  return screen;
+}
+
+for (const [how, drop] of drops) {
+  test(`no import begins while ${how} waits, and it can when that fails`, async () => {
+    // Reading a file needs the others.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await applying("a");
+    let fail!: () => void;
+    const gone = new Promise<never>((_, no) => (fail = () => no(new TypeError("failed to fetch"))));
+    logOut = () => gone;
+    answers.DELETE = () => gone;
+    const failed = expect(drop()).rejects.toThrow();
+    await pass(1_000);
+    const screen = reviewedImport();
+    const refused = await Promise.race([screen.run().catch((e: Error) => e.message), pass(100)]);
+    expect(refused).toMatch(/^Nothing can be imported now, because /);
+    await pass(4_500);
+    await expect(screen.run()).rejects.toThrow(screen.held);
+    expect([screen.step.name, since(0, "PUT 0"), since(0, "POST finish")]).toEqual(["review", 0, 0]);
+
+    fail();
+    await failed;
+    expect(screen.held).toBeUndefined();
+    answers["0"] = () => Response.json({ rows: 1 });
+    answers.finish = () => Response.json({ inserted: 1 });
+    await screen.run();
+    expect(screen.step).toMatchObject({ name: "end", end: { kind: "saved" } });
+  });
+}
 
 test("an import still works after a logout that failed", async () => {
   const importing = { busy: false, into: "t", mayLeave: async () => true, take: () => true, cancel: vi.fn(), leave: vi.fn(), stop: vi.fn(async () => {}), end: vi.fn() };

@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, PASSWORD, test, type Backend } from "./fixtures";
 import { applied, button, cell, cells, command, status, treeItem } from "./helpers";
+import { ended, give, importButton, reviewButton as reviewImport, screen as importScreen } from "./importing";
 
 // Applying ends in one of three ways: everything is saved, nothing is, or nobody knows. The page says which.
 
@@ -842,13 +843,28 @@ for (const [how, path, go] of [
     await expect(apply(page)).toHaveAttribute("aria-disabled", "true");
     await apply(page).click({ force: true });
     await expect(apply(page)).toHaveText("Apply");
+    // The logout is given up after five seconds, so there is no time for this too.
+    if (how === "deleted") {
+      await command(page, "Import a file…");
+      await give(page, "pets.csv", "id\n2\n");
+      await reviewImport(page).click();
+      await expect(importScreen(page).getByRole("status").filter({ hasText: "Nothing can be imported now, because " })).toBeVisible();
+      await expect(importButton(page)).toHaveAttribute("aria-disabled", "true");
+      await importButton(page).click({ force: true });
+      await expect(importButton(page)).toBeVisible();
+    }
 
     fail();
     await expect(alert(page)).toContainText("disk full");
+    if (how === "deleted") {
+      await importButton(page).click();
+      await expect(ended(page, "pets has the rows of the file")).toBeVisible();
+      await page.getByRole("tab", { name: "pets", exact: true }).click();
+    }
     await expect(review(page).getByRole("status")).toBeEmpty();
     await apply(page).click();
     await applied(page);
-    expect(await backend.sql("select id from pets order by id")).toEqual([["1"], ["9"]]);
+    expect(await backend.sql("select id from pets order by id")).toEqual(how === "deleted" ? [["1"], ["2"], ["9"]] : [["1"], ["9"]]);
     expect(await names(backend)).toEqual(UNCHANGED);
   });
 }
