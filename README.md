@@ -157,6 +157,10 @@ fills what is selected. Several go down from the first selected cell, and into n
 rows after **Add row** or in an empty table. If they do not all fit, nothing is
 pasted, and Rustgres says how much is left.
 
+`Ctrl+D` copies the first selected row to those below it. `Ctrl+Enter` writes what
+you typed to all selected cells. **Duplicate rows** in the menu of a cell adds new
+rows with the same values, and leaves the key to Postgres if it makes one.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.png">
   <img alt="A table with an edited cell and a deleted row, and a button to review 2 changes" src="docs/images/edit-light.png">
