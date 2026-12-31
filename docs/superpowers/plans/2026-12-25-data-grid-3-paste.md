@@ -208,7 +208,7 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 - [x] 100,000 cells take less than two seconds in the test, also on a slow computer, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
 
 - [x] `editing.test.ts`: "Delete row" and "Set NULL" while a cell is opened, and a long value that arrives after the rows have moved. This needs no browser, because `GridState` and `Table` work in Node.
-- [ ] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
+- [x] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
 
 ## Task 7: reading the text
 
@@ -217,13 +217,13 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 8: pasting
 
-- [ ] End-to-end for each line of the table "where it goes", each limit at its last allowed value and one beyond, a paste into the text field of a cell, into the filter and into a query's result. After each refusal, the staged changes are as before.
-- [ ] On 15 and 19: every type is copied and pasted into another table, applied, and the rows are equal, with NULL, empty text, long values, CR and CRLF. Commit.
-- [ ] Menu and palette, with and without HTTPS and permission. Commit.
+- [x] End-to-end for each line of the table "where it goes", each limit at its last allowed value and one beyond, a paste into the text field of a cell, into the filter and into a query's result. After each refusal, the staged changes are as before.
+- [x] On 15 and 19: every type is copied and pasted into another table, applied, and the rows are equal, with NULL, empty text, long values, CR and CRLF. Commit.
+- [x] Menu and palette, with and without HTTPS and permission. Commit.
 
 ## Task 9: finish
 
-- [ ] Break each check on purpose and see a test fail.
+- [x] Break each check on purpose and see a test fail.
 - [ ] The list for trying by hand: Excel, LibreOffice and Google Sheets in both directions, with a cell that has a quote, a line break or nothing. `Ctrl+V` and "Paste" in Firefox and Safari. 10,000 rows over a slow connection, with "Stop".
 - [ ] Settings lists `Ctrl+V`. `ARCHITECTURE.md`, `README.md` where it lists what the grid can do, row 1.2 of the roadmap. All checks, new tests ten times, the first page load.
 
