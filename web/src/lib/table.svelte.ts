@@ -250,9 +250,9 @@ export class Table {
   /** What was written later than each action was asked for that still waits, in the order asked for. */
   private readonly waiting = new Set<Later>();
 
-  /** Notes from now on what is written, for an action that has to wait. */
-  noteLater(): Later {
-    const later: Later = new Later(() => this.waiting.delete(later));
+  /** Notes from now on what is written, for an action that has to wait. `reads` when it writes nothing itself. */
+  noteLater(reads = false): Later {
+    const later: Later = new Later(reads, () => this.waiting.delete(later));
     this.waiting.add(later);
     return later;
   }
@@ -267,10 +267,11 @@ export class Table {
   private stage(patch: Patch, touched: Touched, by?: Later) {
     const before = this.changes;
     this.changes = replace(before, patch);
+    let isAfter = false;
     for (const later of this.waiting) {
-      // Those that were asked for after it may write over it.
-      if (later === by) break;
-      later.note(touched);
+      isAfter ||= later === by;
+      // Those that were asked for after it may write over it. But what one of them has read is old now.
+      if (!isAfter || later.reads) later.note(touched);
     }
     const id = this.failed?.id;
     if (id === undefined) return;

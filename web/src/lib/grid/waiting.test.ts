@@ -358,6 +358,26 @@ test("new rows of a paste are not mistaken for the stored ones that were there",
   expect(table.value(result, TOP + 2, A)).toBe("mine");
 });
 
+test.each([
+  ["paste", () => grid.paste("x"), "x"],
+  ["Set NULL", () => grid.editing.setNull(), null],
+] as const)("a cell does not open with the value from before a %s that was asked for first", async (_, act, value) => {
+  select(BOTTOM, B, ROW);
+  const rows = act();
+  await soon();
+  const arrived = arrive;
+  // The value comes only after the rows.
+  hold();
+  const opening = grid.editing.edit();
+  await soon();
+  arrived();
+  await rows;
+  expect(table.value(result, ROW, B)).toBe(value);
+  arrive();
+  await opening;
+  expect(grid.editing.open).toBeNull();
+});
+
 test("of two values that are looked at, the later one stays", async () => {
   select(ROW, B);
   const first = grid.viewValue();

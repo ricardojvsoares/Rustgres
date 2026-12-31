@@ -62,8 +62,8 @@ export type Touched = ReadonlyMap<string, readonly string[] | "all">;
 export class Later {
   private readonly cells = new Map<string, Set<string> | "all">();
 
-  /** `end` has to be called when the action is over. */
-  constructor(readonly end: () => void) {}
+  /** `reads` when the action writes nothing itself. `end` has to be called when it is over. */
+  constructor(readonly reads: boolean, readonly end: () => void) {}
 
   note(touched: Touched) {
     for (const [id, columns] of touched) {

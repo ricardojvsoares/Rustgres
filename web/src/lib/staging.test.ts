@@ -86,7 +86,7 @@ test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are staged at on
 });
 
 test("what was written later adds up, and a whole row stays one", () => {
-  const later = new Later(() => {});
+  const later = new Later(false, () => {});
   later.note(new Map([["1", ["a"]]]));
   later.note(new Map<string, string[] | "all">([["1", ["b"]], ["2", "all"]]));
   later.note(new Map([["2", ["a"]]]));

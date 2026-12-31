@@ -40,7 +40,7 @@ export class Editing {
     const table = this.of.table!;
     const { moves } = this.selection;
     const isSame = this.cells.watch();
-    const later = table.noteLater();
+    const later = table.noteLater(true);
     const full = await this.cells.open(row, column).finally(later.end);
     // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
     if (!full || !isSame() || this.selection.moves !== moves || this.open) return;
