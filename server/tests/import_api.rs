@@ -62,7 +62,9 @@ async fn finish_and_delete(
         end = &mut finished => panic!("it ended before {step}: {}", end.json()),
         () = until(client, &started) => {}
     }
-    tokio::join!(finished, app.delete(connection))
+    let both = async { tokio::join!(finished, app.delete(connection)) };
+    let ended = tokio::time::timeout(Duration::from_secs(30), both).await;
+    ended.expect("the import goes on without its connection")
 }
 
 async fn count(db: &TestDb) -> i64 {
