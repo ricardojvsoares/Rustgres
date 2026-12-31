@@ -352,13 +352,15 @@ async fn idle_cursor_closes() {
 async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
-        let r = registry(60_000, 1000);
+        // Much longer than the time between two pings, which a busy computer can stretch.
+        let r = registry(60_000, 3000);
         let idle = r.get_or_open("idle", "shop", &db.config).await.unwrap();
         let kept = r.get_or_open("kept", "shop", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
-        for _ in 0..10 {
+        // Without the pings, the second session would have ended by then too.
+        for _ in 0..25 {
             sleep(Duration::from_millis(200)).await;
             r.ping(&["kept".into(), "unknown".into()]);
         }
