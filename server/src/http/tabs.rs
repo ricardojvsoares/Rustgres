@@ -11,7 +11,7 @@ use crate::{
         edit::{self, ApplyFail, Change, Sort},
         event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Styles, Tx},
         export::{Choices, Encoder, Format, Target},
-        exports::{Download, Exported, NotBegun, Order, ended},
+        exports::{Download, Exported, NotBegun, Order, Part, ended},
         refine::Refinement,
         registry::Turn,
         session::{Options, RowCells, Session, expired},
@@ -431,8 +431,8 @@ pub async fn cell(
     Ok(Json(json!({ "value": value })))
 }
 
-/// What the user chose for a file. Step 2 adds the selection here. A field that is not known is
-/// refused, because without it the file could hold more than the user wants.
+/// What the user chose for a file. A field that is not known is refused, because without it the file
+/// could hold more than the user wants.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NewExport {
@@ -443,6 +443,8 @@ pub struct NewExport {
     table: Option<Target>,
     #[serde(default)]
     harmless_formulas: bool,
+    #[serde(default)]
+    part: Option<Part>,
 }
 
 /// Checks an export and keeps its result open. The file comes with the key.
@@ -452,9 +454,9 @@ pub async fn prepare_export(
     Json(body): Json<NewExport>,
 ) -> Result<Json<Value>> {
     let session = session(&app, &id)?;
-    let NewExport { format, name, table, harmless_formulas } = body;
+    let NewExport { format, name, table, harmless_formulas, part } = body;
     let choices = Choices { format, table, harmless_formulas };
-    let order = Order { result_id, name, choices };
+    let order = Order { result_id, name, choices, part };
     let key = to_the_end(async move { session.prepare_export(order).await }).await??;
     Ok(Json(json!({ "key": key })))
 }

@@ -1,6 +1,9 @@
 mod common;
 
-use common::word;
+use common::{
+    old::{VERSION_1, VERSION_2, contains},
+    word,
+};
 use rustgres::{
     pg::tunnel::host_key,
     store::{
@@ -113,13 +116,6 @@ fn some(texts: [&str; 3]) -> [Option<String>; 3] {
     texts.map(|text| (!text.is_empty()).then(|| text.into()))
 }
 
-fn contains(dir: &Path, needle: &str) -> bool {
-    std::fs::read_dir(dir).unwrap().any(|file| {
-        let bytes = std::fs::read(file.unwrap().path()).unwrap();
-        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
-    })
-}
-
 #[test]
 fn password_round_trips_and_is_not_on_disk_in_clear() {
     let secret = word();
@@ -190,7 +186,8 @@ fn wrong_key_gives_clear_error() {
     let error = password(&store, "a").unwrap_err();
     assert!(matches!(error, StoreError::WrongKey));
     let message = "The saved secrets cannot be decrypted, because the encryption key has changed. \
-                   Restore the original key, or enter them again.";
+                   Restore the original key, or enter them again. What you enter now is lost if \
+                   you restore the key later.";
     assert_eq!(error.to_string(), message);
     assert_eq!(store.list_connections().unwrap().len(), 1);
 }
@@ -541,35 +538,6 @@ fn saved_queries_round_trip_and_outlive_their_connection() {
     assert!(store.saved_queries().unwrap().is_empty());
 }
 
-/// The tables as the first release made them.
-const VERSION_1: &str = "
-CREATE TABLE connections (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
-    database TEXT NOT NULL, user TEXT NOT NULL, ssl_mode TEXT NOT NULL, ca_cert TEXT,
-    read_only INTEGER NOT NULL, color TEXT, password BLOB
-) STRICT;
-CREATE TABLE tabs (
-    id TEXT PRIMARY KEY, connection_id TEXT NOT NULL, title TEXT NOT NULL, sql TEXT NOT NULL,
-    position INTEGER NOT NULL, revision INTEGER NOT NULL
-) STRICT;
-CREATE TABLE history (
-    id INTEGER PRIMARY KEY, connection_id TEXT NOT NULL, sql TEXT NOT NULL, ms INTEGER, error TEXT,
-    at INTEGER NOT NULL DEFAULT (unixepoch())
-) STRICT;
-CREATE INDEX history_by_connection ON history (connection_id, id);
-CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-PRAGMA user_version = 1;
-INSERT INTO connections VALUES ('a', 'shop', 'db', 5432, 'shop', 'me', 'require', NULL, 0, 'red', NULL);
-INSERT INTO tabs VALUES ('t', 'a', 'query1', 'select 1', 0, 3);
-INSERT INTO settings VALUES ('theme', 'dark');
-INSERT INTO history (connection_id, sql, ms, error) VALUES
-    ('a', 'select 1', 7, NULL),
-    ('a', 'select nope', NULL, 'column does not exist'),
-    ('a', 'select pg_sleep(9)', NULL, 'Stopped before it finished.'),
-    ('a', 'create role x password ''hunter2''', 1, 'near hunter2'),
-    ('a', 'select 2', NULL, 'canceling statement due to user request');
-";
-
 #[test]
 fn data_from_the_first_release_is_upgraded() {
     let dir = tempfile::tempdir().unwrap();
@@ -597,27 +565,6 @@ fn data_from_the_first_release_is_upgraded() {
     }
 }
 
-/// What the release 0.2.0 made of them.
-const VERSION_2: &str = "
-ALTER TABLE connections ADD COLUMN default_schema TEXT;
-ALTER TABLE history ADD COLUMN rows INTEGER;
-ALTER TABLE history ADD COLUMN rows_partial INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE history ADD COLUMN status TEXT NOT NULL DEFAULT 'ok';
-ALTER TABLE history ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE history ADD COLUMN masked INTEGER NOT NULL DEFAULT 0;
-CREATE TABLE saved_queries (
-    id INTEGER PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, sql TEXT NOT NULL,
-    favorite INTEGER NOT NULL, connection_id TEXT,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-) STRICT;
-PRAGMA user_version = 2;
-INSERT INTO saved_queries (name, folder, sql, favorite, connection_id)
-    VALUES ('Orders', 'Shop', 'select 3', 1, 'a');
-UPDATE connections SET default_schema = 'sales',
-    password = x'D175130ECC626C7D6C47357AF5DF01E20392ED0A26A10A910DA25F331F76A40A4E572E85499E0CF4F38110B8';
-";
-
 #[test]
 fn data_from_the_second_release_is_upgraded() {
     let dir = tempfile::tempdir().unwrap();
@@ -640,6 +587,37 @@ fn data_from_the_second_release_is_upgraded() {
     store.save_connection(&tunnelled("a", SshLogin::Key), &key("k", None)).unwrap();
     assert_eq!(ssh_secrets(&store, "a").unwrap(), some(["", "k", ""]));
     assert_eq!(password(&store, "a").unwrap().as_deref(), Some("kept"));
+}
+
+/// 0.2 tried to clean the file only once, and said nothing when that failed.
+#[test]
+fn what_an_upgrade_left_behind_is_removed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let leave = |text: &str| {
+        let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+        for _ in 0..200 {
+            let insert = "INSERT INTO history (connection_id, sql) VALUES ('gone', ?1)";
+            db.execute(insert, [text]).unwrap();
+        }
+        db.execute_batch("DELETE FROM history WHERE connection_id = 'gone'").unwrap();
+        drop(db);
+        assert!(contains(dir.path(), text), "the test must leave something behind");
+    };
+    let old = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+    old.execute_batch(VERSION_1).unwrap();
+    old.execute_batch(VERSION_2).unwrap();
+    drop(old);
+    leave("create role x password 'hunter3'");
+    let store = Store::open(dir.path(), KEY).unwrap();
+    assert!(!contains(dir.path(), "hunter3"));
+    assert_eq!(store.history(&search("a", "")).unwrap().len(), 5);
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some("kept"));
+    drop(store);
+
+    // Later starts have no reason to write everything anew.
+    leave("select 'deleted later'");
+    drop(Store::open(dir.path(), KEY).unwrap());
+    assert!(contains(dir.path(), "deleted later"));
 }
 
 #[test]

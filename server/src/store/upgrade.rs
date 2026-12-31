@@ -2,7 +2,7 @@
 
 use super::{Result, StoreError, history::hide};
 use crate::sql::mask_secrets;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 /// What each version changes, in order. The first one creates the tables. Released steps must stay
 /// as they are: a change to the tables is a new step at the end.
@@ -68,8 +68,39 @@ CREATE TABLE ssh_servers (
 ) STRICT;
 ";
 
+/// The setting that says that the file was written anew. The page cannot read or change it.
+const CLEANED: &str = "cleaned";
+
 pub fn run(db: &mut Connection) -> Result<()> {
-    take(STEPS, db)
+    take(STEPS, db)?;
+    if let Err(e) = clean(db) {
+        // Everything else works, so this does not stop the start.
+        eprintln!(
+            "Cannot clean the saved data, so its file may still hold passwords from the history of \
+             Rustgres 0.1. The data folder needs free space for two more copies of the file. \
+             Rustgres tries again at its next start. {e}"
+        );
+    }
+    Ok(())
+}
+
+/// Writes the file anew, once. Version 2 took the passwords out of the history, but the file still
+/// holds the old text in space that is no longer used. 0.2 tried this only once, and said nothing
+/// when it failed, so its data is cleaned too.
+fn clean(db: &Connection) -> Result<()> {
+    let ask = "SELECT 1 FROM settings WHERE name = ?1";
+    if db.query_row(ask, [CLEANED], |_| Ok(())).optional()?.is_some() {
+        return Ok(());
+    }
+    let written = db.execute_batch("VACUUM");
+    // Only this changes the file itself. After a failure it gives back the space of the log.
+    let busy: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    written?;
+    if busy {
+        return Err(StoreError::Other("Its file is in use.".into()));
+    }
+    db.execute("INSERT INTO settings (name, value) VALUES (?1, '')", [CLEANED])?;
+    Ok(())
 }
 
 /// Takes the steps that the data has not been through yet. Does all of them or, if anything fails,
@@ -90,13 +121,7 @@ fn take(steps: &[Step], db: &mut Connection) -> Result<()> {
         step(&tx)?;
     }
     tx.pragma_update(None, "user_version", latest)?;
-    tx.commit()?;
-    if version == 1 {
-        // The file still holds the old text in pages that are no longer used. The upgrade itself
-        // is complete, so a disk that is too full for this does not stop the start.
-        let _ = db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-    }
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 /// The first version stored statements as they were, with any passwords in them.
@@ -136,6 +161,23 @@ mod tests {
             assert_eq!(version(&db), steps.len() as i64);
             db.execute_batch("SELECT next FROM saved_queries").unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_cleaning_that_succeeded_is_the_last_one() {
+        let mut db = Connection::open_in_memory().unwrap();
+        take(STEPS, &mut db).unwrap();
+        let cleaned = |db: &Connection| -> bool {
+            let ask = "SELECT EXISTS (SELECT 1 FROM settings WHERE name = 'cleaned')";
+            db.query_row(ask, [], |row| row.get(0)).unwrap()
+        };
+        // Like a full disk, a transaction makes it impossible.
+        db.execute_batch("BEGIN").unwrap();
+        assert!(clean(&db).is_err());
+        db.execute_batch("COMMIT").unwrap();
+        assert!(!cleaned(&db));
+        run(&mut db).unwrap();
+        assert!(cleaned(&db));
     }
 
     #[test]

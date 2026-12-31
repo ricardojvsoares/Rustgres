@@ -1,4 +1,6 @@
+import type { Selected } from "../result.svelte";
 import type { Cells, Shown } from "./cells.svelte";
+import { range } from "./scroll";
 import type { Viewport } from "./viewport.svelte";
 
 /** The cursor, and the cells between it and the place where the selection began. */
@@ -26,6 +28,24 @@ export class Selection {
   has(row: number, column: number): boolean {
     const { top, bottom, left, right } = this.range;
     return row >= top && row <= bottom && column >= left && column <= right;
+  }
+
+  /** The selected columns, or all of them, in the order of the screen. */
+  places(whole = false): number[] {
+    const { left, right } = this.range;
+    return whole ? range(0, this.of.result.columns.length) : range(left, right + 1);
+  }
+
+  /** What is selected now, for an export. Nothing when there is no cell. */
+  selected(): Selected | undefined {
+    const { lead, total } = this.cells;
+    const { top } = this.range;
+    // New rows that were taken away again can leave it below the last row.
+    const bottom = Math.min(this.range.bottom, total - 1);
+    if (top > bottom || !this.of.result.columns.length) return undefined;
+    const first = Math.max(top, lead);
+    const rows = Math.max(0, bottom + 1 - first);
+    return { first: rows ? first - lead : 0, rows, added: bottom + 1 - top - rows, columns: this.places() };
   }
 
   move(row: number, column: number, extend: boolean) {

@@ -98,7 +98,7 @@
   <p class="muted">These statements run in one transaction. If one fails, none of them takes effect. This is {table.place}, the connection {connection}.</p>
   <p class="held" role="status">{table.held}</p>
   {#if !table.applying}
-    {#if table.failed}<Failure text={table.failed.message} error={table.failed.error?.pg} />{/if}
+    {#if table.failed}<Failure text={table.failed.message} error={table.failed.error?.pg} connectionId={table.connectionId} />{/if}
     {#if table.unsure}<Failure text={open} error={table.unsure.pg} />{/if}
   {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

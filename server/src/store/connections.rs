@@ -182,6 +182,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether a secret was encrypted with another key.
+    pub(super) fn has_unreadable_secrets(&self) -> Result<bool> {
+        let db = self.db();
+        let mut query = db.prepare(SELECT)?;
+        let stored = query.query_map([], |row| self.stored(row))?;
+        let reads =
+            [Stored::password, Stored::ssh_password, Stored::private_key, Stored::passphrase];
+        for stored in stored {
+            let stored = stored?;
+            if reads.iter().any(|read| read(&stored).is_err()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Reads the settings and the secrets together, because another change may follow at once.
     pub fn connection(&self, id: &str) -> Result<Option<Stored>> {
         self.with_connection(id, |stored| stored)

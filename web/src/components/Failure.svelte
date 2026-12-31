@@ -2,10 +2,13 @@
   import type { PgFail } from "../lib/api";
   import { report } from "../lib/app.svelte";
   import type { Tab } from "../lib/tab.svelte";
+  import EditConnection from "./EditConnection.svelte";
   import Icon from "./Icon.svelte";
 
   /** Without a tab, connecting again is not offered. */
-  let { text, error, tab }: { text: string; error?: PgFail | null; tab?: Tab } = $props();
+  let { text, error, tab, connectionId = tab?.connectionId ?? null }: {
+    text: string; error?: PgFail | null; tab?: Tab; connectionId?: string | null;
+  } = $props();
 
   const stopped = $derived(error?.kind === "cancelled");
 </script>
@@ -17,7 +20,9 @@
     {#if error?.detail}<p>{error.detail}</p>{/if}
     {#if error?.hint}<p>Hint: {error.hint}</p>{/if}
     {#if error?.sqlstate && !stopped}<p class="muted">SQLSTATE {error.sqlstate}</p>{/if}
-    {#if tab && error && ["connection", "refused", "sshKey"].includes(error.kind)}
+    {#if error?.kind === "sshKey"}
+      <EditConnection id={connectionId} />
+    {:else if tab && error && ["connection", "refused"].includes(error.kind)}
       <button onclick={() => report(tab.reconnect())}><Icon name="plug" />Reconnect</button>
     {/if}
   </section>

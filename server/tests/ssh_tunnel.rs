@@ -204,7 +204,7 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
             String::from_utf8(file).unwrap()
         };
         let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-        let order = Order { result_id: result, name: "t".into(), choices };
+        let order = Order { result_id: result, name: "t".into(), choices, part: None };
         let key = session.prepare_export(order).await.unwrap();
         let download = session.begin_export(&key).unwrap();
         let (file, ()) = tokio::join!(read, session.export(download, out));

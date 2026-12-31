@@ -263,6 +263,34 @@ async fn every_type_is_read_back() {
 }
 
 #[tokio::test]
+async fn a_script_of_some_columns_leaves_the_others_to_the_table() {
+    both(|db| async move {
+        let client = db.client().await;
+        let create = "create table source(id int primary key, note text, state text default 'new',
+                          twice int generated always as (id * 2) stored);
+                      insert into source select g, 'it''s ' || g, 'old' from generate_series(1, 700) g;
+                      create table target(like source including all);
+                      create view expected as select id, note, 'new' as state, twice from source
+                          where id between 551 and 650";
+        client.batch_execute(create).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let read = open_table(&app, &id, "public", "source").await;
+        let table = json!({ "schema": "public", "name": "target" });
+        // The row with the version is the last column, and the generated one is named but not written.
+        let part = json!({ "first": 550, "rows": 100, "columns": [3, 1, 0] });
+        for format in ["insert", "copy"] {
+            let choices = json!({ "format": format, "table": table, "part": part });
+            let script = export(&app, "table", &read, choices).await;
+            let how = "-v ON_ERROR_STOP=1 -f {}";
+            assert_eq!(psql(&db, &script, how).await, (0, String::new()), "{format}");
+            same(&client, "expected", "target", format).await;
+            client.batch_execute("truncate target").await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn dates_and_intervals_are_read_back_whatever_the_styles() {
     both(|db| async move {
         let client = db.client().await;
