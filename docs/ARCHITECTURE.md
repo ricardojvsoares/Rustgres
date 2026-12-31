@@ -47,6 +47,19 @@ A request takes its turn from the registry before it reads the settings, so that
 an earlier one cannot end the session of a later one. A session that has ended
 knows why, and refuses whatever has not begun on it.
 
+**Stopping.** Postgres stops whatever runs when it gets a request to stop. It
+closes the connection of the request when it has passed it on, and until then
+nothing else of that tab goes to Postgres: `Requests` in `pg/requests.rs` counts
+the requests, and `Session::client` waits for them. If Postgres does not close it
+within 10 seconds, the session is in doubt, and `Session::ready` decides about
+the next statement. With an open transaction it is refused until Postgres has
+answered or the user rolls back, but after two minutes nobody waits for that
+answer any more. Without a transaction the tab gets a new connection. In the
+page, a stop is only for what goes on when the user asks for it: `Tab.settled`
+holds back what begins later until the server has answered. What is stopped while
+it waits there ends at once and is never sent. When a stop comes after a commit,
+the message says that the changes were saved.
+
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
 sessions, imports and catalog of a saved connection share one SSH connection.
@@ -57,6 +70,9 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - `Tunnels` finds the tunnel of a saved connection by its id. `resolve` in
   `http/connections.rs` asks it while the stored connection is locked. So when a
   connection is deleted, no request can open a tunnel for it that nobody ends.
+- A deleted connection gives its tunnels to nobody new. They end when everything
+  that ran through them has been stopped, or after 10 seconds, because the requests
+  to stop go through them too. The answer to the user does not wait for that.
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.
@@ -67,6 +83,8 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - The same address can be another machine behind another server. So secrets and
   confirmed keys count only while the whole way to their server is the same:
   `is_same_login` and `is_same_place` in `store/connections.rs`.
+  For the same reason, `ConnConfig::target` holds the whole way. Changes that were
+  reviewed are not applied when another jump host leads elsewhere.
 - The fields for the SSH servers are downloaded when they are wanted. The rules
   behind them are in `lib/ssh.ts`. A key that was confirmed in the form is kept
   with the way to the server that showed it, and sent only for that.
@@ -86,9 +104,13 @@ copies them.
 that starts a transaction of its own must always end it, also when the browser
 is gone.
 
-**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, the user
-reviews it, and the same SQL comes back. If it differs, nothing runs. All of it
-is one transaction, and each statement must affect exactly one row.
+**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, and the user
+reviews it. To apply it, the browser sends the changes again with a digest of
+that SQL and of where it goes. If the server now writes other statements, or the
+connection leads to another database, nothing runs. All of it is one transaction,
+and each statement must affect exactly one row. It can be stopped until Postgres
+has saved. When the connection is lost during `COMMIT`, nobody knows the end. The
+page says so until the rows are read again.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and
@@ -199,6 +221,12 @@ so an import goes on while another tab is shown. The rest of the page knows only
 the interface `Importing`, and downloads the screen when it is opened.
 `lib/files.ts` decides what happens to a file that is dropped on the page.
 
+**Leaving.** Logging out, deleting a connection and closing a tab first stop what is
+being applied or imported, and wait up to five seconds for it. `lib/farewell.ts` then
+says how the changes ended, because no review is left that could. While a logout or a
+deletion goes on, `lib/leaving.svelte.ts` lets nothing new begin on those connections.
+Anything else that writes and can outlast its tab has to ask it too.
+
 **A new kind of tab** needs an entry in the `View` type in `lib/tab.svelte.ts` and
 in `openView` in `lib/tabs.svelte.ts`, a lazy import in `VIEWS` in
 `Workspace.svelte`, an icon in `TabBar.svelte`, and a command. It is then
@@ -228,7 +256,11 @@ downloaded only when it is opened.
   type around it. Never put what `expose` returns, or a part of an address that
   could not be read, into a message.
 - Stop a statement with the `Canceller`, never with the cancel token of the
-  library. That one can only connect directly, and not through an SSH tunnel.
+  library. That one can only connect directly, and does not tell when Postgres
+  has got the request.
+- In a `Session`, send everything through `client()`, and wait for `ready()`
+  before work that the user asks for. What must not be stopped goes through
+  `clean_up`.
 - Never put what an SSH server says into a message: a banner, the title of a
   question, or the reason why it closed a connection or refused a channel. And
   do not give up a request for a channel without somebody who closes it when it

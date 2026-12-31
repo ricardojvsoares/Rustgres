@@ -23,6 +23,8 @@ export interface GridTools {
   deleteRows: () => void;
   setNull: () => void;
   undo: () => void;
+  /** Whether a cell is being edited. Its text is not staged yet. */
+  isEditing: () => boolean;
   copy: () => void;
   view: () => void;
   sort: (descending: boolean) => void;
@@ -95,7 +97,7 @@ export class Result {
     readonly sql: string,
     tab: Tab,
   ) {
-    this.pages = new PageCache((offset) => tab.waitFor(this.load(tab, offset)));
+    this.pages = new PageCache((offset) => tab.waitFor(() => this.load(tab, offset)));
     this.pages.onChange = () => this.version++;
     this.pages.onError = (e) => {
       if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
@@ -165,8 +167,9 @@ export class Result {
       if (Array.isArray(event)) rows.push(event);
       else if (event.type === "tx") tab.tx = event.state;
       else if (event.type === "failed") {
-        this.expired = true;
         const { kind, message } = event.error;
+        // A page is rejected only for the moment, and the result stays open.
+        this.expired ||= kind !== "rejected";
         throw new ApiFail(422, kind === "expired" ? "expired" : "postgres", message, event.error);
       }
     }
@@ -180,10 +183,10 @@ export class Result {
     if (!this.canPage) return;
     try {
       const path = `/tabs/${tab.id}/results/${this.resultId}/count`;
-      const { count } = await tab.waitFor(api<{ count: number }>("GET", path));
+      const { count } = await tab.waitFor(() => api<{ count: number }>("GET", path));
       this.total = this.known = count;
     } catch (e) {
-      if (e instanceof ApiFail && e.pg) this.expired = true;
+      if (e instanceof ApiFail && e.pg && e.pg.kind !== "rejected") this.expired = true;
       throw e;
     }
   }

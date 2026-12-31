@@ -265,6 +265,32 @@ test("a new filter replaces a load that is still running", async ({ workspace: p
   await expect(cell(page, "name 1")).toHaveCount(0);
 });
 
+test("the last of two filters wins, and the rows are its own", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  const status = page.getByRole("status", { name: "Tab status" });
+  let answer = () => {};
+  const late = new Promise<void>((go) => (answer = go));
+  await page.route("**/cancel", async (route) => {
+    await late;
+    await route.continue();
+  });
+  const loaded: (string | null)[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/table")) loaded.push(request.postDataJSON().filter);
+  });
+  const filter = page.getByRole("textbox", { name: "Filter rows" });
+  for (const text of ["pg_sleep(20) is null", "id = 5", "id = 4"]) {
+    await filter.fill(text);
+    await filter.press("Enter");
+    await expect(status).toContainText(text.startsWith("id") ? "Stopping" : "Running");
+  }
+  answer();
+  await expect(cell(page, "name 4")).toBeVisible();
+  await expect(status).not.toContainText(/Running|Loading|Stopping/);
+  await expect(cell(page, "name 5")).toHaveCount(0);
+  expect(loaded).toEqual(["pg_sleep(20) is null", "id = 4"]);
+});
+
 test("read-only tables say why", async ({ workspace: page, backend }) => {
   await open(page, backend, "create table bare(id int); insert into bare values (7)", "bare");
   await expect(page.getByText("no primary key")).toBeVisible();

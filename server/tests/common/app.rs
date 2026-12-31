@@ -248,3 +248,11 @@ pub fn running(text: &str) -> String {
          AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
     )
 }
+
+/// A condition: this many tabs run one of the sleeping statements.
+pub fn sleeping(tabs: usize) -> String {
+    format!(
+        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+          AND state = 'active' AND wait_event = 'PgSleep') = {tabs}"
+    )
+}

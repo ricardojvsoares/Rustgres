@@ -1,14 +1,19 @@
 mod common;
 
-use common::{TestDb, app::App, both, collect};
-use rustgres::pg::{
-    catalog::{self, TableMeta},
-    connect::ConnConfig,
-    edit::{ApplyFail, Change, Sort, edit_sql, not_editable, select_sql},
-    event::Tx,
-    session::Session,
+use common::{TestDb, app::App, both, collect, ssh::way};
+use rustgres::{
+    pg::{
+        catalog::{self, TableMeta},
+        connect::ConnConfig,
+        edit::{ApplyFail, Change, Sort, digest, edit_sql, not_editable, select_sql},
+        event::Tx,
+        session::Session,
+        tunnel::{Login, SharedTunnel, SshServer},
+    },
+    store::SslMode,
 };
 use serde_json::{Value, json};
+use std::{collections::HashSet, sync::Arc};
 
 async fn meta(db: &TestDb, table: &str) -> TableMeta {
     let client = catalog::open(&db.config).await.unwrap();
@@ -30,6 +35,99 @@ async fn xmin(db: &TestDb, table: &str, id: i32) -> String {
 
 async fn values(db: &TestDb, sql: &str) -> Vec<String> {
     db.client().await.query(sql, &[]).await.unwrap().iter().map(|row| row.get(0)).collect()
+}
+
+#[test]
+fn a_digest_stands_for_one_list_only() {
+    let of = |list: &[&str]| digest(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(of(&["ab", "c"]), of(&["ab", "c"]));
+    let lists: [&[&str]; 7] = [
+        &["ab", "c"],
+        &["a", "bc"],
+        &["abc"],
+        &["c", "ab"],
+        &["ab", "c", ""],
+        &["", "ab", "c"],
+        &[],
+    ];
+    let digests: HashSet<_> = lists.map(of).into();
+    assert_eq!(digests.len(), lists.len());
+}
+
+#[test]
+fn a_target_is_one_database_and_holds_no_secret() {
+    let base = ConnConfig {
+        host: "db".into(),
+        port: 5432,
+        database: "shop".into(),
+        user: "ana".into(),
+        password: Some("hidden".into()),
+        ssl_mode: SslMode::Disable,
+        ca_cert: None,
+        read_only: false,
+        default_schema: None,
+        ssh: None,
+    };
+    let server = |host: &str, port, user: &str, password: &str| {
+        let login = Login::Password(password.into());
+        let (host, user) = (host.into(), user.into());
+        SshServer { host, port, user, login, approved: None, through: None }
+    };
+    let behind = |servers: Vec<SshServer>| {
+        let ssh = Some(Arc::new(SharedTunnel::new(way(servers))));
+        ConnConfig { ssh, ..base.clone() }
+    };
+    let through =
+        |host: &str, port, user: &str, password| behind(vec![server(host, port, user, password)]);
+    let gate = || server("gate", 22, "ana", "hidden");
+    let jump = |host: &str, port, user: &str| server(host, port, user, "hidden");
+    let targets = [
+        base.clone(),
+        ConnConfig { host: "db2".into(), ..base.clone() },
+        ConnConfig { port: 5433, ..base.clone() },
+        ConnConfig { database: "shop2".into(), ..base.clone() },
+        ConnConfig { user: "ben".into(), ..base.clone() },
+        through("gate", 22, "ana", "hidden"),
+        through("gate2", 22, "ana", "hidden"),
+        through("gate", 23, "ana", "hidden"),
+        through("gate", 22, "ben", "hidden"),
+        // The same address can be another server from there.
+        behind(vec![jump("jump", 22, "ana"), gate()]),
+        behind(vec![jump("jump2", 22, "ana"), gate()]),
+        behind(vec![jump("jump", 23, "ana"), gate()]),
+        behind(vec![jump("jump", 22, "ben"), gate()]),
+        behind(vec![gate(), jump("jump", 22, "ana")]),
+        behind(vec![jump("jump", 22, "ana"), jump("jump2", 23, "ben"), gate()]),
+        behind(vec![jump("jump2", 23, "ben"), jump("jump", 22, "ana"), gate()]),
+    ];
+    let digests: HashSet<_> = targets.iter().map(|config| digest(&config.target())).collect();
+    assert_eq!(digests.len(), targets.len());
+
+    assert_eq!(base.place(), "the database shop on db:5432 as the user ana");
+    assert_eq!(
+        targets[5].place(),
+        "the database shop on db:5432 as the user ana, through ana@gate"
+    );
+    assert_eq!(
+        targets[7].place(),
+        "the database shop on db:5432 as the user ana, through ana@gate:23"
+    );
+    assert_eq!(
+        targets[14].place(),
+        "the database shop on db:5432 as the user ana, through ana@jump, then ben@jump2:23, then \
+         ana@gate"
+    );
+    // Whoever reads that it is another place also reads what is different.
+    let places: HashSet<_> = targets.iter().map(ConnConfig::place).collect();
+    assert_eq!(places.len(), targets.len());
+    let colons = [through("::1", 23, "ana", "").place(), through("::1:23", 22, "ana", "").place()];
+    assert_ne!(colons[0], colons[1]);
+
+    // A new password, or another way to encrypt, leads to the same place.
+    let same = ConnConfig { password: None, ssl_mode: SslMode::Prefer, ..base.clone() };
+    assert_eq!(same.target(), base.target());
+    assert_eq!(through("gate", 22, "ana", "other").target(), targets[5].target());
+    assert!(!format!("{:?}", targets.map(|config| config.target())).contains("hidden"));
 }
 
 #[tokio::test]
@@ -132,7 +230,7 @@ async fn apply_is_atomic() {
             update("2", &x2, json!({ "n": "-1" }))
         ]);
         match s.apply(&edit_sql(&table, &changes(bad)).unwrap()).await {
-            Err(ApplyFail::Error { index: 1, error }) => {
+            Err(ApplyFail::Error { index: Some(1), error }) => {
                 assert_eq!(error.sqlstate.as_deref(), Some("23514"));
             }
             other => panic!("{other:?}"),
@@ -158,7 +256,7 @@ async fn too_long_values_are_errors() {
         let (s, table) = (db.session().await, meta(&db, "t").await);
         let long = json!([update("1", &xmin(&db, "t", 1).await, json!({ "name": "too long" }))]);
         match s.apply(&edit_sql(&table, &changes(long)).unwrap()).await {
-            Err(ApplyFail::Error { index: 0, error }) => {
+            Err(ApplyFail::Error { index: Some(0), error }) => {
                 assert_eq!(error.sqlstate.as_deref(), Some("22001"));
             }
             other => panic!("{other:?}"),
@@ -540,9 +638,14 @@ async fn tables_are_edited_over_http() {
             let change = update("3", row[3].as_str().unwrap(), json!({ "n": n }));
             json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [change] })
         };
-        let sql = app.post("/api/tabs/t/edits/preview", edits("8")).await.ok().json()["sql"].clone();
+        let reviewed = async |edits: Value| {
+            let review = app.post("/api/tabs/t/edits/preview", edits).await.ok().json();
+            review["digest"].clone()
+        };
         let mut apply = edits("9");
-        apply["sql"] = sql;
+        let refused = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
+        assert_eq!(refused.json()["error"]["code"], "sql_changed");
+        apply["digest"] = reviewed(edits("8")).await;
         let refused = app.post("/api/tabs/t/edits/apply", apply.clone()).await;
         assert_eq!((refused.status.as_u16(), &refused.json()["error"]["code"]), (409, &json!("sql_changed")));
         apply["changes"] = edits("8")["changes"].clone();
@@ -555,9 +658,8 @@ async fn tables_are_edited_over_http() {
         assert_eq!(again.json()["index"], 0);
 
         let mut bad = edits("0");
-        bad["sql"] = app.post("/api/tabs/t/edits/preview", edits("0")).await.json()["sql"].clone();
         bad["changes"][0]["xmin"] = json!(xmin(&db, "t", 3).await);
-        bad["sql"] = app.post("/api/tabs/t/edits/preview", bad.clone()).await.json()["sql"].clone();
+        bad["digest"] = reviewed(bad.clone()).await;
         let failed = app.post("/api/tabs/t/edits/apply", bad).await;
         assert_eq!((failed.status.as_u16(), &failed.json()["index"]), (422, &json!(0)));
         assert_eq!(failed.json()["error"]["pg"]["sqlstate"], "23514");

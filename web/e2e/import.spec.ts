@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
-import { button, cell, menuItem, treeItem } from "./helpers";
-import { edit, field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target } from "./importing";
+import { button, cell, command, menuItem, treeItem } from "./helpers";
+import { edit, ended, field, gate, give, importButton, openImport, openImports, reviewButton, rows, screen, target } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text not null, note text default 'none')";
 
@@ -531,4 +531,31 @@ test("a window that becomes narrow loses no file and no choice", async ({ worksp
   await files.setFiles({ name: "more.csv", mimeType: "", buffer: Buffer.from("id,name\n2,Bob\n") });
   await expect(screen(page)).toContainText("more.csv");
   await expect(rows(page)).toContainText("Bob");
+});
+
+test("an import can go on after a logout that failed", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await page.route("**/logout", (route) => route.fulfill({ status: 500, json: { error: { code: "internal", message: "disk full", pg: null } } }));
+  await give(page, "a.csv", "id,name\n1,Ann\n");
+  await expect(line(page, 1)).toContainText("Ann");
+  const refuse = async () => {
+    await command(page, "Log out");
+    await expect(page.getByRole("alert").filter({ hasText: "disk full" })).toBeVisible();
+    await button(page, "Dismiss").first().click();
+  };
+  await refuse();
+  await give(page, "a.csv", "id,name\n2,Bob\n");
+  await expect(line(page, 1)).toContainText("Bob");
+
+  // Nothing is held for a user who is about to leave, but the choices stay.
+  await reviewButton(page).click();
+  await expect(importButton(page)).toBeVisible();
+  await expect.poll(() => openImports(backend)).toBe(1);
+  await refuse();
+  await expect(screen(page)).toContainText("The import has to be reviewed again, because it was stopped to log out.");
+  await expect.poll(() => openImports(backend)).toBe(0);
+  await expect(target(page, "name")).toHaveValue("name");
+  await reviewButton(page).click();
+  await importButton(page).click();
+  await expect(ended(page, "public.people has the rows of the file")).toBeVisible();
 });

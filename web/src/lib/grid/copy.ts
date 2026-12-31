@@ -32,7 +32,7 @@ export async function copy(grid: GridState, how: How = {}) {
   const text = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  if (!(await copyLater(grid.of.tab.waitFor(text, (why) => stop.abort(why))))) return;
+  if (!(await copyLater(grid.of.tab.waitFor(() => text, (why) => stop.abort(why))))) return;
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
 }
 
@@ -128,6 +128,7 @@ async function inFull(
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
     if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
+    await tab.settled();
     if (!result.canOpenCells) {
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }

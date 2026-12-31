@@ -78,7 +78,7 @@ test("a running export shows and can be cancelled", async ({ workspace: page }) 
   await expect(status(page)).toContainText("Exporting");
   await page.waitForTimeout(300);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });
 
@@ -257,7 +257,7 @@ test("Stop while the server checks an export saves nothing, however late the ans
   await waiting;
   await expect(status(page)).toContainText("Exporting");
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   arrive();
   await page.waitForTimeout(300);
   expect(files).toEqual([]);
@@ -580,7 +580,7 @@ test("Stop works at once while three tabs export", async ({ workspace: page }) =
   // Not before Postgres works on it.
   await page.waitForTimeout(500);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting", { timeout: 3_000 });
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/, { timeout: 3_000 });
   await expect(page.getByRole("alert")).toContainText("query3.csv is incomplete");
 });
 

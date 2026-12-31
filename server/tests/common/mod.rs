@@ -59,6 +59,19 @@ impl TestDb {
         copy
     }
 
+    /// A second database that is an exact copy. Ends all connections to this one. End with [`TestDb::drop`].
+    pub async fn duplicate(&self) -> TestDb {
+        let mut copy = self.clone();
+        copy.config.database += "_copy";
+        let (from, to) = (&self.config.database, &copy.config.database);
+        let client = client(&server(self.version)).await;
+        let end =
+            "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE datname = $1";
+        client.query(end, &[from]).await.unwrap();
+        client.batch_execute(&format!("CREATE DATABASE {to} TEMPLATE {from}")).await.unwrap();
+        copy
+    }
+
     pub async fn drop(self) {
         let drop = format!("DROP DATABASE {} WITH (FORCE)", self.config.database);
         client(&server(self.version)).await.batch_execute(&drop).await.unwrap();

@@ -4,6 +4,7 @@
   import { report } from "../lib/app.svelte";
   import { catalog } from "../lib/catalog.svelte";
   import { doubleClicks } from "../lib/clicks";
+  import { resting } from "../lib/focus.svelte";
   import { ENCODINGS, type Encoding, type FileType } from "../lib/import/decode";
   import { ImportState, problemsOf } from "../lib/import/state.svelte";
   import type { End, Now } from "../lib/import/transfer";
@@ -152,10 +153,11 @@
         class="primary"
         data-first={step.sql ? "" : undefined}
         disabled={!step.sql}
-        onclick={(event) => clicks.isSecond(event) || report(screen.run())}
+        {...resting(!!screen.held, (event) => clicks.isSecond(event) || report(screen.run()))}
       >Import</button>
     </header>
     <div class="scroll">
+      <p class="held" role="status">{screen.held}</p>
       <p>
         {screen.file!.name}, {fileSize(screen.file!.size)}, goes into {into}.
         {#if screen.existing === "replace"}<strong class="warning">Every row that is there now is deleted first. {screen.sideEffects}</strong>{/if}
@@ -471,6 +473,7 @@
   h2:focus { outline: none; }
   .scroll { flex: 1; min-width: 0; min-height: 0; padding: 16px 20px; overflow: auto; }
   .scroll > :global(* + *) { margin-top: 12px; }
+  .scroll > .held:empty + p { margin-top: 0; }
   .page { display: flex; flex-direction: column; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr)); gap: 12px; }
   fieldset { min-width: 0; margin: 0; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }

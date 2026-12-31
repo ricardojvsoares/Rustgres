@@ -73,7 +73,7 @@ afterEach(() => {
 });
 
 function open(rows: Cell[][] = [["1"], ["2"]], end: End = "more", held = true) {
-  const tab = { id: "t", title: "query1", running: false, exporting: false } as Tab;
+  const tab = { id: "t", title: "query1", running: false, exporting: false, settled: async () => {} } as unknown as Tab;
   const result = new Result("select 1", tab);
   Object.assign(result, { resultId: 7, columns: [{ name: "a", typeName: "int4" }] });
   result.finish(rows, end, rows.length, 1, held);
@@ -206,6 +206,7 @@ test("Stop while the server checks saves nothing, also when the answer was on it
   answers[PREPARE] = [() => new Promise((done) => (arrive = () => done(say({ key: "e1" })())))];
   const done = exportResult(tab, "csv");
   expect(tab.exporting).toBe(true);
+  await vi.advanceTimersByTimeAsync(0);
   tab.stopExport!();
   arrive(0);
   await done;

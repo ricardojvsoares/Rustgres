@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { app, report } from "../lib/app.svelte";
-  import { keepFocus } from "../lib/focus.svelte";
+  import { keepFocus, resting } from "../lib/focus.svelte";
   import type { Table } from "../lib/table.svelte";
   import type { Tab } from "../lib/tab.svelte";
   import Details from "./Details.svelte";
@@ -24,7 +24,15 @@
   let box: HTMLDivElement;
   keepFocus(() => box, () => tab);
 
+  $effect(() => {
+    const of = table;
+    of.isTyping = () => box.contains(document.activeElement) && document.activeElement!.matches("input");
+    return () => (of.isTyping = () => false);
+  });
+
   const tool = $derived(tab.shown?.grid);
+  /** While the rows are read again, and after that has failed, there is nothing that could be changed. */
+  const none = $derived(!tool || table.isEmpty);
 
   /** Where the focus was when "Edit data" began to wait. */
   let before: Element | null = null;
@@ -68,9 +76,9 @@
         />
       </form>
       {#if table.editable}
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.addRow()}><Icon name="plus" />Add row</button>
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.deleteRows()}><Icon name="trash" />Delete row</button>
-        <button class="quiet" disabled={!gridIsHere()} onclick={() => tool?.setNull()}><Icon name="ban" />Set NULL</button>
+        <button class="quiet edits" disabled={!gridIsHere()} {...resting(!tool, () => tool?.addRow())}><Icon name="plus" />Add row</button>
+        <button class="quiet edits" disabled={!gridIsHere()} {...resting(none, () => tool?.deleteRows())}><Icon name="trash" />Delete row</button>
+        <button class="quiet edits" disabled={!gridIsHere()} {...resting(none, () => tool?.setNull())}><Icon name="ban" />Set NULL</button>
         {#if table.count}
           <button onclick={() => tool?.undo()}>Undo change</button>
           <button class="primary" onclick={() => report(table.preview())}>Review {table.countText}</button>
@@ -81,9 +89,14 @@
       {#if tab.shown && !tab.failure}<ResultActions {tab} result={tab.shown} />{/if}
     {/if}
   </div>
-  {#if table.outdated && table.view === "data"}
+  <!-- The review has its own words for changes that may be saved. -->
+  {#if table.view === "data" && (table.unsure ? !table.review : table.outdated)}
     <p class="outdated" role="status">
-      {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
+      {#if table.unsure}
+        Changes to these rows may be in the table already.
+      {:else}
+        {table.outdated === "saved" ? "Rows were imported after these were read." : "An import may have changed the table after these rows were read."}
+      {/if}
       <button onclick={() => report(table.reload())}><Icon name="refresh" />Reload rows</button>
     </p>
   {/if}
@@ -94,7 +107,7 @@
     {#if table.view === "details"}
       <Details connectionId={tab.connectionId} object={table.object} />
     {:else if table.review}
-      <Review {tab} {table} />
+      <Review {table} />
     {:else if tab.failure}
       <div class="message"><Failure {tab} text={tab.failure.text} error={tab.failure.error} /></div>
     {:else if tab.shown}
@@ -120,6 +133,9 @@
   form { flex: 1; min-width: 160px; }
   .bar > button { flex: none; padding: 0 10px; }
   .bar > button :global(svg) { width: 14px; }
+  /* Reading the rows again is mostly too short to show that these cannot be used. */
+  .edits:global([aria-disabled="true"]) { animation: late 0.3s step-end; }
+  @keyframes late { from { opacity: 1; } }
   input { font: 12px var(--mono) !important; }
   .rows { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100%; min-width: 0; }
   .reason { font-size: 12px; }

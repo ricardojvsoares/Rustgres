@@ -386,6 +386,39 @@ test("an import leads to the form, too, when the key has changed", async ({ page
   await expect(sshHost(page)).toHaveValue(HOST);
 });
 
+test("a review leads to the form, too, and can be applied once the new key is confirmed", async ({ page, backend }) => {
+  const [key, hostA, hostB] = await made(backend, KEY, HOST_A, HOST_B);
+  await backend.sql("create table people(id int primary key, name text); insert into people values (1, 'Ana')");
+  const id = await connectThrough(backend, { privateKey: key, approvedKey: hostA });
+  await login(page);
+  await treeItem(page, "people").click();
+  await cell(page, "Ana").dblclick();
+  await page.getByRole("textbox", { name: "Edit value" }).fill("Eva");
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: /^Review/ }).click();
+  const review = page.getByRole("region", { name: "Review" });
+  await expect(review).toContainText(`through ${USER}@${HOST}`);
+
+  const form = (await (await backend.api.get("/api/connections")).json())[0];
+  const ssh = { host: HOST, port: 22, user: USER, login: "key", approvedKey: hostB };
+  expect((await backend.api.put(`/api/connections/${id}`, { data: { ...form, password: null, ssh } })).ok()).toBe(true);
+  await button(page, "Apply").click();
+  const alert = review.getByRole("alert");
+  await expect(alert).toContainText(`The key of ${HOST}:22 has changed. No login was sent.`);
+  await expect(alert.getByRole("button")).toHaveText(["Edit connection"]);
+  await alert.getByRole("button").click();
+  await button(page, "Test").click();
+  await accept(page, "Use the new key");
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  await save(page).click();
+
+  // The changes are still there, and so is their review.
+  await expect(review).toContainText("Eva");
+  await button(page, "Apply").click();
+  await expect(cell(page, "Eva")).toBeVisible();
+  expect(await backend.sql("select name from people")).toEqual([["Eva"]]);
+});
+
 test("everything fits into a small window", async ({ page, backend }) => {
   const [key, hostB] = await made(backend, KEY, HOST_B);
   await connectThrough(backend, { privateKey: key, approvedKey: hostB });

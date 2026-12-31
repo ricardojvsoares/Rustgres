@@ -1,7 +1,9 @@
-import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
-import { ask } from "./app.svelte";
+import { api, ApiFail, errorText, isOpen, request, wordless, type Cell, type PgFail, type TableMeta } from "./api";
+import { nextAct } from "./acts";
+import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
+import { leaving } from "./leaving.svelte";
 import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
@@ -17,7 +19,17 @@ interface Changes {
   readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
 }
 
+/** Which rows are shown, and in which order. */
+type View = Partial<Pick<Table, "filter" | "sort">>;
+
 export type RowState = "added" | "changed" | "removed" | undefined;
+
+/** What the user is asked about before the rows are read again. */
+const AGAIN = "Loading the rows again";
+
+const MEGABYTE = 1024 * 1024;
+/** The most that a request may hold, as UTF-8. */
+const MOST_BYTES = 16 * MEGABYTE;
 
 /** Kinds of objects that have rows. */
 const ROWS = ["table", "foreign table", "view", "materialized view"];
@@ -37,8 +49,14 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** What the last reload asked for that still waits, with the changes of those before it. */
+  private wanted = $state.raw<View>();
   /** The column that these rows should have been sorted by, but that the table no longer has. */
   lostSort = $state<string>();
+
+  get connectionId() {
+    return this.tab().connectionId;
+  }
 
   /** New rows, shown before the others. */
   inserts = $state.raw<{ id: string; values: Values }[]>([]);
@@ -47,11 +65,31 @@ export class Table {
 
   /** The statements under review. */
   review = $state.raw<string[] | null>(null);
+  /** Stands for them when they are applied, so that they need not be sent back. */
+  private digest = "";
+  /** Where the changes under review go, such as "the database shop on db:5432 as the user ana". */
+  place = $state("");
+  /** Whether the user did something else before the review was there. Then a key is not meant for "Apply". */
+  late = false;
+  /** How many reviews were asked for. Only the last one opens. */
+  private previews = 0;
+  /** Whether the user is in a text field that the review would take away. The view of the table knows. */
+  isTyping = () => false;
   applying = $state(false);
+  /** Settles when applying has ended, whichever way. */
+  ended = Promise.resolve();
+  /** Whether the last attempt to apply was saved. */
+  saved = false;
+  /** Ends the request of an attempt. */
+  private sending = new AbortController();
+  /** Whether to say that the changes were saved, because the user wanted to stop them. */
+  private tells = false;
   /** How an import into the table ended since these rows were read. When it is unknown, nothing may have changed. */
   outdated = $state<"saved" | "unknown">();
   /** The change that stopped the last attempt to apply. */
   failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
+  /** Set when nobody knows whether changes were saved: why, the last time, and what each such attempt held since the rows were read. */
+  unsure = $state.raw<{ message: string; pg: PgFail | null; attempts: readonly Changes[] } | null>(null);
 
   constructor(
     private readonly tab: () => Tab,
@@ -63,10 +101,41 @@ export class Table {
   }
 
   get countText() {
-    return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
+    return `${this.count.toLocaleString("en")} ${this.count === 1 ? "change" : "changes"}`;
   }
 
-  async load() {
+  /** How many rows are changed in which way. */
+  get kinds() {
+    const staged = [...this.staged.values()];
+    const deleted = staged.filter(({ type }) => type === "delete").length;
+    return { deleted, changed: staged.length - deleted, new: this.inserts.length };
+  }
+
+  /** Whether there is no row, not even a new one. */
+  get isEmpty() {
+    return !this.inserts.length && !this.tab().shown?.known;
+  }
+
+  /**
+   * Whether applying again could add new rows twice. An attempt that was saved gave another version to each row
+   * that it changed or deleted. So if one of those is staged still, nothing is applied.
+   */
+  get couldRepeat() {
+    const again = (attempt: Changes) =>
+      attempt.inserts.some(({ id }) => this.inserts.some((insert) => insert.id === id))
+      && ![...attempt.staged.keys()].some((id) => this.staged.has(id));
+    return !!this.unsure?.attempts.some(again);
+  }
+
+  /** Whether nobody knows if changes were saved, or not yet. */
+  get isOpen() {
+    return this.applying || !!this.unsure;
+  }
+
+  async load(view: View = {}) {
+    // The filter and the sort on screen are always those of the rows.
+    this.tab().mustBeFree();
+    Object.assign(this, view);
     this.discard();
     this.outdated = undefined;
     this.lostSort = undefined;
@@ -88,19 +157,53 @@ export class Table {
   }
 
   /** Loads again, after asking about changes that would be lost. */
-  async reload(change: { filter?: string; sort?: Table["sort"] } = {}) {
-    if (!(await this.mayDiscard("Loading the rows again"))) return;
-    // A slow load must not keep the user from changing the filter.
-    await this.tab().cancel();
-    Object.assign(this, change);
-    await this.load();
+  async reload(view: View = {}) {
+    if (await this.mayDiscard(AGAIN)) await this.replace(view);
+  }
+
+  /** Whether a reload waits until something else has stopped. */
+  get waits() {
+    return !!this.wanted;
+  }
+
+  /** A reload that waits loads nothing any more. */
+  stopWaiting() {
+    this.wanted = undefined;
+  }
+
+  /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
+  private async replace(view: View = {}) {
+    const mine = (this.wanted = { ...this.wanted, ...view });
+    try {
+      for (;;) {
+        const { inserts, staged } = this;
+        // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
+        do await this.tab().end();
+        while (mine === this.wanted && this.tab().running);
+        if (mine !== this.wanted) return;
+        if (!this.applying && inserts === this.inserts && staged === this.staged) break;
+        // The user has agreed to lose what was there before this waited, and nothing else.
+        if (!(await this.mayDiscard(AGAIN))) return;
+      }
+    } finally {
+      if (mine === this.wanted) this.wanted = undefined;
+    }
+    await this.load(mine);
   }
 
   async mayDiscard(action: string): Promise<boolean> {
     if (!this.count) return true;
+    const changes = `${this.countText} to ${this.object.name}`;
+    if (this.applying) {
+      return ask({
+        title: `Stop applying ${this.countText}?`,
+        text: `${action} stops this and drops ${changes}, unless Postgres has saved them by then.`,
+        confirm: "Stop and discard",
+      });
+    }
     return ask({
       title: `Discard ${this.countText}?`,
-      text: `${action} drops ${this.countText} to ${this.object.name} that you have not applied.`,
+      text: `${action} drops ${changes} that ${this.unsure ? "may not be saved" : "you have not applied"}.`,
       confirm: "Discard changes",
     });
   }
@@ -110,11 +213,13 @@ export class Table {
     this.staged = new Map();
     this.review = null;
     this.failed = null;
+    this.unsure = null;
   }
 
   /** Sorts by a column: ascending, then descending, then not at all. */
   nextSort(column: string) {
-    const now = this.sort?.column === column ? this.sort : null;
+    const { sort: before } = { sort: this.sort, ...this.wanted };
+    const now = before?.column === column ? before : null;
     const sort = !now ? { column, descending: false } : now.descending ? null : { column, descending: true };
     return this.reload({ sort });
   }
@@ -153,7 +258,7 @@ export class Table {
     if (!this.staged.size) return { rows: 0, sure: true };
     const names = new Set(columns.map((column) => this.column(column)?.name));
     const [here, changed] = [new Set<number>(), new Set<number>()];
-    // A table and one that inherits from it can have rows with the same key, which are one change here.
+    // How many changes are of rows that are here, wherever these are.
     const known = new Set<string>();
     for (const row of result.here()) {
       const id = this.identity(result, row + this.inserts.length)?.id ?? "";
@@ -175,6 +280,11 @@ export class Table {
   /** What is staged now. Later changes do not get into it. */
   get changes(): Changes {
     return { inserts: this.inserts, staged: this.staged };
+  }
+
+  /** Why nothing can be applied at the moment, if that is so. */
+  get held() {
+    return leaving.why(this.connectionId, "applied");
   }
 
   /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
@@ -286,25 +396,103 @@ export class Table {
     return { connectionId: this.tab().connectionId, schema, table, changes };
   }
 
+  /** Opens the review, unless the changes are not the same any more once it is here. */
   async preview() {
-    const { sql } = await api<{ sql: string[] }>("POST", `/tabs/${this.tab().id}/edits/preview`, this.body());
+    const asked = ++this.previews;
+    const wentOn = nextAct();
+    const body = this.body();
+    const text = JSON.stringify(body);
+    // Measured here, because a server that refuses a request often breaks it off, and the browser cannot say why.
+    const { size } = new Blob([text]);
+    if (size > MOST_BYTES) {
+      const megabytes = Math.ceil((size / MEGABYTE) * 10) / 10;
+      throw new Error(
+        `These changes take ${megabytes} MB, but Rustgres accepts up to 16 MB at once. They are still here. `
+          + "Undo some of them, apply the others, and make these again afterwards.",
+      );
+    }
+    const answer = api<{ sql: string[]; digest: string; place: string }>("POST", `/tabs/${this.tab().id}/edits/preview`, body);
+    // An error of a review that nobody waits for any more does not matter either.
+    await answer.catch(() => {});
+    if (asked !== this.previews || this.tab().closed) return;
+    // The review takes the place of the grid, and would close a cell that is being edited.
+    if (JSON.stringify(this.body()) !== text || this.tab().shown?.grid?.isEditing()) {
+      if (this.count) app.notice = "The review was not opened, because more was edited meanwhile. Choose Review again when you are done.";
+      return;
+    }
+    if (wentOn.aborted && this.isTyping()) {
+      app.notice = "The review was not opened, because you are typing in a field that it would replace. Choose Review again when you are done.";
+      return;
+    }
+    const { sql, digest, place } = await answer;
+    this.late = wentOn.aborted;
     this.review = sql;
+    this.digest = digest;
+    this.place = place;
     this.failed = null;
   }
 
+  /** Applies the changes under review. Until that has ended nothing else can be staged, so nothing gets lost. */
   async apply() {
+    if (this.held) throw new Error(this.held);
+    let end = () => {};
+    this.ended = new Promise((done) => (end = done));
     this.applying = true;
+    this.saved = false;
+    this.tells = false;
+    this.sending = new AbortController();
+    const endWork = this.tab().beginWork();
+    const { changes } = this;
     const list = this.list();
     try {
-      await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), sql: this.review });
+      await this.tab().settled("cancelled", "Stopped. Nothing was applied.");
+      if (this.held) throw new Error(this.held);
+      const reply = await request("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest }, { signal: this.sending.signal });
+      // Rustgres says it with this one. Anything else is the answer of something in between.
+      if (reply.status !== 204) throw wordless(reply.status);
+      this.saved = true;
+      // They are in the table now, also when no rows are loaded after that. Applied again, new rows would be there
+      // twice. That an earlier attempt could have added them too was said before this one.
+      this.discard();
     } catch (e) {
-      const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;
-      const id = typeof index === "number" ? (list[index]?.id ?? "") : "";
-      this.failed = { id, index: Number(index), message: errorText(e), error: e instanceof ApiFail ? e : undefined };
+      const why = whyUnsure(e);
+      const error = e instanceof ApiFail ? e : undefined;
+      const message = errorText(e);
+      if (why) {
+        const attempts = [...(this.unsure?.attempts ?? []), changes];
+        this.unsure = { message: `${why}, so the changes may be in the table or not. (${message})`, pg: error?.pg ?? null, attempts };
+        this.failed = null;
+      } else {
+        const index = (error?.body as { index?: number | null } | null)?.index ?? -1;
+        this.failed = { id: list[index]?.id ?? "", index, message, error };
+      }
       return;
     } finally {
       this.applying = false;
+      endWork();
+      end();
     }
-    await this.load();
+    if (this.tells) app.notice = `The changes to ${this.object.name} were applied before they could be stopped.`;
+    if (this.tab().closed) return;
+    // A reload that waits has the last word, and what else goes on, such as an export, need not end.
+    await (this.tab().running ? this.replace() : this.load());
   }
+
+  /** Notes that applying is to end, and whether it `tells` when that was too late. The tab asks the server. */
+  stop(tells = true) {
+    this.tells = tells;
+  }
+
+  /** Waits no longer for the answer. A request that is still on its way then does not arrive as a whole. */
+  giveUp() {
+    this.sending.abort(new ApiFail(0, "offline", "Rustgres did not answer in time."));
+  }
+}
+
+/** Why nobody knows whether changes were applied, if that is so. */
+function whyUnsure(e: unknown): string | undefined {
+  if (e instanceof ApiFail && e.code === "apply_unknown") {
+    return e.pg ? "The connection was lost while Postgres was saving" : "Rustgres broke off";
+  }
+  return isOpen(e) ? "Rustgres did not say how this ended" : undefined;
 }

@@ -377,7 +377,7 @@ async fn a_deleted_connection_ends_the_whole_way() {
     let mut stream = tunnel.stream("127.0.0.1", echo().await).await.unwrap();
     assert!(servers.running.iter().all(|server| server.heard().len() == 4 && server.ended() == 0));
     // Its users still exist.
-    tunnels.end("a");
+    tunnels.retire("a").end();
     servers.until_over().await;
     assert!(stream.read_u8().await.is_err());
     assert!(tunnel.is_closed());
