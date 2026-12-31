@@ -64,8 +64,9 @@ them. An empty clipboard changes nothing: for a lone NULL there is "Set NULL".
 menu entry "Paste" needs both, and says to press `Ctrl+V` when it cannot work.
 
 Tabs separate columns, line breaks separate rows, and one line break at the end
-is ignored. A field with unbalanced quotes is taken literally. So is a text
-without any tab or line break, which is one value.
+is ignored. A text that is only a line break is one empty field, which is what a
+spreadsheet gives for an empty cell. A field with unbalanced quotes is taken
+literally. So is a text without any tab or line break, which is one value.
 
 | Case | What happens |
 |---|---|

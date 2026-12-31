@@ -174,6 +174,15 @@ test("rows that are not here are loaded first, and that can be stopped", async (
   expect(await backend.sql("select count(*), max(id) from many where name = 'x'")).toEqual([["700", "700"]]);
 });
 
+test("an empty cell of a spreadsheet empties a cell", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await select(page, [0, 1]);
+  await paste(page, "\r\n");
+  await expect(said(page)).toHaveText("1 cell pasted.");
+  await apply(page);
+  expect((await people(backend))[0]).toEqual(["1", null, "mail 1"]);
+});
+
 test("what does not fit is refused with what is left", async ({ workspace: page, backend }) => {
   await open(page, backend, MANY, "many");
   await select(page, [0, 1]);

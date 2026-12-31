@@ -56,7 +56,7 @@ Not known until tried by hand: where Firefox and Safari send the event, and whet
 - **What then has no tab and no LF is one value, taken literally,** quotes included. This also covers a single cell of Excel, which ends with CRLF.
 - **A field is quoted only if all of it is:** it starts with a quote, inner quotes are doubled, and after the closing quote comes a tab, an LF or the end. Everything else is literal up to the next tab or LF: `5"`, `"a" b`, `"never closed`.
 - **The reading takes one pass.** A quote that is never closed is looked for only once, or many of them would take quadratic time.
-- **An empty field is NULL, and `""` is an empty text.** An empty line between others is one empty field, as the design says, so it stages NULL in the first column.
+- **An empty field is NULL, and `""` is an empty text.** An empty line between others is one empty field, as the design says, so it stages NULL in the first column. A text that is only a line break is one empty field too: a spreadsheet gives that for one empty cell.
 - **An empty clipboard, or one with only a picture, changes nothing** and says so. So a copied lone NULL cannot be pasted, and the message names "Set NULL".
 - **The event is heard on the document,** and counts only while the grid itself has the focus. The text field of an open cell, the filter and dialogs keep the paste of the browser.
 - **The menu entry "Paste"** reads the clipboard at once, because browsers allow it only right after a click. Without HTTPS, without permission or in a browser that cannot do it, the message says to press `Ctrl+V`. In an empty table there is no cell menu, so `Ctrl+K` has the entry too.

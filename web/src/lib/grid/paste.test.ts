@@ -124,6 +124,16 @@ test("NULL gives a new row the default where it cannot be NULL", async () => {
   expect(staged()[1]).toEqual([["1", { id: null, a: "x" }]]);
 });
 
+test("an empty cell of a spreadsheet is NULL, also when it is alone", async () => {
+  select(0, 1, 1, 1);
+  await grid.paste("\r\n");
+  expect(staged()[1]).toEqual([["1", { a: null }], ["2", { a: null }]]);
+  table.add();
+  select(0, 0, 0, 1);
+  await grid.paste("\n");
+  expect(staged()[0]).toEqual([{ a: null }]);
+});
+
 test("the value that is there already is no change", async () => {
   table.set(result, 0, 1, "x");
   select(0, 1);

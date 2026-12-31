@@ -62,7 +62,7 @@ export const plainBreaks = (text: string) => text.replace(/\r\n?/g, "\n");
 export function fromTsv(copied: string): (string | null)[][] {
   const text = plainBreaks(copied).replace(/\n$/, "");
   // Nobody quotes a single value, so its quotes are its own.
-  if (!/[\t\n]/.test(text)) return [[text]];
+  if (!/[\t\n]/.test(text)) return [[text || null]];
   const rows: (string | null)[][] = [[]];
   for (let at = 0; ; at++) {
     const quoted = text[at] === '"' ? closing(text, at) : -1;
