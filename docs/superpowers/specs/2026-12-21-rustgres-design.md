@@ -214,12 +214,12 @@ it exports the rows shown.
   until the user opens "Review", sees the SQL, and selects "Apply".
 - The SQL shown is exactly the SQL executed, with safely escaped literals.
 - All changes apply in one transaction. Updates and deletes match the primary
-  key and the row's original `xmin`. If any statement does not affect exactly
-  one row, everything rolls back and the conflicting row is identified.
-- Tables that inherit from another one can have rows with the same key as it has.
-  Then updates and deletes also match the table that the row is in (`tableoid`)
-  and its place there (`ctid`). Partitions need neither, because a key is unique
-  across them.
+  key, the row's place (`ctid`) and its original `xmin`. If any statement does not
+  affect exactly one row, everything rolls back and the conflicting row is
+  identified.
+- The rows of a table can be in others, which are its partitions or inherit from
+  it. Then updates and deletes also match the table that the row is in
+  (`tableoid`).
 - Generated and always-identity columns are read-only. Untouched columns in a
   new row use their defaults.
 - Editing is disabled while the tab has a user-opened transaction.

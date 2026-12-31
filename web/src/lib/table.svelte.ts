@@ -191,8 +191,9 @@ export class Table {
   }
 
   /**
-   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart,
-   * because those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart:
+   * two can look the same, and those of tables that inherit from this one can have the same. So `xmin` also says
+   * where the row is.
    */
   private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
     const cells = result.row(row - this.inserts.length);

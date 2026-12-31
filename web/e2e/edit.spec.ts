@@ -46,7 +46,7 @@ test("rows are edited, added and deleted after a review", async ({ workspace: pa
 
   await button(page, "Review 4 changes").click();
   const review = page.getByRole("region", { name: "Review" });
-  await expect(review).toContainText(`UPDATE "public"."people" SET "name" = 'O''Brien' WHERE "id" = '2' AND xmin = '`);
+  await expect(review).toContainText(`UPDATE "public"."people" SET "name" = 'O''Brien' WHERE "id" = '2' AND ctid = '`);
   await expect(review).toContainText(`SET "email" = NULL WHERE "id" = '3'`);
   await expect(review).toContainText(`DELETE FROM "public"."people" WHERE "id" = '4'`);
   await expect(review).toContainText(`INSERT INTO "public"."people" ("id") VALUES ('9')`);
@@ -131,7 +131,7 @@ for (const [how, inserts] of Object.entries(WRITTEN)) {
     await change(page, "p1", "p2");
     await backend.sql("update only base set b = 'theirs' where id = 1");
     await apply(page);
-    await expect(page.getByRole("alert")).toContainText("changed or deleted after you read it");
+    await expect(page.getByRole("alert")).toContainText("changed, deleted or moved after you read it");
     await button(page, "Back to rows").click();
     await expect(page.getByRole("row", { name: /p2/ })).toHaveClass(/failed/);
     await expect(page.getByRole("row", { name: /h2/ })).not.toHaveClass(/failed/);
@@ -192,7 +192,7 @@ test("a conflict marks its row and keeps the other changes", async ({ workspace:
   await change(page, "name 2", "mine 2");
   await backend.sql("update people set email = 'theirs' where id = 2");
   await apply(page);
-  await expect(page.getByRole("alert")).toContainText("changed or deleted after you read it");
+  await expect(page.getByRole("alert")).toContainText("changed, deleted or moved after you read it");
   await button(page, "Back to rows").click();
   await expect(page.getByRole("row", { name: /mine 2/ })).toHaveClass(/failed/);
   await cell(page, "mine 2").click();
@@ -263,6 +263,23 @@ test("a new filter replaces a load that is still running", async ({ workspace: p
   await page.keyboard.press("Enter");
   await expect(cell(page, "name 5")).toBeVisible();
   await expect(cell(page, "name 1")).toHaveCount(0);
+});
+
+test("of two rows whose keys look the same, only the right one can be changed", async ({ workspace: page, backend }) => {
+  // Each connection reads this when it begins, and the one of the new tab does.
+  const [[name]] = (await read(backend, "select current_database()")) as [[string]];
+  await backend.sql(`alter database "${name}" set extra_float_digits = 0`);
+  await open(page, backend, `create table sizes(size float8 primary key, a text);
+    insert into sizes values (0.3, 'first'), (0.30000000000000004, 'second')`, "sizes");
+  expect(await page.getByRole("gridcell").allTextContents()).toEqual(["0.3", "first", "0.3", "second"]);
+  await change(page, "second", "mine");
+  expect(await page.getByRole("gridcell").allTextContents()).toEqual(["0.3", "first", "0.3", "mine"]);
+  await button(page, "Review 1 change").click();
+  await button(page, "Apply").click();
+  await expect(page.getByRole("alert")).toContainText("Nobody has changed this row");
+  expect(await read(backend, "select a from sizes order by size")).toEqual([["first"], ["second"]]);
+  await button(page, "Back to rows").click();
+  await expect(cell(page, "mine")).toBeVisible();
 });
 
 test("read-only tables say why", async ({ workspace: page, backend }) => {
