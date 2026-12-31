@@ -3,7 +3,7 @@ import { app } from "../app.svelte";
 import { shortcutText } from "../shortcut";
 import type { Line } from "../staging";
 import type { Table } from "../table.svelte";
-import type { Shown } from "./cells.svelte";
+import { moved, type Shown } from "./cells.svelte";
 import { cellsOf, MOST_PASTED, type Copied } from "./clipboard";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
@@ -31,7 +31,7 @@ interface Place {
 
 function aim({ of, cells, selection, view }: GridState) {
   return {
-    result: of.result, lead: cells.lead, isSame: cells.watch(),
+    tab: of.tab, table: of.table, lead: cells.lead, isSame: cells.watch(),
     chosen: { ...selection.range }, moves: selection.moves, focus: view.focusLater(),
   };
 }
@@ -53,18 +53,17 @@ export async function pasteClipboard(grid: GridState) {
  * Stages the cells of a text where it was asked for. All of them or nothing. It begins once `before` has ended,
  * which never fails.
  */
-export async function paste(grid: GridState, text: string, before: Promise<void>, { result, lead, isSame, chosen, moves, focus }: Aim = aim(grid)) {
+export async function paste(grid: GridState, text: string, before: Promise<void>, { tab, table, lead, isSame, chosen, moves, focus }: Aim = aim(grid)) {
   const { of, cells, selection, editing } = grid;
-  const { tab, table } = of;
+  // With the tab, everything that could be changed is gone.
+  if (tab.closed) return;
   if (!table?.editable) {
     app.notice = table?.reason ?? "These rows cannot be edited.";
     return;
   }
   const lines = read(text);
   const check = () => {
-    if (!isSame() || result.grid !== grid.tools) {
-      throw new Error("Nothing was pasted, because the rows changed meanwhile.");
-    }
+    if (!isSame()) throw moved("Nothing was pasted", table);
     // The text that is typed there is staged by its place, which must not move.
     if (editing.open) throw new Error("Nothing was pasted, because a cell is being edited.");
     // It would not show what is pasted, which would be lost when the others are applied.
@@ -139,9 +138,10 @@ async function place({ of, cells }: GridState, chosen: Aim["chosen"], lines: Cop
   fits();
   const bottom = at.top + at.height - 1;
   if (!at.added && bottom >= lead) {
+    const isSame = cells.watch();
     await cells.load(at.top, bottom, "Nothing was pasted", signal).catch((e) => {
-      // Only now the end is known.
-      fits();
+      // Only now the end is known. Other rows that are shown meanwhile say nothing about it.
+      if (isSame()) fits();
       throw e;
     });
   }

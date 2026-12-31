@@ -1,6 +1,6 @@
 import { app } from "../app.svelte";
 import { api, wordless, type Cell, type Column } from "../api";
-import type { Shown } from "./cells.svelte";
+import { moved, type Shown } from "./cells.svelte";
 import { copyLater, remember } from "./clipboard";
 import { isPlainDate } from "./dates";
 import { range } from "./scroll";
@@ -64,6 +64,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   await cells.load(top, bottom, "Nothing was copied", signal);
   // More rows can be added while long values are read.
   const { lead } = cells;
+  const isHere = cells.stay();
   // Postgres takes no value for these from an `INSERT`, or only when it insists.
   const filled = (column: number) => /generated|identity/.test(result.columns[column]!.fill ?? "");
   const places = chosen.filter((column) => as !== "insert" || !filled(column));
@@ -81,6 +82,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   });
   if (as === "insert") checkDates(columns, shown, staged);
   const rows = await inFull(of, shown, top - lead, places, tooMuch, signal);
+  if (!isHere()) throw moved("Nothing was copied", table);
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;

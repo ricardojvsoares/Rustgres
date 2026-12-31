@@ -35,15 +35,18 @@ export class Editing {
       this.open = { value: null, typed };
       return;
     }
-    const { result, table } = this.of;
-    const { lead } = this.cells;
-    const { value, incomplete } = await this.cells.full(row, column);
-    const { cursor } = this.selection;
-    // Meanwhile the cursor may be on another row, although it did not move, or on one that is to be deleted.
-    if (this.cells.lead !== lead || this.of.tab.shown !== result || table!.state(result, row) === "removed") return;
+    const { result } = this.of;
+    const table = this.of.table!;
+    const { moves } = this.selection;
+    const isSame = this.cells.watch();
+    const full = await this.cells.open(row, column);
+    // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
+    if (!full || !isSame() || this.selection.moves !== moves || this.open) return;
+    if (table.state(result, row) === "removed") return;
+    const { value, incomplete } = full;
     if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
     else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
-    else if (cursor.row === row && cursor.column === column) this.open = { value };
+    else this.open = { value };
   }
 
   /** Closes the editor. The grid gets the focus, unless something else has just got it. */
@@ -58,30 +61,41 @@ export class Editing {
     if (to !== "elsewhere") view.focus();
   }
 
-  /** Loads every selected row, or fails. Returns nothing when there is none, or too many to change. */
-  private async wholeSelection() {
+  /**
+   * Has every selected row loaded, and then lets `act` change them, or fails. Does nothing when
+   * there is no row, or too many to change.
+   */
+  private async change(act: (top: number, bottom: number) => void) {
+    const { tab } = this.of;
+    const table = this.of.table!;
     if (!this.cells.total) return;
-    const { top, bottom, left, right } = this.selection.range;
+    const { top, bottom } = this.selection.range;
     if (bottom - top >= 10_000) {
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
     }
-    await this.cells.load(top, bottom, "Nothing was changed");
-    // The text that is typed there is staged by its place, which must not move.
-    if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
-    // It would not show the change, which would be lost when the others are applied.
-    if (this.of.table!.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
-    return { top, bottom, left, right };
+    try {
+      await this.cells.load(top, bottom, "Nothing was changed");
+      // The text that is typed there is staged by its place, which must not move.
+      if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
+      // It would not show the change, which would be lost when the others are applied.
+      if (table.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
+      act(top, bottom);
+    } catch (e) {
+      // With the tab, everything that could be changed is gone.
+      if (!tab.closed) throw e;
+    }
   }
 
   async setNull() {
     const focus = this.view.focusLater();
-    const chosen = await this.wholeSelection();
-    if (!chosen) return;
-    const columns = range(chosen.left, chosen.right + 1);
-    if (!columns.every((column) => this.writable(column))) return;
-    this.of.table!.setNull(this.of.result, chosen.top, chosen.bottom, columns);
-    focus();
+    const { left, right } = this.selection.range;
+    const columns = range(left, right + 1);
+    await this.change((top, bottom) => {
+      if (!columns.every((column) => this.writable(column))) return;
+      this.of.table!.setNull(this.of.result, top, bottom, columns);
+      focus();
+    });
   }
 
   addRow() {
@@ -98,14 +112,14 @@ export class Editing {
     const { cells, selection } = this;
     const { moves } = selection;
     const focus = this.view.focusLater();
-    const chosen = await this.wholeSelection();
-    if (!chosen) return;
-    const { lead } = cells;
-    this.of.table!.remove(this.of.result, chosen.top, chosen.bottom);
-    if (selection.moves === moves) return this.stay(focus);
-    // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
-    selection.follow(chosen.top, cells.lead - lead);
-    focus();
+    await this.change((top, bottom) => {
+      const { lead } = cells;
+      this.of.table!.remove(this.of.result, top, bottom);
+      if (selection.moves === moves) return this.stay(focus);
+      // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
+      selection.follow(top, cells.lead - lead);
+      focus();
+    });
   }
 
   undo() {

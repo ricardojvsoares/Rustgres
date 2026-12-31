@@ -326,6 +326,69 @@ test("what is typed below while a paste waits goes into its own cell", async ({ 
   await expect(review(page)).toHaveText(/Review 1 change/);
 });
 
+/** Selects two new rows and the stored ones down to the 1990th, and deletes them, which has to wait for rows. */
+async function deleteMany(page: Page, backend: Backend) {
+  await open(page, backend, MANY, "many");
+  await button(page, "Add row").click();
+  await button(page, "Add row").click();
+  await toEnd(page);
+  await cell(page, "name 1990").click();
+  await page.keyboard.press("Control+Shift+Home");
+  const held = await hold(page);
+  await page.keyboard.press("Control+Delete");
+  await held.asked;
+  return held;
+}
+
+async function toEnd(page: Page) {
+  await grid(page).focus();
+  await page.keyboard.press("Control+End");
+  await expect(cell(page, "name 2000")).toBeVisible();
+}
+
+for (const [where, leave] of [
+  ["the review", async (page) => {
+    await review(page).click();
+    await button(page, "Back to rows").click();
+  }],
+  ["another tab", async (page) => {
+    await page.getByRole("tab", { name: "query1" }).click();
+    await page.getByRole("tab", { name: "many" }).click();
+  }],
+  ["the details", async (page) => {
+    await page.getByRole("tab", { name: "Details" }).click();
+    await page.getByRole("tab", { name: "Data" }).click();
+  }],
+] as [string, (page: Page) => Promise<void>][]) {
+  test(`rows are not deleted under who comes back from ${where}`, async ({ workspace: page, backend }) => {
+    const { go } = await deleteMany(page, backend);
+    await leave(page);
+    await toEnd(page);
+    await cell(page, "name 1996").click();
+    go();
+    await expect(alert(page)).toContainText("Nothing was changed, because the rows changed meanwhile.");
+    await page.keyboard.type("for 1996");
+    await page.keyboard.press("Enter");
+    await expect(review(page)).toHaveText(/Review 3 changes/);
+    await expect(page.getByRole("row").filter({ has: page.getByRole("gridcell", { name: "for 1996", exact: true }) })).toContainText("1996");
+  });
+}
+
+test("logging out while rows are on their way says nothing afterwards", async ({ workspace: page, backend }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const { go } = await deleteMany(page, backend);
+  await command(page, "Log out");
+  await button(page, "Discard changes").click();
+  await expect(page.getByLabel("Password")).toBeVisible();
+  go();
+  await page.unrouteAll({ behavior: "wait" });
+  await page.waitForTimeout(300);
+  // The login has an empty one of its own.
+  expect((await alert(page).allTextContents()).join("").trim()).toBe("");
+  expect(errors).toEqual([]);
+});
+
 test("each limit is told, and what is just allowed goes in", async ({ workspace: page, backend }) => {
   test.slow();
   const names = Array.from({ length: 11 }, (_, i) => `c${i}`);

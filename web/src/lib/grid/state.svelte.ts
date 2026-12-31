@@ -70,7 +70,8 @@ export class GridState {
     const { row, column } = this.selection.cursor;
     const info = this.of.result.columns[column];
     if (!info || !this.cells.has(row)) return;
-    this.viewed = { column: info.name, typeName: info.typeName, ...(await this.cells.full(row, column)) };
+    const full = await this.cells.open(row, column);
+    if (full) this.viewed = { column: info.name, typeName: info.typeName, ...full };
   }
 
   /** Pastes a text, after the pastes that are not over yet. So the later one wins. */
