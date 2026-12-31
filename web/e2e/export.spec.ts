@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { HELD, expect, test } from "./fixtures";
 import { button, cell, command, editor, exportPanel, expire, run, setting, status, treeItem } from "./helpers";
 
 /** What the browser saves when this is done. */
@@ -339,8 +339,9 @@ test("a result that turns out to be closed does not disturb who went on", async 
   await expect(editor(page)).toHaveText(`${MANY} -- more text`);
 });
 
-test("two tabs export at once, and both failures are told", async ({ workspace: page }) => {
-  const failing = "select g, case when g = 1600 then pg_sleep(2)::text when g = 1700 then (1 / (g - 1700))::text end from generate_series(1, 3000) g";
+test("two tabs export at once, and both failures are told", async ({ workspace: page, backend }) => {
+  const release = await backend.hold();
+  const failing = `select g, case when g = 1600 then ${HELD} when g = 1700 then (1 / (g - 1700))::text end from generate_series(1, 3000) g`;
   await run(page, failing);
   await command(page, "Export CSV");
   await expect(status(page)).toContainText("Exporting");
@@ -348,6 +349,7 @@ test("two tabs export at once, and both failures are told", async ({ workspace: 
   await run(page, failing);
   await command(page, "Export JSON");
   await expect(status(page)).toContainText("Exporting");
+  await release();
   await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
   await expect(page.getByRole("alert")).toContainText("query2.json is incomplete: division by zero");
   await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
@@ -413,7 +415,8 @@ for (const [how, sql, says, rows] of [
 }
 
 test("the rows of a table that were stopped are not on screen, and not offered as a file", async ({ workspace: page, backend }) => {
-  await backend.sql("create table slow as select g as id from generate_series(1, 1200) g; create view waits as select id, case when id > 300 and (select count(*) from slow) > 0 then pg_sleep(0.005) end::text as t from slow");
+  await backend.hold();
+  await backend.sql(`create table slow as select g as id from generate_series(1, 1200) g; create view waits as select id, case when id > 300 and (select count(*) from slow) > 0 then ${HELD} end as t from slow`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "Views").click();
   await treeItem(page, "waits").click();

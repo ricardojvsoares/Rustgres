@@ -535,12 +535,14 @@ test("a row that could not be loaded stops a change of all, and says so", async 
 test("the grid is there again after reconnecting", async ({ workspace: page, backend }) => {
   await openTable(page, backend);
   await cell(page, "name 2").click();
-  await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep(0.1) is not null");
+  await backend.sql("create table naps(seconds int); insert into naps values (30)");
+  await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep((select seconds from naps)) is not null");
   await page.keyboard.press("Enter");
   await expect(status(page)).toContainText("Running");
   await backend.sql(
     "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()",
   );
+  await backend.sql("update naps set seconds = 0");
   await button(page, "Reconnect").click();
   await expect(cell(page, "name 2")).toBeVisible();
   await expect(active(page)).toHaveText("1");
