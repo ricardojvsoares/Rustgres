@@ -220,7 +220,7 @@ export class Table {
     if (!this.staged.size) return { rows: 0, sure: true };
     const names = new Set(columns.map((column) => this.column(column)?.name));
     const [here, changed] = [new Set<number>(), new Set<number>()];
-    // A table and one that inherits from it can have rows with the same key, which are one change here.
+    // How many changes are of rows that are here, wherever these are.
     const known = new Set<string>();
     for (const row of result.here()) {
       const id = this.identity(result, row + this.inserts.length)?.id ?? "";

@@ -41,15 +41,19 @@ fn random(bytes: &mut [u8]) -> Result<(), StoreError> {
     getrandom::fill(bytes).map_err(|e| StoreError::Other(format!("No random numbers: {e}")))
 }
 
-/// Reads the key file, creating it on first use.
-pub fn load_or_create_key(path: &Path) -> Result<[u8; 32], StoreError> {
-    let io = |e: std::io::Error| StoreError::Other(format!("Cannot use {}: {e}", path.display()));
-    if path.exists() {
-        let bytes = std::fs::read(path).map_err(io)?;
-        return bytes.try_into().map_err(|_| {
-            StoreError::Other(format!("{} is not a valid key file.", path.display()))
-        });
-    }
+pub fn load_key(path: &Path) -> Result<[u8; 32], StoreError> {
+    let bytes = std::fs::read(path).map_err(|e| cannot_use(path, &e))?;
+    let invalid = |_| StoreError::Other(format!("{} is not a valid key file.", path.display()));
+    bytes.try_into().map_err(invalid)
+}
+
+fn cannot_use(path: &Path, e: &std::io::Error) -> StoreError {
+    StoreError::Other(format!("Cannot use {}: {e}", path.display()))
+}
+
+/// Makes a new key, and the file that keeps it.
+pub fn create_key(path: &Path) -> Result<[u8; 32], StoreError> {
+    let io = |e: std::io::Error| cannot_use(path, &e);
     let mut key = [0; 32];
     random(&mut key)?;
     let mut options = std::fs::OpenOptions::new();

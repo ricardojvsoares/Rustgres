@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { ApiFail, errorText } from "../lib/api";
+  import { ApiFail, errorText, keyChanged } from "../lib/api";
   import { report } from "../lib/app.svelte";
   import { catalog } from "../lib/catalog.svelte";
   import { resting } from "../lib/focus.svelte";
@@ -10,6 +10,7 @@
   import { fileSize, notWritten, summary, type Existing } from "../lib/import/words";
   import type { Tab, View } from "../lib/tab.svelte";
   import { rowCount } from "../lib/time";
+  import EditConnection from "./EditConnection.svelte";
   import Empty from "./Empty.svelte";
   import Failure from "./Failure.svelte";
   import Icon from "./Icon.svelte";
@@ -123,8 +124,10 @@
   }
 
   /** What Postgres said. The connection of an import cannot be opened again, so that is not offered. */
-  const postgres = (error: unknown) =>
-    error instanceof ApiFail && error.pg ? { ...error.pg, kind: "sql" as const } : null;
+  function postgres(error: unknown) {
+    if (!(error instanceof ApiFail) || !error.pg) return null;
+    return keyChanged(error) ? error.pg : { ...error.pg, kind: "sql" as const };
+  }
 
   /** Said aloud, a quarter at a time. */
   const said = $derived.by(() => {
@@ -327,7 +330,10 @@
           </p>
         {/if}
         {#if screen.targetProblem || screen.reason}
-          <p class="error" role="alert"><Icon name="ban" />{screen.targetProblem ?? screen.reason}</p>
+          <div class="reason" role="alert">
+            <p class="error"><Icon name="ban" />{screen.targetProblem?.message ?? screen.reason}</p>
+            {#if screen.targetProblem?.keyChanged}<EditConnection id={tab.connectionId} />{/if}
+          </div>
         {:else}
           {#if creating}
             <div id="{uid}-unchecked" class="reason" aria-live="polite">

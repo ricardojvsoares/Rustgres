@@ -5,6 +5,7 @@ import { button, cell, expire, exportPanel, menuItem, run, treeItem } from "./he
 import {
   ended, field, forget, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
+import { compared, connectThrough, fillDatabase, fillServer, made, no, privateKey, question, tunnel } from "./tunnel";
 
 // Colours are measured once nothing fades in any more.
 test.use({ contextOptions: { reducedMotion: "reduce" } });
@@ -290,5 +291,42 @@ for (const theme of ["dark", "light"] as const) {
     await button(page, "Look for the table").click();
     await expect(screen(page)).toContainText("There is no table public.persons at the moment.");
     await check(page, "look for a new table");
+  });
+
+  test(`a connection through SSH has none either in the ${theme} theme`, async ({ page, backend }) => {
+    test.setTimeout(60_000);
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    const [key, hostKey] = await made(backend, "ed25519-openssh.plain", "host-b-ed25519.pub");
+    await login(page);
+    await tunnel(page).check();
+    await button(page, "Save and connect").click();
+    await expect(privateKey(page)).toHaveAccessibleDescription(/Enter the private key/);
+    await check(page, "SSH server with errors");
+    await fillDatabase(page, backend);
+    await fillServer(page);
+    await privateKey(page).fill(key!);
+    await button(page, "Test").click();
+    await expect(question(page)).toBeVisible();
+    await check(page, "question about a key");
+    await compared(page).check();
+    await check(page, "question about a key that was compared");
+    await no(page).click();
+    await page.getByRole("radio", { name: "Password" }).check();
+    await check(page, "SSH server with a password");
+
+    // The server has another key than this one.
+    await connectThrough(backend, { privateKey: key, approvedKey: hostKey });
+    await page.reload();
+    await page.getByRole("textbox", { name: "SQL" }).fill("select 1");
+    await page.keyboard.press("Control+Enter");
+    await expect(page.getByRole("region", { name: "Results" }).getByRole("alert")).toContainText("has changed");
+    await expect(page.getByRole("complementary").getByRole("alert")).toContainText("has changed");
+    await check(page, "changed key in the workspace");
+    await page.getByRole("region", { name: "Results" }).getByRole("button", { name: "Edit connection" }).click();
+    await expect(page.getByText("Confirmed key of the server")).toBeVisible();
+    await check(page, "saved SSH server");
+    await button(page, "Test").click();
+    await expect(question(page)).toContainText("Shown now");
+    await check(page, "question about a changed key");
   });
 }

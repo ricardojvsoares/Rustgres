@@ -60,7 +60,12 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.
-- The form has no fields for an SSH server yet.
+- The fields for an SSH server are downloaded when they are wanted. The rules
+  behind them are in `lib/ssh.ts`. A key that was confirmed in the form is kept
+  with the host and port that showed it, and sent only for those.
+- `KeyDialog.svelte` asks about a key. It stands outside of the form on the page, where
+  Enter would save the connection. A key can be accepted only by a box and a button,
+  because the question can come while somebody types.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -252,7 +257,7 @@ downloaded only when it is opened.
 | `server/src`, unit tests | SQL scanning, encoding | Nothing |
 | `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist`. The tests of TLS and SSH also need `ssh`, `pg15tls` and `pg19tls` |
 | `web/**/*.test.ts` | Arithmetic and parsing | Nothing |
-| `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
+| `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `pg19tls`, `ssh`, `app` |
 | `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |
 
 How to run them is in the [README](../README.md#development).

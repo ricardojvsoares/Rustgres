@@ -135,7 +135,7 @@ impl Form {
         let (settings, secrets) = self.apply(id, saved)?;
         if settings.ssh.as_ref().is_some_and(|ssh| ssh.approved.is_none()) {
             let message = "Test the connection first, and confirm the key of the SSH server.";
-            return Err(ApiError::invalid(message));
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "test_first", message));
         }
         Ok((settings, secrets))
     }

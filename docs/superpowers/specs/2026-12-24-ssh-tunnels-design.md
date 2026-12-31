@@ -201,7 +201,7 @@ Desktop that was busy with other work.
 | Image for amd64, compressed | 4.45 MB | 5.20 MB | 20 MB |
 | Program for arm64, compressed | 4.13 MB | 4.79 MB | |
 | Memory when idle, without a tunnel | 1.43 MB | 1.51 MB | 30 MB |
-| First page load, only expected: it changes in step 4 | 278 KB | 1 KB more | 300 KB |
+| First page load, measured on 2026-12-27 after step 4 | 278 KB | 280 KB | 300 KB |
 | Clean build for amd64 | 143 and 174 s | 249 and 178 s | |
 | Program for arm64, cross-compiled | 228 s | 310 s | |
 | Packages in `Cargo.lock` | 184 | 279 | |

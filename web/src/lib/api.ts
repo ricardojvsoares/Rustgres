@@ -63,6 +63,28 @@ export interface ConnectionFields {
 export interface Connection extends Omit<ConnectionFields, "password"> {
   id: string;
   hasPassword: boolean;
+  /** The SSH server that leads to the database. */
+  ssh: SavedSsh | null;
+}
+
+export type SshLogin = "key" | "password";
+
+/** The secrets themselves never leave the server. */
+export interface SavedSsh {
+  host: string;
+  port: number;
+  user: string;
+  login: SshLogin;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
+  hasPassword: boolean;
+  approved: ServerKey | null;
+}
+
+/** The key of an SSH server, as people compare it. */
+export interface ServerKey {
+  kind: string;
+  fingerprint: string;
 }
 
 export class ApiFail extends Error {
@@ -76,6 +98,9 @@ export class ApiFail extends Error {
     super(message);
   }
 }
+
+/** Whether an SSH server has another key than the confirmed one. Only the form of the connection can help then. */
+export const keyChanged = (e: unknown) => e instanceof ApiFail && e.pg?.kind === "sshKey";
 
 /** An answer without the words of Rustgres: it broke off, or something in between answered, such as a proxy. */
 export const wordless = (status: number) =>

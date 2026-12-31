@@ -1,5 +1,5 @@
 import { untrack } from "svelte";
-import { api, ApiFail, errorText, request, wordless, type Cell, type Connection } from "../api";
+import { api, ApiFail, errorText, keyChanged, request, wordless, type Cell, type Connection } from "../api";
 import { app, ask } from "../app.svelte";
 import { catalog, type CatalogObject } from "../catalog.svelte";
 import { tellToo } from "../farewell";
@@ -106,7 +106,7 @@ export class ImportState implements Importing {
   private targets = 0;
   /** The database that `object` is in. */
   private database: string;
-  targetProblem = $state<string>();
+  targetProblem = $state.raw<{ message: string; keyChanged: boolean }>();
   /** Why the list of tables is missing. A table that is chosen already, or a new one, does not need it. */
   tablesProblem = $state<string>();
   existing = $state<Existing>("keep");
@@ -460,7 +460,7 @@ export class ImportState implements Importing {
       if (!target.keys.length && this.matches) this.existing = "keep";
       this.refresh();
     } catch (e) {
-      if (turn === this.targets) this.targetProblem = errorText(e);
+      if (turn === this.targets) this.targetProblem = { message: errorText(e), keyChanged: keyChanged(e) };
     }
   }
 
