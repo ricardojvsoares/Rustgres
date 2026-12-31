@@ -183,6 +183,12 @@ so an import goes on while another tab is shown. The rest of the page knows only
 the interface `Importing`, and downloads the screen when it is opened.
 `lib/files.ts` decides what happens to a file that is dropped on the page.
 
+**Leaving.** Logging out, deleting a connection and closing a tab first stop what is
+being applied or imported, and wait up to five seconds for it. `lib/farewell.ts` then
+says how the changes ended, because no review is left that could. While a logout or a
+deletion goes on, `lib/leaving.svelte.ts` lets nothing new begin on those connections.
+Anything else that writes and can outlast its tab has to ask it too.
+
 **A new kind of tab** needs an entry in the `View` type in `lib/tab.svelte.ts` and
 in `openView` in `lib/tabs.svelte.ts`, a lazy import in `VIEWS` in
 `Workspace.svelte`, an icon in `TabBar.svelte`, and a command. It is then
