@@ -338,7 +338,7 @@ export class Table {
       const { [name]: _, ...set } = change.set;
       left = { ...change, set };
     }
-    this.stage({ rows: new Map([[id, left]]) }, new Map([[id, left ? [name] : "all"]]));
+    this.stage({ rows: new Map([[id, left]]) }, new Map([[id, change.type === "delete" ? "all" : left ? [name] : Object.keys(change.set)]]));
   }
 
   /** Deletes come first, so that a new row may take a deleted row's place. */

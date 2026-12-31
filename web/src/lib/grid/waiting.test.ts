@@ -372,6 +372,15 @@ test("of two values that are looked at, the later one stays", async () => {
   expect(grid.viewed?.value).toBe("b0");
 });
 
+test.each([[A, `Nothing was pasted, ${CELLS}`], [B, "done"]])("only what is taken back counts, also as the last change of a row: column %i", async (column, end) => {
+  table.set(result, ROW, column, "before");
+  const done = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.undo(result, ROW, 0);
+  arrive();
+  expect(await done).toBe(end);
+});
+
 test.each(["copy", "Set NULL", "Delete row"] as const)("rows that arrive for two actions at once do not move under %s", async (name) => {
   // This one takes a new row away as soon as they are here.
   const first = ACTIONS["Delete row"].start();
