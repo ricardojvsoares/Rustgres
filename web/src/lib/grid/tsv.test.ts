@@ -44,11 +44,17 @@ test("what is copied here is read again as it was", () => {
 });
 
 test.each<[string, string]>([
-  ["opened and never closed", '"a\t'], ["opened at each line", '"a\n'], ["pairs", '"a""\t'], ["empty texts after an open one", '""\t'],
+  ["opened and never closed", '"a\t'], ["opened at each line", `"${"a".repeat(50)}\n`], ["pairs", '"a""\t'], ["empty texts after an open one", '""\t'],
   ["only quotes", '"'], ["three at a time", '"""\t'], ["empty fields", "\t"],
 ])("4 MB are read at once: %s", (_, part) => {
   const text = `"${part.repeat(4_000_000 / part.length)}x`;
   const began = performance.now();
   fromTsv(text);
   expect(performance.now() - began).toBeLessThan(2_000);
+});
+
+test("a text with far too many rows is not read to its end", () => {
+  const why = "Paste up to 10,000 rows and 100,000 cells at a time. These are more than 100,000 rows. For more, import a file.";
+  expect(fromTsv("\n".repeat(100_000))).toHaveLength(100_000);
+  for (const text of ["\n".repeat(100_001), "\r\n".repeat(2_000_000), '""\n'.repeat(1_000_000)]) expect(() => fromTsv(text)).toThrow(why);
 });

@@ -55,6 +55,9 @@ export function toTsv(rows: (string | null)[][]): string {
 /** A copied text with the same line breaks wherever it comes from. Windows does not keep them apart on the clipboard. */
 export const plainBreaks = (text: string) => text.replace(/\r\n?/g, "\n");
 
+/** Beyond this, a text is not read to its end: millions of rows would take much memory, only to be refused. */
+const MOST_LINES = 100_000;
+
 /**
  * The cells of a tab-separated text, as `toTsv` and spreadsheets write them. An empty field is NULL, and `""` an
  * empty text. A quote that only looks like the beginning of a quoted field is part of the value.
@@ -74,7 +77,9 @@ export function fromTsv(copied: string): (string | null)[][] {
     const field = quoted < 0 ? text.slice(at, end) || null : text.slice(at + 1, quoted).replaceAll('""', '"');
     rows.at(-1)!.push(field);
     if (end >= text.length) return rows;
-    if (text[end] === "\n") rows.push([]);
+    if (text[end] === "\n" && rows.push([]) > MOST_LINES) {
+      throw new Error("Paste up to 10,000 rows and 100,000 cells at a time. These are more than 100,000 rows. For more, import a file.");
+    }
     at = end;
   }
 }

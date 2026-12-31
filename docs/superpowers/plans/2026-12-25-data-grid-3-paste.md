@@ -59,6 +59,7 @@ Not known until tried by hand: where Firefox and Safari send the event, and whet
 - **An empty field is NULL, and `""` is an empty text.** An empty line between others is one empty field, as the design says, so it stages NULL in the first column. A text that is only a line break is one empty field too: a spreadsheet gives that for one empty cell.
 - **An empty clipboard, or one with only a picture, changes nothing** and says so. So a copied lone NULL cannot be pasted, and the message names "Set NULL".
 - **The event is heard on the document,** and counts only while the grid itself has the focus. The text field of an open cell, the filter and dialogs keep the paste of the browser.
+- **A text of more than 100,000 rows** is refused without being read to its end, because reading 4 million line breaks takes 800 MB for a moment.
 - **The menu entry "Paste"** reads the clipboard at once, because browsers allow it only right after a click. Without HTTPS, without permission or in a browser that cannot do it, the message says to press `Ctrl+V`. In an empty table there is no cell menu, so `Ctrl+K` has the entry too.
 
 ### Our own copy
