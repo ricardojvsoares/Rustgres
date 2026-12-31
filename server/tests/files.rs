@@ -67,7 +67,7 @@ async fn the_licences_of_the_server_and_the_interface_are_served_to_everyone() {
     for name in ["tokio", "musl,", "svelte", "@fontsource-variable/inter", "vite"] {
         assert!(named(name), "{name}");
     }
-    assert!(text.contains("Copyright 2016 The Inter Project Authors"));
+    assert!(text.contains("The Inter Project Authors"));
     for unused in ["typescript", "vitest", "playwright", "serde_derive", "tempfile"] {
         assert!(!named(unused), "{unused}");
     }

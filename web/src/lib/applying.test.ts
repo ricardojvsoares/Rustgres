@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { app } from "./app.svelte";
 import { deleteConnection } from "./commands";
+import { ImportState } from "./import/state.svelte";
 import type { Result } from "./result.svelte";
 import { Tab } from "./tab.svelte";
 import type { Table } from "./table.svelte";
@@ -49,7 +50,10 @@ beforeEach(() => {
     const path = url.split("/").at(-1)!;
     sent.push(`${method} ${path}`);
     const answer = answers[method === "DELETE" ? "DELETE" : path];
+    // As a real one does.
+    if (signal?.aborted) throw signal.reason;
     const givenUp = new Promise<never>((_, fail) => signal?.addEventListener("abort", () => (sent.push("gave up"), fail(signal.reason))));
+    givenUp.catch(() => {});
     if (answer) return Promise.race([answer(), givenUp]);
     if (path === "preview") return Response.json({ sql: ["x"], digest: "d" });
     if (path === "table") return new Response(`${JSON.stringify({ type: "tx", state: "auto" })}\n`);
@@ -335,6 +339,11 @@ test("after a logout that failed, the review says that the end is unknown", asyn
   await pass(5_100);
   await failed;
   expect([table.unsure?.message, table.review, tab.closed, tabs.list.length]).toEqual([expect.stringContaining(MAYBE), ["x"], false, 1]);
+
+  // Giving up that request does not give up the next one.
+  answers.apply = saved;
+  await table.apply();
+  expect([table.saved, since(0, "POST apply")]).toEqual([true, 2]);
 });
 
 test("a tab that was left by logging out asks for nothing any more", async () => {
@@ -356,6 +365,42 @@ const drops: [string, () => Promise<void>][] = [
   ["deleting the connection", () => deleteConnection({ id: "c", name: "shop" } as never)],
 ];
 for (const [how, drop] of drops) {
+  test(`nothing new is applied while ${how} waits, and all works again when it fails`, async () => {
+    vi.useFakeTimers();
+    await applying("a");
+    const b = open("b");
+    let fail!: () => void;
+    const held = new Promise<never>((_, no) => (fail = () => no(new TypeError("failed to fetch"))));
+    logOut = () => held;
+    answers.DELETE = () => held;
+    const failed = expect(drop()).rejects.toThrow();
+    const attempt = async (table: Table) => {
+      const before = since(0, "POST apply");
+      table.add();
+      answers.apply = saved;
+      await table.preview();
+      const why = await table.apply().then(() => null, (e: Error) => e.message);
+      expect(table.held ?? null).toBe(why);
+      return [why, since(0, "POST apply") - before, table.count];
+    };
+    const HELD = expect.stringMatching(/^Nothing can be applied now, because /);
+    await pass(1_000);
+    expect(await attempt(b.table)).toEqual([HELD, 0, 1]);
+    // The request itself is on its way now. A tab that was opened meanwhile goes away as well.
+    await pass(4_500);
+    expect(await attempt(open("late").table)).toEqual([HELD, 0, 1]);
+    // Another connection stays, unless the user logs out.
+    const other = open("other");
+    other.tab.connectionId = "d";
+    expect(await attempt(other.table)).toEqual(how === "logging out" ? [HELD, 0, 1] : [null, 1, 0]);
+
+    fail();
+    await failed;
+    expect(b.table.held).toBeUndefined();
+    b.table.undo({} as Result, 0, 0);
+    expect(await attempt(b.table)).toEqual([null, 1, 0]);
+  });
+
   test(`all ends are told after ${how}`, async () => {
     for (const [first, second, said] of [
       [saved, lost, "The changes to a were applied before they could be stopped.\n\nNobody knows whether the changes to b were applied. Look into the table."],
@@ -413,13 +458,57 @@ test("a message about something else stays", async () => {
 
 test("a server that refuses to stop is asked five times in a second", async () => {
   vi.useFakeTimers();
-  const { tab } = await applying();
+  const { tab, answer } = await applying();
   answers.cancel = () => new Response("", { status: 502 });
-  void tabs.close(tab);
+  const closed = tabs.close(tab);
   await pass(4_000);
   expect(since(0, "POST cancel")).toBeGreaterThan(10);
   expect(since(0, "POST cancel")).toBeLessThan(25);
+  answer(saved);
+  await pass(1_000);
+  await closed;
 });
+
+/** An import that was reviewed, in a tab of its own. */
+function reviewedImport() {
+  const object = { oid: 9, kind: "table", schema: "public", name: "people" } as Table["object"];
+  tabs.list.push(new Tab({ id: "i", connectionId: "c", title: "Import", sql: "", revision: 0, view: { kind: "import", schema: "public", object } }));
+  const tab = tabs.list.at(-1)!;
+  // `open` needs what Svelte does only in a browser.
+  const screen: ImportState = Reflect.construct(ImportState, [tab, { kind: "import", schema: "public", object }]);
+  tab.importing = screen;
+  screen.setFile(new File(["id\n1\n"], "people.csv"));
+  screen.step = { name: "review", id: "i", sql: "x", affects: [] };
+  return screen;
+}
+
+for (const [how, drop] of drops) {
+  test(`no import begins while ${how} waits, and it can when that fails`, async () => {
+    // Reading a file needs the others.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await applying("a");
+    let fail!: () => void;
+    const gone = new Promise<never>((_, no) => (fail = () => no(new TypeError("failed to fetch"))));
+    logOut = () => gone;
+    answers.DELETE = () => gone;
+    const failed = expect(drop()).rejects.toThrow();
+    await pass(1_000);
+    const screen = reviewedImport();
+    const refused = await Promise.race([screen.run().catch((e: Error) => e.message), pass(100)]);
+    expect(refused).toMatch(/^Nothing can be imported now, because /);
+    await pass(4_500);
+    await expect(screen.run()).rejects.toThrow(screen.held);
+    expect([screen.step.name, since(0, "PUT 0"), since(0, "POST finish")]).toEqual(["review", 0, 0]);
+
+    fail();
+    await failed;
+    expect(screen.held).toBeUndefined();
+    answers["0"] = () => Response.json({ rows: 1 });
+    answers.finish = () => Response.json({ inserted: 1 });
+    await screen.run();
+    expect(screen.step).toMatchObject({ name: "end", end: { kind: "saved" } });
+  });
+}
 
 test("an import still works after a logout that failed", async () => {
   const importing = { busy: false, into: "t", mayLeave: async () => true, take: () => true, cancel: vi.fn(), leave: vi.fn(), stop: vi.fn(async () => {}), end: vi.fn() };
@@ -463,19 +552,78 @@ test("changes are stopped again after a logout that failed", async () => {
   expect([first.table.applying, app.notice]).toEqual([false, null]);
 });
 
-test("changes that are applied while texts are saved for a logout are told too", async () => {
+test("nothing new is applied while texts are saved for a logout", async () => {
   const { table } = open();
-  table.add();
-  await table.preview();
-  answers.apply = never;
   let release!: (answer: Response) => void;
   answers.o = () => new Promise((resolve) => (release = resolve));
   tabs.add(new Tab({ id: "o", connectionId: "c", title: "query1", sql: "select 1", revision: 0 }));
   const left = tabs.leave(logOut);
   await vi.waitFor(() => expect(sent).toContain("PUT o"));
-  answers.apply = lost;
-  void table.apply();
+  table.add();
+  await table.preview();
+  await expect(table.apply()).rejects.toThrow("because you are being logged out");
   release(Response.json({ revision: 1 }));
   await left;
+  expect([app.notice, sent.includes("POST apply")]).toEqual([null, false]);
+});
+
+test("changes that are applied behind the question are told too", async () => {
+  const { ask } = await import("./app.svelte");
+  for (const drop of [() => tabs.leave(logOut), () => deleteConnection({ id: "c", name: "shop" } as never)]) {
+    const { table } = open();
+    table.add();
+    await table.preview();
+    answers.apply = lost;
+    vi.mocked(ask).mockImplementationOnce(async () => (void table.apply(), true));
+    await drop();
+    await vi.waitFor(() => expect(app.notice).toBe(NOBODY));
+    app.notice = null;
+    tabs.list = [];
+  }
+});
+
+test("changes that are saved after a deletion that failed are told", async () => {
+  vi.useFakeTimers();
+  const { tab, table, answer } = await applying();
+  answers.DELETE = refused("internal", "disk full", 500);
+  const failed = expect(deleteConnection({ id: "c", name: "shop" } as never)).rejects.toThrow(/^disk full$/);
+  await pass(5_100);
+  await failed;
+  expect([table.applying, tab.closed, app.notice]).toEqual([true, false, null]);
+  answer(saved);
+  await pass(100);
+  expect([table.count, app.notice]).toEqual([0, SAVED]);
+});
+
+test("changes of a deletion that failed are told once when their tab is closed", async () => {
+  vi.useFakeTimers();
+  const { tab, answer } = await applying();
+  answers.DELETE = refused("internal", "disk full", 500);
+  const failed = expect(deleteConnection({ id: "c", name: "shop" } as never)).rejects.toThrow();
+  await pass(5_100);
+  await failed;
+  app.notice = "Something else.";
+  delete answers.DELETE;
+  await tabs.close(tab);
+  answer(saved);
+  await pass(100);
+  expect(app.notice).toBe(`Something else.\n\n${SAVED}`);
+});
+
+test("an attempt that is saved ends the doubt about the one before, also in a closed tab", async () => {
+  vi.useFakeTimers();
+  const { tab, table, apply } = open();
+  table.add();
+  await apply(lost);
+  let arrive!: () => void;
+  const held = new Promise<void>((done) => (arrive = done));
+  answers.apply = async () => (await held, saved());
+  void table.apply();
+  const closed = tabs.close(tab);
+  await pass(5_100);
+  await closed;
   expect(app.notice).toBe(NOBODY);
+  arrive();
+  await pass(100);
+  expect(app.notice).toBe(SAVED);
 });

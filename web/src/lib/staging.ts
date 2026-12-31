@@ -20,7 +20,7 @@ export type RowChange =
 export interface Staged {
   /** In the order shown. */
   readonly inserts: readonly Insert[];
-  /** By primary key. */
+  /** By row: see `Table.stored`. */
   readonly rows: ReadonlyMap<string, RowChange>;
 }
 

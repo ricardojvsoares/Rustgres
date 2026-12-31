@@ -6,6 +6,7 @@ import { catalog } from "./catalog.svelte";
 import { exportResult, openExportPanel } from "./export";
 import { Farewell } from "./farewell";
 import { history } from "./history.svelte";
+import { leaving } from "./leaving.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
 import { saved } from "./saved.svelte";
@@ -62,12 +63,14 @@ export async function deleteConnection(connection: Connection | undefined = curr
     confirm: "Delete connection",
   });
   if (!sure) return;
-  farewell.watch();
-  await Promise.all(theirs.map((tab) => tab.stopApplying()));
-  await api("DELETE", `/connections/${connection.id}`).catch((e) => {
-    throw farewell.with(e);
-  });
-  tabs.forget(connection.id, farewell);
+  await leaving.during(async () => {
+    farewell.watch();
+    await Promise.all(theirs.map((tab) => tab.stopApplying()));
+    await api("DELETE", `/connections/${connection.id}`).catch((e) => {
+      throw farewell.with(e);
+    });
+    tabs.forget(connection.id, farewell);
+  }, connection.id);
   await refreshConnections();
 }
 

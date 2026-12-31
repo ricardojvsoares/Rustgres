@@ -437,6 +437,40 @@ test("columns without names are matched anew in the next file", async ({ workspa
   await expect(target(page, "who")).toHaveValue("name");
 });
 
+test("columns are matched in order only once they are those of the file", async ({ workspace: page, backend }) => {
+  await start(page, backend);
+  await give(page, "a.csv", "1;Ann\n2;Bob\n");
+  await expect(line(page, 1)).toContainText("Bob");
+  const inOrder = button(page, "Match the columns in order");
+  let answer = () => {};
+  const hold = async () => {
+    const held = new Promise<void>((done) => (answer = done));
+    await page.route("**/imports/preview", async (route) => {
+      await held;
+      await route.continue();
+    });
+  };
+  // The names on screen are still the values of the first row.
+  await hold();
+  await field(page, "The first row holds the names").uncheck();
+  await expect(inOrder).toBeDisabled();
+  answer();
+  await expect(inOrder).toBeEnabled();
+  await page.unroute("**/imports/preview");
+  // And now there is still one column too few.
+  await field(page, "Delimiter").selectOption("Comma");
+  await expect(target(page, "column_1")).toBeVisible();
+  await expect(target(page, "column_2")).toHaveCount(0);
+  await expect(inOrder).toBeEnabled();
+  await hold();
+  await field(page, "Delimiter").selectOption("Semicolon");
+  await expect(inOrder).toBeDisabled();
+  answer();
+  await inOrder.click();
+  await expect(target(page, "column_1")).toHaveValue("id");
+  await expect(target(page, "column_2")).toHaveValue("name");
+});
+
 test("a first row that is too long for the preview is not called no rows", async ({ workspace: page, backend }) => {
   test.setTimeout(60_000);
   await start(page, backend);

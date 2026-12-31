@@ -7,7 +7,7 @@ use super::{
 };
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -399,7 +399,14 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     /// In key order. Empty when there is no primary key.
     pub primary_key: Vec<String>,
+    /// The table itself and all that inherit from it, by their oids, as far as the user may name them. Their
+    /// rows can have the same key. Empty when no table does, and for partitions, whose keys are unique.
+    #[serde(skip)]
+    pub heirs: BTreeMap<u32, Name>,
 }
+
+/// The schema and the name of a table.
+pub type Name = (String, String);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -426,7 +433,8 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
                      JOIN pg_catalog.pg_attribute a ON a.attnum = k.attnum
                      WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid
                        AND k.place <= i.indnkeyatts
-                     ORDER BY k.place)
+                     ORDER BY k.place),
+               c.relkind = 'r' AND EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')";
@@ -457,8 +465,24 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
         name: table.to_owned(),
         kind: kind_name(row.get(1)),
         primary_key: row.get(2),
+        heirs: if row.get(3) { heirs(client, oid).await? } else { BTreeMap::new() },
         columns: columns.into_iter().map(meta).collect(),
     })
+}
+
+/// A table and all that inherit from it. Leaves out those in schemas that the user may not use.
+async fn heirs(client: &Client, oid: u32) -> Result<BTreeMap<u32, Name>, PgFail> {
+    let sql = "
+        WITH RECURSIVE heir(id) AS (
+            SELECT $1
+            UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN heir ON i.inhparent = heir.id)
+        SELECT c.oid, n.nspname::text, c.relname::text
+        FROM heir
+        JOIN pg_catalog.pg_class c ON c.oid = heir.id
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE pg_catalog.has_schema_privilege(n.oid, 'USAGE')";
+    let rows = client.query_typed(sql, &[(&oid, Type::OID)]).await?;
+    Ok(rows.iter().map(|row| (row.get(0), (row.get(1), row.get(2)))).collect())
 }
 
 #[derive(Debug, Serialize)]

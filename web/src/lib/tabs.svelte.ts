@@ -3,6 +3,7 @@ import { app, ask, report } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { Farewell } from "./farewell";
 import { newId } from "./ids";
+import { leaving } from "./leaving.svelte";
 import { PATIENCE, Tab, type View } from "./tab.svelte";
 
 const PING_INTERVAL = 60_000;
@@ -41,16 +42,18 @@ class Tabs {
   }
 
   async load() {
+    // After logging in again, tabs may hold text that never reached the server. What is saved while the list is
+    // on its way may be missing there, or be older.
+    const settled = new Set(this.list.filter((tab) => !tab.unsaved));
     const saved = await api<ConstructorParameters<typeof Tab>[0][]>("GET", "/tabs");
-    // After logging in again, tabs may hold text that never reached the server.
     const open = new Map(this.list.map((tab) => [tab.id, tab]));
     const merged = saved.map((tab) => {
       const known = open.get(tab.id);
       open.delete(tab.id);
-      known?.refresh(tab);
+      known?.refresh(tab, settled.has(known));
       return known ?? new Tab(tab);
     });
-    this.list = [...merged, ...[...open.values()].filter((tab) => tab.unsaved)];
+    this.list = [...merged, ...[...open.values()].filter((tab) => tab.unsaved || !settled.has(tab))];
     this.saveAll();
     try {
       this.chosen = JSON.parse(localStorage.getItem("tabs") ?? "{}");
@@ -203,6 +206,10 @@ class Tabs {
       if (tab.table && !(await tab.table.mayDiscard("Logging out"))) return;
       if (tab.importing && !(await tab.importing.mayLeave("Logging out"))) return;
     }
+    await leaving.during(() => this.end(farewell, logOut));
+  }
+
+  private async end(farewell: Farewell, logOut: () => Promise<void>) {
     const still = new Error("You are still logged in, because Rustgres does not answer. Try again.");
     // First, because this can fail, and nothing should have been stopped then.
     if (!(await patiently(Promise.all(this.list.map((tab) => tab.save()))))) throw still;

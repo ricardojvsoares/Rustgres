@@ -46,8 +46,12 @@ export class Farewell {
     this.said = text;
   }
 
-  /** The error of an action that failed, so that the tabs are still there. What was saved nevertheless is told with it. */
+  /**
+   * The error of an action that failed, so that the tabs are still there. What was saved nevertheless is told with it.
+   * What has not ended yet tells it itself.
+   */
   with(e: unknown) {
+    for (const table of this.tables) if (table.applying) table.stop();
     return this.saved ? new Error(`${errorText(e)}\n\n${this.saved}`) : e;
   }
 

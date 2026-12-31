@@ -162,6 +162,32 @@ test("two windows never overwrite each other", async ({ workspace: page, context
   await expect(editor(page)).toHaveText("select 'from the other window'");
 });
 
+test("text on its way to the server when the login ends is kept", async ({ workspace: page }) => {
+  let refuse = () => {};
+  const held = new Promise<void>((resolve) => (refuse = resolve));
+  const loggedOut = { error: { code: "login_required", message: "Log in first." } };
+  await page.route("**/api/tabs/*", async (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    await held;
+    await route.fulfill({ status: 401, json: loggedOut });
+  }, { times: 1 });
+  const saving = page.waitForRequest((request) => request.method() === "PUT" && request.url().includes("/api/tabs/"));
+  await write(page, "select 'kept'");
+  await saving;
+  expect((await page.request.post("/api/logout")).ok()).toBe(true);
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByLabel("Password")).toBeFocused();
+  await page.keyboard.type("test");
+  await page.keyboard.press("Enter");
+  await expect(editor(page)).toHaveText("select 'kept'");
+  // The refused text is sent again, so it is also there after a reload.
+  const again = textSaved(page, (sql) => sql === "select 'kept'");
+  refuse();
+  await again;
+  await page.reload();
+  await expect(editor(page)).toHaveText("select 'kept'");
+});
+
 test("a lost connection keeps the text and can be reopened", async ({ workspace: page, backend }) => {
   await runAll(page, "begin; select 'kept'");
   await expect(status(page)).toContainText(" ms · Transaction open");

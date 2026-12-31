@@ -95,7 +95,7 @@
         <p class="wait muted">Running…</p>
       {:else}
         <Empty icon="play" title="Ready when you are">
-          {shortcutText("Ctrl+Enter")} runs the statement at the cursor. {shortcutText("Ctrl+Shift+Enter")} runs everything.
+          <kbd>{shortcutText("Ctrl+Enter")}</kbd> runs the statement at the cursor. <kbd>{shortcutText("Ctrl+Shift+Enter")}</kbd> runs everything.
         </Empty>
       {/if}
     {:else}

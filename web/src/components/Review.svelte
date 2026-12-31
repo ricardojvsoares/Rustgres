@@ -88,7 +88,7 @@
     <h2>Review {table.countText} <small class="muted">{counts}</small></h2>
     <span class="space"></span>
     <button {...resting(table.applying, () => (table.review = null))}>Back to rows</button>
-    <button bind:this={apply} class={{ primary: !table.unsure }} {...resting(table.applying, start)}>
+    <button bind:this={apply} class={{ primary: !table.unsure }} {...resting(table.applying || !!table.held, start)}>
       {table.applying ? "Applying…" : "Apply"}
     </button>
     {#if table.unsure}
@@ -96,6 +96,7 @@
     {/if}
   </header>
   <p class="muted">These statements run in one transaction. If one fails, none of them takes effect. This is {table.place}, the connection {connection}.</p>
+  <p class="held" role="status">{table.held}</p>
   {#if !table.applying}
     {#if table.failed}<Failure text={table.failed.message} error={table.failed.error?.pg} />{/if}
     {#if table.unsure}<Failure text={open} error={table.unsure.pg} />{/if}
@@ -131,6 +132,7 @@
   small { margin-left: 4px; font-size: 12px; font-weight: 400; letter-spacing: 0; }
   .space { flex: 1; }
   p { margin: 4px 0 12px; }
+  .held:empty { margin: 0; }
   section > .statements { flex: 1; min-height: 80px; margin-top: 12px; overflow: auto; }
   ol { margin: 0; padding: 0; list-style: none; }
   li { padding: 6px 10px; border-left: 2px solid var(--border); }

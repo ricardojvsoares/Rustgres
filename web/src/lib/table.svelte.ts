@@ -3,6 +3,7 @@ import { nextAct } from "./acts";
 import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
+import { leaving } from "./leaving.svelte";
 import type { Result } from "./result.svelte";
 import { filled, replace, valueIn, written, type Line, type Patch, type RowChange, type Staged, type StoredRow } from "./staging";
 import type { Tab } from "./tab.svelte";
@@ -33,6 +34,8 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** The column that these rows should have been sorted by, but that the table no longer has. */
+  lostSort = $state<string>();
 
   get connectionId() {
     return this.tab().connectionId;
@@ -118,12 +121,22 @@ export class Table {
   async load() {
     this.discard();
     this.outdated = undefined;
+    this.lostSort = undefined;
     await this.tab().browse({
       schema: this.object.schema,
       table: this.object.name,
       filter: this.filter || null,
       sort: this.sort,
     });
+  }
+
+  /** Takes over what the server says about the table before its rows. It does not sort by a column that is gone. */
+  describe({ editable, reason, meta }: Pick<Table, "editable" | "reason"> & { meta: TableMeta }) {
+    Object.assign(this, { editable, reason, meta });
+    const { sort } = this;
+    if (!sort || meta.columns.some(({ name }) => name === sort.column)) return;
+    this.lostSort = sort.column;
+    this.sort = null;
   }
 
   /** Loads again, after asking about changes that would be lost. */
@@ -170,7 +183,10 @@ export class Table {
     return this.meta?.columns[index];
   }
 
-  /** A row that Postgres has, or `null` while it is not loaded. */
+  /**
+   * A row that Postgres has, or `null` while it is not loaded. The key alone does not tell rows apart, because
+   * those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   */
   private stored(result: Result, row: number): (StoredRow & { id: string }) | null {
     const cells = result.row(row - this.inserts.length);
     if (!cells || !this.meta) return null;
@@ -179,7 +195,8 @@ export class Table {
     const { by } = this.placed;
     const value = (name: string) => cells[by.get(name) ?? -1];
     const key = primaryKey.map((name) => value(name) as string);
-    return { id: JSON.stringify(key), key, xmin: cells[columns.length] as string, value };
+    const xmin = cells[columns.length] as string;
+    return { id: JSON.stringify([...key, xmin]), key, xmin, value };
   }
 
   state(result: Result, row: number): RowState {
@@ -194,6 +211,11 @@ export class Table {
   isFailed(result: Result, row: number): boolean {
     if (!this.failed) return false;
     return this.failed.id === (this.inserts[row]?.id ?? this.stored(result, row)?.id);
+  }
+
+  /** Why nothing can be applied at the moment, if that is so. */
+  get held() {
+    return leaving.why(this.connectionId, "applied");
   }
 
   /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
@@ -330,6 +352,7 @@ export class Table {
 
   /** Applies the changes under review. Until that has ended nothing else can be staged, so nothing gets lost. */
   async apply() {
+    if (this.held) throw new Error(this.held);
     let end = () => {};
     this.ended = new Promise((done) => (end = done));
     this.applying = true;
@@ -343,6 +366,8 @@ export class Table {
       // Rustgres says it with this one. Anything else is the answer of something in between.
       if (reply.status !== 204) throw wordless(reply.status);
       this.saved = true;
+      // These are in the table now. That an earlier attempt could have added new rows too was said before this one.
+      this.unsure = null;
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;

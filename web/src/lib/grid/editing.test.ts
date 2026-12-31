@@ -115,12 +115,12 @@ test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are written at o
 
 test("a column can have the name of what every object has", () => {
   const { result } = of;
-  table.meta = { ...table.meta!, columns: table.meta!.columns.map((c) => (c.name === "a" ? { ...c, name: "constructor" } : c)) };
+  const columns = table.meta!.columns.map((c) => (c.name === "a" ? { ...c, name: "constructor" } : c));
+  table.meta = { ...table.meta!, columns: [...columns, { name: "b" } as never] };
   table.add();
   table.set(result, 1, 0, "9");
   expect([table.value(result, 0, 1), table.value(result, 1, 1)]).toEqual([undefined, undefined]);
   // Undoing a cell without a change undoes its row, also when others there are changed.
-  table.meta = { ...table.meta!, columns: [...table.meta!.columns, { name: "b" } as never] };
   table.set(result, 1, 2, "9");
   table.undo(result, 1, 1);
   expect(table.kinds).toEqual({ deleted: 0, changed: 0, new: 1 });
@@ -140,7 +140,7 @@ test("a row keeps its failure until it is changed itself", () => {
   table.add();
   table.add();
   const added = { id: table.inserts[0]!.id, touch: () => table.set(result, 0, 1, "y"), other: () => table.set(result, 1, 1, "y") };
-  const stored = { id: '["1"]', touch: () => table.setNull(result, 2, 2, [1]), other: () => table.remove(result, 3, 3) };
+  const stored = { id: '["1","7"]', touch: () => table.setNull(result, 2, 2, [1]), other: () => table.remove(result, 3, 3) };
   for (const { id, touch, other } of [added, stored]) {
     table.failed = { id, index: 0, message: "refused" };
     other();
