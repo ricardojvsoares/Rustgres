@@ -329,3 +329,39 @@ test("who goes on while rows are duplicated changes only their own cell", async 
   await apply(page);
   expect(await backend.sql("select count(*), min(id) filter (where name = 'mine'), count(*) filter (where name = 'mine') from many")).toEqual([["4000", "6", "1"]]);
 });
+
+test("nothing is filled when one of the cells was changed meanwhile", async ({ workspace: page, backend }) => {
+  await open(page, backend, MANY, "many");
+  await select(page, [0, 1]);
+  await page.keyboard.press("Control+End");
+  await expect(cell(page, "name 2000")).toBeVisible();
+  const { asked, go } = await hold(page, /\/rows\?/);
+  await page.keyboard.press("Control+Shift+Home");
+  await page.keyboard.press("Control+d");
+  await asked;
+  await at(page, 5, 1).click();
+  await page.keyboard.type("mine");
+  await page.keyboard.press("Enter");
+  go();
+  await expect(alert(page)).toContainText("Nothing was filled, because you changed one of these cells meanwhile.");
+  await apply(page);
+  expect(await backend.sql("select id, name from many where name not like 'name %' or name = 'name 1'")).toEqual([["1", "name 1"], ["6", "mine"]]);
+});
+
+test("logging out while the last row is looked for says nothing afterwards", async ({ workspace: page, backend }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await open(page, backend, MANY, "many");
+  await select(page, [0, 1]);
+  const { asked, go } = await hold(page, /\/count/);
+  await page.keyboard.press("Control+End");
+  await asked;
+  await command(page, "Log out");
+  await expect(page.getByLabel("Password")).toBeVisible();
+  go();
+  await page.unrouteAll({ behavior: "wait" });
+  await page.waitForTimeout(300);
+  // The login has an empty one of its own.
+  expect((await alert(page).allTextContents()).join("").trim()).toBe("");
+  expect(errors).toEqual([]);
+});
