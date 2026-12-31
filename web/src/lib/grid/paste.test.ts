@@ -124,6 +124,16 @@ test("NULL gives a new row the default where it cannot be NULL", async () => {
   expect(staged()[1]).toEqual([["1", { id: null, a: "x" }]]);
 });
 
+test("an empty cell of a spreadsheet is NULL, also when it is alone", async () => {
+  select(0, 1, 1, 1);
+  await grid.paste("\r\n");
+  expect(staged()[1]).toEqual([["1", { a: null }], ["2", { a: null }]]);
+  table.add();
+  select(0, 0, 0, 1);
+  await grid.paste("\n");
+  expect(staged()[0]).toEqual([{ a: null }]);
+});
+
 test("the value that is there already is no change", async () => {
   table.set(result, 0, 1, "x");
   select(0, 1);
@@ -261,6 +271,59 @@ test.each<[string, () => void, string]>([
   expect(table.changes).toBe(changes);
 });
 
+const soon = () => new Promise((next) => setTimeout(next));
+const range = (top: number, left: number, bottom = top, right = left) => ({ top, bottom, left, right });
+
+test("who selects something else while a paste waits stays there", async () => {
+  for (const [meanwhile, chosen] of [
+    [() => select(3, 2), range(3, 2)],
+    [() => select(5, 2, 3, 0), range(3, 0, 5, 2)],
+    [() => grid.selection.selectRow(2, false), range(2, 0, 2, 3)],
+    // They came back, and mean this cell alone.
+    [() => [select(3, 2), select(PAGE - 1, 1)], range(PAGE - 1, 1)],
+    [() => {}, range(PAGE - 1, 1, PAGE + 1, 1)],
+  ] as const) {
+    const arrive = paged(PAGE + 5);
+    select(PAGE - 1, 1);
+    const done = grid.paste("x\ny\nz");
+    await soon();
+    meanwhile();
+    const cursor = { ...grid.selection.cursor };
+    arrive();
+    await done;
+    expect(grid.selection.range).toEqual(chosen);
+    expect(grid.selection.cursor).toEqual(cursor);
+    expect(grid.said).toBe("3 cells pasted.");
+    expect(table.count).toBe(3);
+  }
+});
+
+test("the later of two pastes is selected when nobody moved", async () => {
+  const arrive = paged(PAGE + 5);
+  select(PAGE - 1, 1);
+  const both = [grid.paste("x\ny"), grid.paste("a\tb")];
+  arrive();
+  await Promise.all(both);
+  expect(grid.selection.range).toEqual(range(PAGE - 1, 1, PAGE - 1, 2));
+});
+
+test("a paste goes into the new row that was selected, or nowhere", async () => {
+  const arrive = paged(2 * PAGE);
+  result.total = 2 * PAGE;
+  table.add();
+  table.add();
+  select(1, 2, PAGE + 10, 2);
+  const done = grid.paste("x").then(() => "pasted", (e: Error) => e.message);
+  await soon();
+  // As many new rows as before, but not the same ones.
+  table.undo(result, 0, 0);
+  table.add();
+  const { changes } = table;
+  arrive();
+  expect(await done).toBe("Nothing was pasted, because the rows changed meanwhile.");
+  expect(table.changes).toBe(changes);
+});
+
 test("the later paste wins, also when the first one waits for rows", async () => {
   const arrive = paged(PAGE + 5);
   select(PAGE - 1, 1);
@@ -340,11 +403,38 @@ test("the menu pastes where it was opened, wherever the cursor is by then", asyn
   expect(staged()[1]).toEqual([["2", { a: "x" }]]);
 });
 
+test("the cursor stays on its row when a paste adds new ones above", async () => {
+  table.add();
+  select(0, 1);
+  const { give } = clipboard();
+  const done = pasteClipboard(grid);
+  select(4, 2, 3, 1);
+  give("x\ny\nz");
+  await done;
+  expect(table.inserts).toHaveLength(3);
+  expect(grid.selection.range).toEqual(range(5, 1, 6, 2));
+  expect(grid.selection.cursor).toEqual({ row: 5, column: 1 });
+  expect(grid.cells.current(5, 0)).toBe("3");
+});
+
+test("the first rows of a table are selected, whatever was pressed before", async () => {
+  show([]);
+  const { give } = clipboard();
+  const done = pasteClipboard(grid);
+  grid.selection.move(1, 0, false);
+  give("1\ta\n2\tb");
+  await done;
+  expect(grid.selection.range).toEqual(range(0, 0, 1, 1));
+});
+
 test.each<[string, () => void]>([
   ["a new row was added", () => table.add()],
   ["the rows were read again", () => (tab.shown = new Result("", tab))],
+  ["another new row took the place", () => [table.undo(result, 0, 0), table.add()]],
 ])("the menu pastes nothing once %s", async (_, meanwhile) => {
   const { give } = clipboard();
+  table.add();
+  select(0, 1);
   const done = pasteClipboard(grid).then(() => "pasted", (e: Error) => e.message);
   meanwhile();
   const { changes } = table;

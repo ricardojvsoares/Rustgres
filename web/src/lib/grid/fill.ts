@@ -59,16 +59,14 @@ export async function editAll({ of: { result, table }, selection, editing }: Gri
 
 /** Writes what the editor held to all selected cells. If that fails, the editor opens again with the text. */
 export async function setAll(grid: GridState, value: string | null, stays: boolean, before: Promise<void>) {
-  const { of, cells, selection, editing, view } = grid;
-  const { row, column } = selection.cursor;
+  const { of, selection, editing, view } = grid;
+  const { row } = selection.cursor;
   // Who went on elsewhere keeps the focus there.
   const at = aim(grid, stays ? undefined : () => {});
   try {
     await change(grid, value, before, at);
   } catch (e) {
-    const { cursor } = selection;
-    const isSame = cells.lead === at.lead && of.tab.shown === at.result
-      && cursor.row === row && cursor.column === column && of.table!.state(at.result, row) !== "removed";
+    const isSame = at.isSame() && selection.moves === at.moves && of.table!.state(at.result, row) !== "removed";
     const isFree = stays && !editing.open && !of.table!.review && document.activeElement === view.box;
     if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
     throw e;

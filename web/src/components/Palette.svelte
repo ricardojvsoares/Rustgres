@@ -7,7 +7,7 @@
   import { commands } from "../lib/commands";
   import { closing } from "../lib/dialog";
   import { openPast } from "../lib/run.svelte";
-import { shortcutText } from "../lib/shortcut";
+  import { shortcutText } from "../lib/shortcut";
   import { tabs } from "../lib/tabs.svelte";
 
   let { mode }: { mode: "commands" | "history" | "tables" } = $props();

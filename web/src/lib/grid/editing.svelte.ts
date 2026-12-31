@@ -84,11 +84,17 @@ export class Editing {
   }
 
   async deleteRows() {
+    const { cells, selection } = this;
+    const { moves } = selection;
     const focus = this.view.focusLater();
     const chosen = await this.wholeSelection();
     if (!chosen) return;
+    const { lead } = cells;
     this.of.table!.remove(this.of.result, chosen.top, chosen.bottom);
-    this.stay(focus);
+    if (selection.moves === moves) return this.stay(focus);
+    // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
+    selection.follow(chosen.top, cells.lead - lead);
+    focus();
   }
 
   undo() {

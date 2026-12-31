@@ -42,3 +42,23 @@ test("nothing is selected where nothing is", () => {
   Object.assign(cells, { lead: 1, total: 9 });
   expect(selection.selected()).toEqual({ first: 7, rows: 1, added: 0, columns: [0] });
 });
+
+test("a selection follows its rows when others above are added or taken away", () => {
+  const after = (from: number, by: number, total = 100) => {
+    const { selection, cells } = select([8, 1], [6, 2]);
+    cells.total = total;
+    selection.follow(from, by);
+    const { top, bottom, left, right } = selection.range;
+    expect([selection.cursor, left, right]).toEqual([{ row: top, column: 2 }, 1, 2]);
+    return [top, bottom];
+  };
+  expect(after(2, 3)).toEqual([9, 11]);
+  expect(after(6, 3)).toEqual([9, 11]);
+  expect(after(7, 3)).toEqual([6, 11]);
+  expect(after(9, 3)).toEqual([6, 8]);
+  expect(after(2, -3)).toEqual([3, 5]);
+  // Rows of its own are gone as well.
+  expect(after(5, -3)).toEqual([5, 5]);
+  expect(after(0, -3, 4)).toEqual([3, 3]);
+  expect(after(0, -8, 0)).toEqual([0, 0]);
+});

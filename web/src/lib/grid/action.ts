@@ -35,7 +35,7 @@ export interface Write {
   remarks?: string[];
   /** What a screen reader says, when that is not how many cells there were. */
   said?: string;
-  /** Whether the cells are selected afterwards. */
+  /** Whether the cells are selected afterwards, unless the user went on. */
   select?: boolean;
 }
 
@@ -45,7 +45,7 @@ export const some = (count: number, what: string) => `${number(count)} ${what}${
 /** Where an action was asked for. Later the cursor can be elsewhere. */
 export type Aim = ReturnType<typeof aim>;
 export function aim({ of, cells, selection, view }: GridState, focus = view.focusLater()) {
-  return { result: of.result, lead: cells.lead, chosen: { ...selection.range }, focus };
+  return { result: of.result, lead: cells.lead, isSame: cells.watch(), chosen: { ...selection.range }, moves: selection.moves, focus };
 }
 
 /** Whether these rows can be edited. Says why when they cannot. */
@@ -65,14 +65,14 @@ export function checkCount({ verb, more }: Words, height: number, width: number)
  * the rows here that are written. The rows must be editable. All of it is staged as one operation, or nothing is.
  */
 export async function act(
-  grid: GridState, words: Words, before: Promise<void>, { result, lead, focus }: Aim, find: (signal: AbortSignal) => Promise<Write>,
+  grid: GridState, words: Words, before: Promise<void>, { result, lead, isSame, moves, focus }: Aim, find: (signal: AbortSignal) => Promise<Write>,
 ) {
   const { of, cells, selection, editing } = grid;
   const { tab } = of;
   const table = of.table!;
   const nothing = `Nothing was ${words.done}, because`;
   const check = () => {
-    if (cells.lead !== lead || tab.shown !== result || result.grid !== grid.tools) throw new Error(`${nothing} the rows changed meanwhile.`);
+    if (!isSame() || result.grid !== grid.tools) throw new Error(`${nothing} the rows changed meanwhile.`);
     // The text that is typed there is staged by its place, which must not move.
     if (editing.open) throw new Error(`${nothing} a cell is being edited.`);
     // It would not show what is staged now, which would be lost when the others are applied.
@@ -89,8 +89,11 @@ export async function act(
     });
   const write = await tab.waitFor(ready, (why) => stop.abort(why));
   check();
+  const wasEmpty = !cells.total;
   const { written, remark } = stage(of, table, write, words, lead);
-  if (write.select) selection.select(write);
+  // Who selected something else meanwhile goes on there. What they type next must not land in what was written.
+  if (selection.moves !== moves && !wasEmpty) selection.follow(lead, write.added);
+  else if (write.select) selection.select(write);
   focus();
   app.remark = remark || null;
   // The same words are said again only when they were gone in between.

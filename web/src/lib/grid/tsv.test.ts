@@ -5,6 +5,9 @@ test.each<[string, string, (string | null)[][]]>([
   ["one value", "a", [["a"]]],
   ["one value with quotes", '"a"', [['"a"']]],
   ["one value from Excel, which ends the line", "a\r\n", [["a"]]],
+  ["one empty cell, which is only the end of a line", "\n", [[null]]],
+  ["one empty cell from Excel", "\r\n", [[null]]],
+  ["two empty cells from Excel", "\r\n\r\n", [[null], [null]]],
   ["one value that is only a quote", '"', [['"']]],
   ["columns and rows", "a\tb\nc\td", [["a", "b"], ["c", "d"]]],
   ["one line break at the end", "a\tb\n", [["a", "b"]]],
@@ -41,11 +44,17 @@ test("what is copied here is read again as it was", () => {
 });
 
 test.each<[string, string]>([
-  ["opened and never closed", '"a\t'], ["opened at each line", '"a\n'], ["pairs", '"a""\t'], ["empty texts after an open one", '""\t'],
+  ["opened and never closed", '"a\t'], ["opened at each line", `"${"a".repeat(50)}\n`], ["pairs", '"a""\t'], ["empty texts after an open one", '""\t'],
   ["only quotes", '"'], ["three at a time", '"""\t'], ["empty fields", "\t"],
 ])("4 MB are read at once: %s", (_, part) => {
   const text = `"${part.repeat(4_000_000 / part.length)}x`;
   const began = performance.now();
   fromTsv(text);
   expect(performance.now() - began).toBeLessThan(2_000);
+});
+
+test("a text with far too many rows is not read to its end", () => {
+  const why = "Paste up to 10,000 rows and 100,000 cells at a time. These are more than 100,000 rows. For more, import a file.";
+  expect(fromTsv("\n".repeat(100_000))).toHaveLength(100_000);
+  for (const text of ["\n".repeat(100_001), "\r\n".repeat(2_000_000), '""\n'.repeat(1_000_000)]) expect(() => fromTsv(text)).toThrow(why);
 });

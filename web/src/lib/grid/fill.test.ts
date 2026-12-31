@@ -506,6 +506,41 @@ test("each limit of duplicating is told, and what is just allowed goes in", asyn
   expect(table.inserts).toHaveLength(500);
 });
 
+// Who goes on while an action waits
+
+test.each<[string, () => Promise<void>, number]>([
+  ["filled", () => grid.fillDown(), 0],
+  ["set to NULL", () => grid.setNull(), 0],
+  ["set", () => grid.setAll("new", "stay"), 0],
+  // The new rows push the others down.
+  ["duplicated", () => grid.duplicate(), PAGE + 2],
+])("who selects something else while cells are %s stays there", async (_, action, added) => {
+  const arrive = paged(PAGE + 5);
+  select(0, 1, PAGE + 1, 1);
+  const done = action();
+  await soon();
+  select(5, 2, 4, 1);
+  arrive();
+  await done;
+  expect(grid.said).not.toBe("");
+  expect(table.inserts).toHaveLength(added);
+  expect(grid.selection.range).toEqual({ top: 4 + added, bottom: 5 + added, left: 1, right: 2 });
+  expect(grid.selection.cursor).toEqual({ row: 4 + added, column: 1 });
+});
+
+test("a value that could not be set stays out of the editor of who went on and came back", async () => {
+  const arrive = paged(PAGE + 5);
+  select(PAGE + 1, 1, 0, 1);
+  const done = grid.setAll("new", "stay").then(() => "done", (e: Error) => e.message);
+  await soon();
+  select(3, 1);
+  select(0, 1);
+  stop("it was stopped");
+  arrive();
+  expect(await done).toBe("Nothing was changed, because it was stopped.");
+  expect(grid.editing.open).toBeNull();
+});
+
 // Many cells
 
 test.each([
