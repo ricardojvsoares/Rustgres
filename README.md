@@ -118,6 +118,11 @@ breaks off, Rustgres says so, also if your browser kept a part of the file.
 Open a table, change cells, add or delete rows, then review the SQL and apply
 it. Nothing changes before you choose **Apply**.
 
+Paste cells from a spreadsheet, or from another table, with `Ctrl+V`. One value
+fills what is selected. Several go down from the first selected cell, and into new
+rows after **Add row** or in an empty table. If they do not all fit, nothing is
+pasted, and Rustgres says how much is left.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.png">
   <img alt="A table with an edited cell and a deleted row, and a button to review 2 changes" src="docs/images/edit-light.png">

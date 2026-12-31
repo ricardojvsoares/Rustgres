@@ -150,8 +150,8 @@ what Postgres said, as received.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
 staged, `Columns` knows where each column stands, `Viewport` what is in view,
-`Selection` the cursor, and `Editing` makes every change. Keys, the menu, sorting
-and copying are functions beside it. Buttons and commands outside the grid reach
+`Selection` the cursor, and `Editing` makes every change. Keys, the menu, sorting,
+copying and pasting are functions beside it. Buttons and commands outside the grid reach
 it through `GridTools`, which the result holds while its grid is on screen.
 `LazyGrid.svelte` draws it once it was downloaded, which happens two seconds after
 the workspace is open, or with the first result when that comes earlier. Until
@@ -173,6 +173,18 @@ ends it in the browser, so that the result stays open, and `Esc` does so even
 before it is shown. Rows on their way are different: stopping them closes their
 result, so nothing does that before the page shows that it loads.
 `app.remark` holds what is worth knowing about a copy that went well.
+
+**Pasting.** `grid/paste.ts` finds out where the cells of a text go, checks every
+limit, has the rows there loaded, and stages all of it with one `Table.write`, or
+nothing. After each wait it looks again whether the rows are still the same. One
+paste follows the other, so the later one wins. `fromTsv` in `grid/text.ts` reads the
+text. `grid/clipboard.ts` keeps the cells of our own last copy, because a text does
+not say everything about them. They count while the pasted text is the same one and
+nothing else was copied in this page. The key makes an event of the browser, which
+needs neither HTTPS nor a permission. The menu needs both, and says which keys to
+press where it cannot work.
+What is staged lives in `lib/staging.ts` and is never changed in place. Every action
+goes through `Table.stage`, which copies it once, however many cells change.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
