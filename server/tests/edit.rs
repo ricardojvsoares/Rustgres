@@ -556,6 +556,58 @@ async fn a_row_that_an_earlier_change_moved_is_not_written() {
     .await;
 }
 
+/// The row is still there as it was read, and only the change to it did not happen.
+#[tokio::test]
+async fn a_row_that_a_trigger_skips_is_not_said_to_be_misread() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(PEOPLE).await.unwrap();
+        client
+            .batch_execute(
+                "create function skip() returns trigger language plpgsql as $$ begin return null; end $$;
+                 create trigger s before update on t for each row execute function skip()",
+            )
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let change = update("1", &version(&db, "t", 1).await, json!({ "name": "mine" }));
+        let mut edits =
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [change] });
+        let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+        edits["digest"] = review["digest"].clone();
+        let refused = app.post("/api/tabs/t/edits/apply", edits).await;
+        assert_eq!(refused.json()["error"]["code"], "row_conflict");
+    })
+    .await;
+}
+
+/// Postgres uses a place again once nobody can see the row that was there.
+#[tokio::test]
+async fn a_changed_row_that_is_back_in_its_place_conflicts() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(id int primary key, name text unique)").await.unwrap();
+        client.batch_execute("insert into t values (1, 'read')").await.unwrap();
+        let (s, table) = (db.session().await, meta(&db, "t").await);
+        let seen = version(&db, "t", 1).await;
+        let place = "select ctid::text from t";
+        let before = values(&db, place).await;
+        for i in 0.. {
+            client.batch_execute(&format!("update t set name = 'theirs {i}'")).await.unwrap();
+            client.batch_execute("vacuum t").await.unwrap();
+            if values(&db, place).await == before {
+                break;
+            }
+            assert!(i < 50, "it did not come back");
+        }
+        let edits = json!([update("1", &seen, json!({ "name": "mine" }))]);
+        let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+        assert!(matches!(result, Err(ApplyFail::Conflict { index: 0 })), "{result:?}");
+        assert!(values(&db, "select name from t").await[0].starts_with("theirs"));
+    })
+    .await;
+}
+
 /// `CLUSTER` keeps `xmin`, as `VACUUM FULL` does, and here it puts another row into the place that was read.
 #[tokio::test]
 async fn a_row_that_was_moved_is_not_taken_for_the_one_in_its_place() {
