@@ -627,7 +627,7 @@ async fn a_confirmed_key_counts_only_on_the_same_way() {
 
 /// Each key is opened with its own passphrase, whichever of them is new.
 #[tokio::test]
-async fn the_key_of_a_jump_host_is_replaced_by_itself() {
+async fn the_key_of_each_server_is_replaced_by_itself() {
     let mut saved = Saved::new().await;
     let id = saved.create(&far()).await["id"].clone();
     let mut form = far_unchanged();
@@ -639,5 +639,15 @@ async fn the_key_of_a_jump_host_is_replaced_by_itself() {
     let (last, second) = (made_file(1, Some("open-it")), made_file(3, Some("third")));
     let all =
         some(["db-secret", "", &last, "open-it", "", &second, "third", "first-secret", "", ""]);
+    assert!(saved.secrets().await == all, "other secrets were saved");
+
+    // The SSH server's own, which is the first by position.
+    let mut form = far_unchanged();
+    set(&mut form, LAST, "privateKey", json!(made_file(4, Some("fourth"))));
+    set(&mut form, LAST, "passphrase", json!("fourth"));
+    saved.update(&id, &form).await.ok();
+    let last = made_file(4, Some("fourth"));
+    let all =
+        some(["db-secret", "", &last, "fourth", "", &second, "third", "first-secret", "", ""]);
     assert!(saved.secrets().await == all, "other secrets were saved");
 }
