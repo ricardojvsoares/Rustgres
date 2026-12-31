@@ -63,4 +63,4 @@ Tests come first in each, and each is seen to fail.
 - [x] **4. The real server.** OpenSSH behind OpenSSH, with Postgres 15 and 19 behind it: a statement, stopping it, a loss.
 - [x] **5. The form.** `lib/ssh.ts`, then the fields: adding, removing, the question, marking, keyboard, both themes, a small window, axe.
 - [x] **6. Documents.** `README.md`, `SECURITY.md`, `ARCHITECTURE.md`, `ROADMAP.md`.
-- [ ] **7. Check.** Break each rule on purpose, full run, budgets.
+- [x] **7. Check.** Break each rule on purpose, full run, budgets.
