@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { app } from "../app.svelte";
+import { changed } from "./action";
 import type { Cells, Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
@@ -39,7 +40,7 @@ export class Editing {
     const table = this.of.table!;
     const { moves } = this.selection;
     const moved = this.cells.watch();
-    const later = table.noteLater();
+    const later = table.noteLater(true);
     const full = await this.cells.open(row, column).finally(later.end);
     // Meanwhile the cursor may be on another row, although it did not move, or the user did something else.
     if (!full || moved() || this.selection.moves !== moves || this.open) return;
@@ -73,7 +74,8 @@ export class Editing {
     });
   }
 
-  async deleteRows() {
+  /** Stages the deletion of the selected rows, once `before` has ended. That never fails. */
+  async deleteRows(before: Promise<void>) {
     const { cells, selection } = this;
     const { tab, result } = this.of;
     const table = this.of.table!;
@@ -85,17 +87,28 @@ export class Editing {
       return;
     }
     const focus = this.view.focusLater();
+    const moved = cells.watch();
+    const check = () => {
+      const why = moved();
+      if (why) throw new Error(`Nothing was changed, because ${why}.`);
+    };
     const later = table.noteLater();
+    let by: number;
     try {
+      await before;
+      check();
       await cells.load(top, bottom, "Nothing was changed");
+      // Something else may have come first when they were here, and have taken new rows away.
+      check();
       // The text that is typed there is staged by its place, which must not move.
       if (this.open) throw new Error("Nothing was changed, because a cell is being edited.");
       // What was typed into any column would be gone.
       const names = table.meta!.columns.map(({ name }) => name);
       const isChanged = (row: number) => table.state(result, row) !== "removed" && table.wasChanged(later, result, row, names);
-      if (range(top, bottom + 1).some(isChanged)) {
-        throw new Error("Nothing was changed, because you changed one of these cells meanwhile.");
-      }
+      if (range(top, bottom + 1).some(isChanged)) throw changed("changed");
+      const { lead } = cells;
+      table.remove(result, top, bottom, later);
+      by = cells.lead - lead;
     } catch (e) {
       // With the tab, everything that could be changed is gone.
       if (tab.closed) return;
@@ -103,11 +116,9 @@ export class Editing {
     } finally {
       later.end();
     }
-    const { lead } = cells;
-    table.remove(result, top, bottom);
     if (selection.moves === moves) return this.stay(focus);
     // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
-    selection.follow(top, cells.lead - lead);
+    selection.follow(top, by);
     focus();
   }
 

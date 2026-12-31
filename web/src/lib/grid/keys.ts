@@ -48,7 +48,7 @@ function change(grid: GridState, event: KeyboardEvent): boolean {
   const control = event.ctrlKey || event.metaKey;
   if (control && key === "Backspace") report(grid.setNull());
   else if (control && !event.shiftKey && !event.altKey && key.toLowerCase() === "d") report(grid.fillDown());
-  else if (control && key === "Delete") report(editing.deleteRows());
+  else if (control && key === "Delete") report(grid.deleteRows());
   else if (control && key.toLowerCase() === "z") editing.undo();
   else if (control || event.altKey) return false;
   else if (key === "Enter" || key === "F2") report(editing.edit());

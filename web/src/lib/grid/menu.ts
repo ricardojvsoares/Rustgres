@@ -50,7 +50,7 @@ export function cellMenu(grid: GridState, at: { x: number; y: number } | Element
       { label: "Set all selected cells…", shortcut: "Ctrl+Enter", disabled: !many, run: () => report(grid.editAll()) },
       { label: "Set NULL", icon: "ban", run: () => report(grid.setNull()) },
       { label: top === bottom ? "Duplicate row" : "Duplicate rows", run: () => report(grid.duplicate()) },
-      { label: "Delete row", icon: "trash", danger: true, run: () => report(editing.deleteRows()) },
+      { label: "Delete row", icon: "trash", danger: true, run: () => report(grid.deleteRows()) },
     );
   }
   openMenu(at, info.name, entries, info.typeName);

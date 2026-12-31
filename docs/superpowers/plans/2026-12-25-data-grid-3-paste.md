@@ -160,15 +160,19 @@ Rows or a value can take a while, and the user goes on meanwhile. Four rules hol
 | Sorted, filtered, read again, run again | rows | rows | rows | rows | quiet | quiet |
 | Another tab, the review or "Details", whether the user came back or not | rows | rows | rows | rows | quiet | quiet |
 | The tab was closed, or the user logged out | "…, because the tab was closed." | the same | quiet | quiet | quiet | quiet |
+| A change that was asked for before it comes first | done, without it | done, and wins | done, and wins | done | quiet | done |
+| The same is asked for once more | the newer one | both, one after the other | both | both | the first to come | the newer one |
 
-- `lib/grid/waiting.test.ts` has a test for each of these cells. Whoever adds an action adds a column there and here.
+- `lib/grid/waiting.test.ts` has a test for each of these cells, the last two rows by examples. Whoever adds an action adds a column there and here.
 - "Delete row" takes away everything that is staged in its rows, so each column of them counts. Typed values in new rows would be gone without a trace.
 - A copy takes the staged values of the moment of the press. So changes do not stop it, and rows that move do.
 - A paste whose clipboard is read only after its tab was closed is quiet as well: there is nothing to tell any more.
 - **The export of a selection** does not wait for rows. The panel gets the numbers of the rows and columns at the press, and the server reads them. New rows are not among them. If the user went on while the panel was loaded, it does not open and a message says so (`export.test.ts`).
 - **"Go to row" and "Go to end"** are older than this step. They do nothing while a cell is edited, but move the cursor of who went on. Step 4 brings them, filling and duplicating under these rules.
 
-How it is done: `Cells.stay()` tells whether the grid is still there, `Cells.watch()` whether its rows are still in their places as well. `Table.noteLater()` gives an action a list of the cells that are written from then on. Every change goes through `Table.stage`, which adds to the lists of all actions that wait, except those that were asked for after the one that writes.
+**The check comes right before the act.** Rows can arrive for two actions at once. Each looks whether its rows are still in their places once it has them, and then the first one takes new rows away. So the second one has to look again, with no wait in between. A random mix of actions, typing and undo found this. It is the last test of the file: whatever order the answers come in, the result must be as if each action had been done at once, or not at all.
+
+How it is done: `Cells.stay()` tells whether the grid is still there, `Cells.watch()` whether its rows are still in their places as well. `Table.noteLater()` gives an action a list of the cells that are written from then on. Every change goes through `Table.stage`, which adds to the lists of all actions that wait, except those that were asked for after the one that writes and write themselves. An action that only reads, such as opening a cell, is told of every change.
 
 ## Decisions: applying
 

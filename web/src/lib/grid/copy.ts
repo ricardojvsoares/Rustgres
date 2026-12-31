@@ -61,7 +61,11 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   if (bottom - top >= MOST_ROWS) throw tooMuch("10,000 rows");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
+  const moved = cells.watch();
   await cells.load(top, bottom, "Nothing was copied", signal);
+  // Another action whose rows came with these may have gone first, and have taken new rows away.
+  let why = moved();
+  if (why) throw new Error(`Nothing was copied, because ${why}.`);
   // More rows can be added while long values are read.
   const { lead } = cells;
   const left = cells.stay();
@@ -82,7 +86,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   });
   if (as === "insert") checkDates(columns, shown, staged);
   const rows = await inFull(of, shown, range(top - lead, bottom + 1 - lead), places, tooMuch, signal, "Nothing was copied");
-  const why = left();
+  why = left();
   if (why) throw new Error(`Nothing was copied, because ${why}.`);
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.

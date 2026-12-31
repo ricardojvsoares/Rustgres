@@ -47,13 +47,15 @@ beforeEach(() => {
 });
 
 test("\"Delete row\" that waited for rows changes nothing under a review", async () => {
-  const done = editing.deleteRows();
+  const done = editing.deleteRows(Promise.resolve());
+  await soon();
   arrive();
   await done;
   expect(table.kinds).toEqual({ deleted: 2, changed: 0, new: 0 });
 
   const { changes } = table;
-  const late = editing.deleteRows();
+  const late = editing.deleteRows(Promise.resolve());
+  await soon();
   table.review = ["statement"];
   arrive();
   await expect(late).rejects.toThrow("Nothing was changed, because the review was opened meanwhile.");
@@ -61,7 +63,8 @@ test("\"Delete row\" that waited for rows changes nothing under a review", async
 });
 
 test("\"Delete row\" that waited for rows changes nothing while a cell is edited", async () => {
-  const late = editing.deleteRows();
+  const late = editing.deleteRows(Promise.resolve());
+  await soon();
   editing.open = { value: "x" };
   arrive();
   await expect(late).rejects.toThrow("Nothing was changed, because a cell is being edited.");
@@ -90,7 +93,7 @@ function paged() {
 }
 const soon = () => new Promise((resolve) => setTimeout(resolve));
 
-const ACTIONS = [["Delete row", (grid: GridState) => grid.editing.deleteRows()], ["Set NULL", (grid: GridState) => grid.setNull()]] as const;
+const ACTIONS = [["Delete row", (grid: GridState) => grid.deleteRows()], ["Set NULL", (grid: GridState) => grid.setNull()]] as const;
 test.each(ACTIONS.flatMap(([name, act]) => [
   // As many new rows as before, but not the same ones.
   [name, "another new row took the place", act, () => (table.undo(of.result, 0, 0), table.add())],
@@ -121,7 +124,7 @@ test("who selects something else while rows are to be deleted stays on it", asyn
   const focus = vi.spyOn(grid.view, "focus");
   selection.move(1, 1, false);
   selection.move(PAGE + 5, 1, true);
-  const late = grid.editing.deleteRows();
+  const late = grid.deleteRows();
   await soon();
   selection.move(PAGE + 9, 0, false);
   selection.move(PAGE + 8, 1, true);

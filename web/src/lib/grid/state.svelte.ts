@@ -21,6 +21,9 @@ export class GridState {
   /** The value that is shown in full. */
   viewed = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
 
+  /** Counts the values that were asked for. */
+  private views = 0;
+
   /** What a screen reader says about the last action. */
   said = $state("");
   /** Ends with the last action, however that ends. */
@@ -70,13 +73,14 @@ export class GridState {
     focus();
   }
 
-  /** Shows the value at the cursor in full. */
+  /** Shows the value at the cursor in full. The one that was asked for last counts. */
   async viewValue() {
     const { row, column } = this.selection.cursor;
     const info = this.of.result.columns[column];
     if (!info || !this.cells.has(row)) return;
+    const view = ++this.views;
     const full = await this.cells.open(row, column);
-    if (full) this.viewed = { column: info.name, typeName: info.typeName, ...full };
+    if (full && view === this.views) this.viewed = { column: info.name, typeName: info.typeName, ...full };
   }
 
   /** Begins an action, which waits for those that are not over yet. So the later one wins. */
@@ -92,6 +96,7 @@ export class GridState {
 
   fillDown = () => this.act((before) => fillDown(this, before));
   setNull = () => this.act((before) => setNull(this, before));
+  deleteRows = () => this.act((before) => this.editing.deleteRows(before));
   duplicate = () => this.act((before) => duplicate(this, before));
   editAll = () => editAll(this);
 
@@ -113,7 +118,7 @@ export class GridState {
     view: () => report(this.viewValue()),
     sort: (descending) => sortBy(this.of, this.selection.cursor.column, descending),
     addRow: () => this.editing.addRow(),
-    deleteRows: () => report(this.editing.deleteRows()),
+    deleteRows: () => report(this.deleteRows()),
     setNull: () => report(this.setNull()),
     editAll: () => report(this.editAll()),
     fillDown: () => report(this.fillDown()),
