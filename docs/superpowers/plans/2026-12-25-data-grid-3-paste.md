@@ -225,7 +225,7 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 - [x] Break each check on purpose and see a test fail.
 - [ ] The list for trying by hand: Excel, LibreOffice and Google Sheets in both directions, with a cell that has a quote, a line break or nothing. `Ctrl+V` and "Paste" in Firefox and Safari. 10,000 rows over a slow connection, with "Stop".
-- [ ] Settings lists `Ctrl+V`. `ARCHITECTURE.md`, `README.md` where it lists what the grid can do, row 1.2 of the roadmap. All checks, new tests ten times, the first page load.
+- [x] Settings lists `Ctrl+V`. `ARCHITECTURE.md`, `README.md` where it lists what the grid can do, row 1.2 of the roadmap. All checks, new tests ten times, the first page load.
 
 ## Later
 
