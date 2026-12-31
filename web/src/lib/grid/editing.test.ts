@@ -137,6 +137,60 @@ test("who selects something else while rows are to be deleted stays on it", asyn
   vi.unstubAllGlobals();
 });
 
+test("a jump that waits leaves the cursor to who went on", async () => {
+  const jump = async (go: (grid: GridState) => Promise<void>, meanwhile: (grid: GridState) => void) => {
+    table.inserts.forEach(() => table.undo(of.result, 0, 0));
+    const { grid, come } = paged();
+    Object.assign(of.result, { total: undefined });
+    vi.spyOn(grid.view, "scrollTo").mockResolvedValue();
+    vi.stubGlobal("fetch", async () => (await held, Response.json({ count: 900 })));
+    let count = () => {};
+    const held = new Promise<void>((done) => (count = done));
+    of.result.settle();
+    grid.selection.move(5, 0, false);
+    const done = go(grid);
+    await soon();
+    meanwhile(grid);
+    count();
+    come();
+    await done;
+    await soon();
+    const { cursor, range } = grid.selection;
+    return [cursor.row, cursor.column, range.bottom - range.top, vi.mocked(grid.view.scrollTo).mock.calls.length];
+  };
+  const toEnd = (grid: GridState) => grid.goToEnd(1);
+  const toRow = (grid: GridState) => {
+    // The rows are there, but not how many there are.
+    vi.spyOn(of.result.pages, "fetch").mockImplementation(async () => soon() as Promise<void>);
+    return grid.goTo(800);
+  };
+  expect(await jump(toEnd, () => {})).toEqual([901, 1, 0, 0]);
+  expect(await jump(toRow, () => {})).toEqual([800, 0, 0, 1]);
+  const away = (grid: GridState) => (grid.selection.move(7, 1, false), grid.selection.move(8, 1, true));
+  expect(await jump(toEnd, away)).toEqual([8, 1, 1, 0]);
+  expect(await jump(toRow, away)).toEqual([8, 1, 1, 0]);
+  // The same cell was chosen again.
+  expect(await jump(toEnd, (grid) => grid.selection.move(5, 0, false))).toEqual([5, 0, 0, 0]);
+  // Of two jumps, the later one counts.
+  expect(await jump(toEnd, (grid) => void grid.goToEnd(0))).toEqual([901, 0, 0, 0]);
+  vi.unstubAllGlobals();
+});
+
+test("a paste is not selected once the user has jumped elsewhere", async () => {
+  const { grid, come } = paged();
+  of.result.grid = grid.tools;
+  grid.selection.move(PAGE, 1, false);
+  const done = grid.paste("x\ny\nz\nw");
+  await soon();
+  of.result.settle();
+  void grid.goToEnd(1);
+  come();
+  await done;
+  await soon();
+  expect(grid.selection.range).toEqual({ top: 2 * PAGE + 1, bottom: 2 * PAGE + 1, left: 1, right: 1 });
+  vi.unstubAllGlobals();
+});
+
 test("a cell is not opened when its value arrives after the rows have moved", async () => {
   const { result, tab } = of;
   let answer = (_: Response) => {};

@@ -59,6 +59,12 @@ export class Selection {
     this.view.reveal(row, column);
   }
 
+  /** Says that the user goes somewhere that is not known yet. Tells later whether they chose nothing else since. */
+  leave(): () => boolean {
+    const now = ++this.moves;
+    return () => this.moves === now;
+  }
+
   /** Stays on its cells when `by` rows are added at `from`, or taken away from there on when that is negative. */
   follow(from: number, by: number) {
     if (!by) return;

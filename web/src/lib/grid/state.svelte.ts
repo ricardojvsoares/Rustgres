@@ -46,12 +46,14 @@ export class GridState {
   /** Puts a row at the top, loading it first when it is further than any so far. */
   async goTo(row: number) {
     const { result } = this.of;
+    const isLast = this.selection.leave();
     if (result.canPage && result.total === undefined && row >= result.known) {
       await result.pages.fetch(row, row);
       if (row >= this.of.result.known) await this.of.result.count(this.of.tab);
     }
-    // The value of a cell that is edited goes to where the cursor is, so that must not move.
-    if (this.editing.open) return;
+    // The value of a cell that is edited goes to where the cursor is, so that must not move. And who selected
+    // something else meanwhile stays there.
+    if (this.editing.open || !isLast()) return;
     const target = Math.min(row, Math.max(0, this.cells.total - 1));
     await this.view.scrollTo(target);
     this.selection.move(target, this.selection.cursor.column, false);
@@ -59,10 +61,11 @@ export class GridState {
 
   async goToEnd(column = this.selection.cursor.column) {
     const focus = this.view.focusLater();
+    const isLast = this.selection.leave();
     await this.of.result.settled;
     if (this.of.result.total === undefined) await this.of.result.count(this.of.tab);
     // As above.
-    if (this.editing.open) return;
+    if (this.editing.open || !isLast()) return;
     this.selection.move(this.cells.total - 1, column, false);
     focus();
   }
