@@ -241,10 +241,12 @@ pub async fn until(client: &Client, condition: &str) {
     panic!("this did not become true within 10 seconds: {condition}");
 }
 
-/// A condition: a statement that contains `text` is running in another session.
+/// A condition: a statement that contains `text` sleeps or waits for a lock in another session.
+/// Without such a wait it could still be read or prepared, or be over before the test goes on.
 pub fn running(text: &str) -> String {
     format!(
         "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
-         AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
+         AND state = 'active' AND (wait_event = 'PgSleep' OR wait_event_type = 'Lock')
+         AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
     )
 }

@@ -1608,13 +1608,6 @@ async fn a_type_that_changes_during_the_check_is_noticed() {
         let ((), finished) = tokio::join!(
             async {
                 until(&client, &running("rustgres_import")).await;
-                until(
-                    &client,
-                    "(SELECT count(*) = 1 FROM pg_stat_activity
-                                 WHERE application_name = 'Rustgres' AND wait_event = 'PgSleep'
-                                   AND datname = current_database())",
-                )
-                .await;
                 let change = "alter domain amount rename to old;
                               create domain amount as numeric(5,0)";
                 client.batch_execute(change).await.unwrap();
