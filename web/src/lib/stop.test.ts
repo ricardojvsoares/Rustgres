@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { ask } from "./app.svelte";
+import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { prepare } from "./export";
 import { Cells } from "./grid/cells.svelte";
@@ -364,6 +364,45 @@ test("changes that are being applied are shown as stopping", async () => {
   expect([sent, tab.stopping]).toEqual([["apply", "cancel"], true]);
   await answer.apply!();
   expect(tab.stopping).toBe(false);
+  expect(app.notice).toBe("The changes to t were applied before they could be stopped.");
+});
+
+test("a reload that waits also asks when what it may drop is being applied by then", async () => {
+  const table = tab.table!;
+  table.add();
+  const { reloaded } = await waitingReload();
+  const applied = table.apply();
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await answer.cancel!();
+  await reloaded;
+  expect(ask).toHaveBeenCalledTimes(2);
+  await answer.apply!();
+  await answer.table!();
+  await applied;
+  expect([table.saved, sent.filter((what) => what === "cancel")]).toEqual([true, ["cancel"]]);
+});
+
+test("a reload that waits asks nothing about a tab that is closed", async () => {
+  const table = tab.table!;
+  const { reloaded } = await waitingReload();
+  table.add();
+  await tab.leave();
+  await answer.cancel!();
+  await reloaded;
+  expect(ask).not.toHaveBeenCalled();
+  expect(loads()).toEqual([]);
+});
+
+test("changes that are saved after their tab was closed load nothing, and are forgotten", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  const left = tab.leave();
+  await answer.apply!();
+  await Promise.all([left, applied]);
+  await later(1000);
+  expect([table.saved, table.count, loads(), tab.failure]).toEqual([true, 0, [], null]);
 });
 
 test.each(["closed", "stopped for a logout"])("changes that were not sent yet never are when their tab is %s", async (how) => {
@@ -440,6 +479,75 @@ test("a load that cannot begin says so, and changes nothing", async () => {
   expect([table.filter, loads()]).toEqual(["", [[null, null]]]);
   await answer.table!();
   await first;
+});
+
+test("a stop also ends a reload that waits", async () => {
+  const table = tab.table!;
+  const first = table.load();
+  await later(50);
+  const next = table.reload({ filter: "one" });
+  await later(50);
+  const stopped = tab.cancel();
+  await answer.table!();
+  for (let i = 0; i < 3; i++) await answer.cancel!();
+  await Promise.all([first, next, stopped]);
+  await later(1000);
+  expect([loads(), table.filter]).toEqual([[[null, null]], ""]);
+  // What is asked for after that has nothing of it.
+  const sorted = table.nextSort("a");
+  await later(50);
+  await answer.table!();
+  await sorted;
+  expect(loads().at(-1)).toEqual([null, "a"]);
+});
+
+test("a reload can be stopped as long as it waits, also when nothing runs any more", async () => {
+  const table = tab.table!;
+  const first = table.load();
+  await later(50);
+  const next = table.reload({ filter: "one" });
+  await later(50);
+  await answer.table!();
+  // The first load has ended, and only the answer to its stop is missing.
+  expect([tab.running, tab.canStop]).toEqual([false, true]);
+  await tab.cancel();
+  expect(tab.canStop).toBe(false);
+  await answer.cancel!();
+  await Promise.all([first, next]);
+  await later(1000);
+  expect(loads()).toEqual([[null, null]]);
+});
+
+test("a stop of what loads after applying does not bring the applied changes back", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  void tab.browse({ schema: "public", table: "t", filter: null, sort: null });
+  await answer.apply!();
+  expect(table.count).toBe(0);
+  const stopped = tab.cancel();
+  await answer.table!();
+  for (let i = 0; i < 3; i++) await answer.cancel!();
+  await Promise.all([applied, stopped]);
+  await later(1000);
+  expect([table.count, loads().length]).toEqual([0, 1]);
+});
+
+test("applied changes are gone also when the rows cannot be loaded again", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  void tab.browse({ schema: "public", table: "t", filter: null, sort: null });
+  await later(50);
+  const reached = fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    url.endsWith("/cancel") ? Promise.reject(new TypeError("Failed to fetch")) : reached(url, init));
+  const failed = expect(applied).rejects.toThrow();
+  await answer.apply!();
+  await failed;
+  expect([table.count, loads().length]).toEqual([0, 1]);
 });
 
 test("a reload that waits when its tab is closed loads nothing", async () => {

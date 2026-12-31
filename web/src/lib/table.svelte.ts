@@ -50,7 +50,7 @@ export class Table {
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
   /** What the last reload asked for that still waits, with the changes of those before it. */
-  private wanted: View | undefined;
+  private wanted = $state.raw<View>();
   /** The column that these rows should have been sorted by, but that the table no longer has. */
   lostSort = $state<string>();
 
@@ -161,6 +161,16 @@ export class Table {
     if (await this.mayDiscard(AGAIN)) await this.replace(view);
   }
 
+  /** Whether a reload waits until something else has stopped. */
+  get waits() {
+    return !!this.wanted;
+  }
+
+  /** A reload that waits loads nothing any more. */
+  stopWaiting() {
+    this.wanted = undefined;
+  }
+
   /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
   private async replace(view: View = {}) {
     const mine = (this.wanted = { ...this.wanted, ...view });
@@ -168,7 +178,7 @@ export class Table {
       for (;;) {
         const { inserts, staged } = this;
         // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
-        do await this.tab().cancel();
+        do await this.tab().end();
         while (mine === this.wanted && this.tab().running);
         if (mine !== this.wanted) return;
         if (!this.applying && inserts === this.inserts && staged === this.staged) break;
@@ -441,8 +451,9 @@ export class Table {
       // Rustgres says it with this one. Anything else is the answer of something in between.
       if (reply.status !== 204) throw wordless(reply.status);
       this.saved = true;
-      // These are in the table now. That an earlier attempt could have added new rows too was said before this one.
-      this.unsure = null;
+      // They are in the table now, also when no rows are loaded after that. Applied again, new rows would be there
+      // twice. That an earlier attempt could have added them too was said before this one.
+      this.discard();
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;

@@ -223,7 +223,7 @@ class Tabs {
       throw farewell.with(e);
     }
     for (const tab of this.list) {
-      tab.end();
+      tab.close();
       tab.importing?.end();
     }
     farewell.tell();

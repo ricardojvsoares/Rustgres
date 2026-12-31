@@ -747,6 +747,26 @@ async fn doubt_costs_an_open_result_too() {
     both(|db| doubt_after(db, script, ", and its open result with it")).await;
 }
 
+/// They would run into the request that is still on its way.
+#[tokio::test]
+async fn no_changes_are_applied_in_doubt() {
+    both(|db| async move {
+        let between = Between::new(db, SslMode::Disable).await;
+        let registry = Registry::new(Limits::default());
+        let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
+        run(&s, "create table goods(a int)").await.ok();
+        between.stop_late(&s, ENDS).await.1.await.unwrap().unwrap_err();
+
+        // That nothing was saved is known, also when the connection is gone.
+        let fail = applying(&s, &["insert into goods values (1)"]).await.unwrap().unwrap_err();
+        assert_eq!((fail.0, fail.1), (None, FailKind::Connection));
+        assert!(fail.2.starts_with("Postgres did not confirm that it got the request"), "{fail:?}");
+        let count = between.db.client().await.query_one("select count(*) from goods", &[]).await;
+        assert_eq!(count.unwrap().get::<_, i64>(0), 0);
+    })
+    .await;
+}
+
 /// Nobody waits for the server, whatever the tab was doing.
 #[tokio::test]
 async fn closing_a_tab_does_not_wait_for_a_late_request() {

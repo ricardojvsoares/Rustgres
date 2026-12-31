@@ -180,7 +180,7 @@ export class Tab {
   get canStop() {
     // What ends in the browser harms nothing, so it can be stopped before it is shown.
     return this.running || this.exporting || this.loading || this.stops.size + this.unsent.size > 0
-      || !!this.table?.applying || !!this.importing?.busy;
+      || !!this.table?.applying || !!this.table?.waits || !!this.importing?.busy;
   }
 
   /** Whether the user has stopped what goes on, which can take the server a while. */
@@ -493,8 +493,14 @@ export class Tab {
     if (this.closed) throw new Error("The tab was closed.");
   }
 
-  /** Stops what goes on now, and nothing that begins later. */
+  /** Stops for the user what goes on now, and what only waits, but nothing that is asked for later. */
   async cancel() {
+    this.table?.stopWaiting();
+    await this.end();
+  }
+
+  /** Stops what goes on now, and nothing that begins later. */
+  async end() {
     if (this.importing?.busy) return this.importing.cancel();
     // Stopping rows on their way closes their result, so that is only for what the user can see.
     const { exporting, table } = this;
@@ -560,13 +566,14 @@ export class Tab {
    * Without a session, the server would open a new one for changes that it has yet to apply, so they are waited for.
    */
   async leave() {
-    this.end();
+    this.close();
     await this.stopApplying();
   }
 
   /** Ends what waits only in the browser. */
-  end() {
+  close() {
     this.closed = true;
+    this.table?.stopWaiting();
     this.stopExport?.();
     this.stopWaiting("the tab was closed");
     for (const result of this.results) result.pages.clear();
