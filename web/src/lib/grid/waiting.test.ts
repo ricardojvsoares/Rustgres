@@ -215,7 +215,7 @@ const CASES: [string, () => void, string[]][] = [
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
   }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET, QUIET]],
   ["another result of the query is shown", () => {
-    result.grid = undefined;
+    // The grid goes only a moment later.
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
     tab.results = [result, tab.shown];
   }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
@@ -365,6 +365,52 @@ test("what the user takes back in another column does not stop an action", async
   expect(cellsOf(A)).toEqual(["x", "x", "x"]);
 });
 
+test("who deletes rows and then duplicates them with others gets only the others", async () => {
+  select(ROW, A, BOTTOM);
+  const first = grid.deleteRows();
+  const second = ACTIONS.duplicating.start();
+  await soon();
+  arrive();
+  await Promise.all([first, second]);
+  // The new row of the selection, and the stored ones above the deleted ones.
+  expect(table.inserts).toHaveLength(2 + ROW - TOP);
+  expect(app.remark).toContain(`${BOTTOM - ROW + 1} rows are marked as deleted`);
+});
+
+test("a row whose deletion still waits is not duplicated either", async () => {
+  select(ROW, A, BOTTOM);
+  const first = grid.deleteRows();
+  await soon();
+  const rows = arrive;
+  // Its long value comes last.
+  hold();
+  select(ROW, B);
+  const second = grid.duplicate().then(() => "done", (e: Error) => e.message);
+  await soon();
+  rows();
+  await first;
+  arrive();
+  expect(await second).toBe("Nothing was duplicated, because this row is marked as deleted.");
+  expect(table.inserts).toHaveLength(2);
+});
+
+test("a deletion waits for the duplicate before it, which is not lost", async () => {
+  select(ROW, B);
+  const both = [grid.duplicate(), grid.deleteRows()];
+  await soon();
+  arrive();
+  // The copy pushes the row down, so what was asked for later has to be asked for again.
+  await expect(both[1]).rejects.toThrow(`Nothing was changed, ${ROWS}`);
+  await both[0];
+  expect(table.inserts).toHaveLength(3);
+});
+
+test("a paste that is refused at once leaves no note behind", async () => {
+  select(ROW, A);
+  await expect(grid.paste("")).rejects.toThrow("the clipboard holds no text");
+  expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
+});
+
 test("a copy that waits for a long value ends with its grid", async () => {
   select(ROW, A, ROW, B);
   const done = copy(grid).then(() => "done", (e: Error) => e.message);
@@ -502,17 +548,19 @@ test("whatever order the answers come in, it is as if each action had been done 
   let refused = 0;
   for (let round = 0; round < 100; round++) {
     show(4);
-    /** Opens the way for a page. */
+    /** Opens the way for a page, or for long values instead of the first one, which is here. */
     const gates = new Map<number, () => void>();
-    const doors = [1, 2, 3].map((page) => new Promise<void>((open) => gates.set(page, open)));
-    const rowsAt = (offset: number) => {
+    const doors = [0, 1, 2, 3].map((page) => new Promise<void>((open) => gates.set(page, open)));
+    const answer = (url: string) => {
+      if (url.endsWith("/cells")) return Response.json({ values: [["long"]] });
+      const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
       const lines = [...Array.from({ length: PAGE }, (_, i) => row(offset + i)), { type: "tx", state: "auto" }];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
     };
     vi.stubGlobal("fetch", async (url: string) => {
       const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
-      await doors[offset / PAGE - 1];
-      return rowsAt(offset);
+      await doors[offset / PAGE];
+      return answer(url);
     });
     const open = async (page: number) => {
       gates.get(page)!();
@@ -542,7 +590,7 @@ test("whatever order the answers come in, it is as if each action had been done 
 
     // The same without a wait, in the order that they were asked for, and without those that did nothing.
     show(4);
-    vi.stubGlobal("fetch", async (url: string) => rowsAt(Number(new URL(url, "http://x").searchParams.get("offset"))));
+    vi.stubGlobal("fetch", async (url: string) => answer(url));
     for (const step of steps) {
       if (step.end !== "done") {
         refused++;

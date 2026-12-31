@@ -348,7 +348,7 @@ test("nothing is filled when one of the cells was changed meanwhile", async ({ w
   expect(await backend.sql("select id, name from many where name not like 'name %' or name = 'name 1'")).toEqual([["1", "name 1"], ["6", "mine"]]);
 });
 
-test("logging out while the last row is looked for says nothing afterwards", async ({ workspace: page, backend }) => {
+test("closing the tab while the last row is looked for says nothing afterwards", async ({ workspace: page, backend }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await open(page, backend, MANY, "many");
@@ -356,12 +356,12 @@ test("logging out while the last row is looked for says nothing afterwards", asy
   const { asked, go } = await hold(page, /\/count/);
   await page.keyboard.press("Control+End");
   await asked;
-  await command(page, "Log out");
-  await expect(page.getByLabel("Password")).toBeVisible();
+  const closed = page.waitForResponse((response) => response.request().method() === "DELETE");
+  await page.keyboard.press("Alt+w");
+  await closed;
   go();
   await page.unrouteAll({ behavior: "wait" });
   await page.waitForTimeout(300);
-  // The login has an empty one of its own.
-  expect((await alert(page).allTextContents()).join("").trim()).toBe("");
+  await expect(alert(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
