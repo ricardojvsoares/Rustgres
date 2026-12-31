@@ -157,6 +157,30 @@ test("a key confirmed for one address does not count for the next one", async ({
   expect(sent).toEqual([null, inFile(hostB!), inFile(hostA!)]);
 });
 
+test("when a key changes again in the same form, the last answer counts", async ({ page, backend }) => {
+  await login(page);
+  await fillDatabase(page, backend);
+  await fillServer(page);
+  await privateKey(page).fill("not opened here");
+  const sent: (string | null)[] = [];
+  await page.route("**/connections/test", async (route) => {
+    const { host, port, approvedKey } = route.request().postDataJSON().ssh;
+    sent.push(approvedKey);
+    const next = [null, "first"].indexOf(approvedKey);
+    if (next < 0) return route.fulfill({ json: { version: "19" } });
+    const key = ["first", "second"][next]!;
+    const sshKey = { host, port, jump: null, kind: "ED25519", fingerprint: `SHA256:${key}`, key, previous: null };
+    await route.fulfill({ status: 409, json: { error: { code: "ssh_key_unknown", message: "Another key." }, sshKey } });
+  });
+  await button(page, "Test").click();
+  await expect(question(page)).toContainText("SHA256:first");
+  await accept(page);
+  await expect(question(page)).toContainText("SHA256:second");
+  await accept(page);
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  expect(sent).toEqual([null, "first", "second"]);
+});
+
 test("a changed key stops everything, and only the form can replace it", async ({ page, backend }) => {
   const [key, hostA, hostB] = await made(backend, KEY, HOST_A, HOST_B);
   await connectThrough(backend, { privateKey: key, approvedKey: hostB });

@@ -281,6 +281,7 @@ test("a file for a jump host that is gone lands at no other server", async ({ pa
   await expect(one.port).toHaveValue("22");
   await expect(one.host).toHaveValue("localhost");
   await expect(one.key).toHaveValue("");
+  await expect(one.group).not.toContainText("Read from id.");
   await expect(fields(page, "SSH server").key).toHaveValue("");
 });
 

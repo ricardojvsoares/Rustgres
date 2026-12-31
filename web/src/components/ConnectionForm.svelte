@@ -204,8 +204,9 @@
     attempt(async (content) => {
       if (editing) {
         const change = () => call("PUT", `/connections/${editing.id}`, content);
-        // Only a test can ask whether the key of an SSH server is the right one.
-        if (tunnel && ways(servers).some((way) => !knownKey(way, saved, confirmed))) await check(content);
+        // Only a test can ask whether the key of an SSH server is the right one. The last one is known only if
+        // all before it are.
+        if (tunnel && !knownKey(servers, saved, confirmed)) await check(content);
         try {
           await change();
         } catch (e) {
