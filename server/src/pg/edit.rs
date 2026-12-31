@@ -38,8 +38,7 @@ pub struct Sort {
     pub descending: bool,
 }
 
-/// The query behind a table tab. When `editable`, a last column holds each row's version: its `xmin`, and
-/// where the row is when tables that inherit from this one could have others with the same key.
+/// The query behind a table tab. When `editable`, a last column holds each row's version: see `Version`.
 pub fn select_sql(
     meta: &TableMeta,
     editable: bool,
@@ -47,11 +46,8 @@ pub fn select_sql(
     sort: Option<&Sort>,
 ) -> Result<String, String> {
     let mut columns: Vec<String> = meta.columns.iter().map(|c| quote(&c.name)).collect();
-    let twins = !meta.heirs.is_empty();
     if editable {
-        // A table that inherits has no key of its own, so even the table and the key are not enough.
-        let place = if twins { " || ' ' || tableoid || ' ' || ctid" } else { "" };
-        columns.push(format!("xmin::text{place}"));
+        columns.push("xmin::text || ' ' || tableoid || ' ' || ctid".into());
     }
     let mut sql = format!("SELECT {} FROM {}", columns.join(", "), target(meta));
     if let Some(filter) = filter.filter(|text| !text.trim().is_empty()) {
@@ -65,7 +61,7 @@ pub fn select_sql(
     }
     let key = meta.primary_key.iter().filter(|name| sort.is_none_or(|s| s.column != **name));
     order.extend(key.map(|name| quote(name)));
-    if twins && !meta.primary_key.is_empty() {
+    if meta.twins && !meta.primary_key.is_empty() {
         order.push("tableoid".into());
     }
     if !order.is_empty() {
@@ -75,7 +71,7 @@ pub fn select_sql(
 }
 
 /// One staged change. `key` holds the original primary key, in key order, and `xmin` the row's version as
-/// it was read: see `select_sql`.
+/// it was read: see `Version`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Change {
@@ -150,36 +146,79 @@ fn assignments(
     Ok(meta.columns.iter().filter_map(value).collect())
 }
 
-/// Matches the row only while it is unchanged since it was read.
-fn same_row(meta: &TableMeta, key: &[String], version: &str) -> Result<String, String> {
+/// What makes a row that was read the only one: the transaction that wrote it, the table that holds it,
+/// and its place there. The key alone does not. Its text can stand for another value than the one it was
+/// written from, such as a rounded float, and rows that were written together share their `xmin`.
+struct Version<'a> {
+    xmin: &'a str,
+    table: u32,
+    ctid: &'a str,
+}
+
+impl Version<'_> {
+    fn read(text: &str) -> Result<Version<'_>, String> {
+        let mut parts = text.split(' ');
+        let mut read = || {
+            let (xmin, table, ctid) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(Version { xmin, table: table.parse().ok()?, ctid })
+        };
+        // The page can be older than the server.
+        read().ok_or_else(|| "These rows were read by an older Rustgres. Reload the page.".into())
+    }
+
+    /// Matches the row only while it is unchanged, and where it was.
+    fn condition(&self, meta: &TableMeta) -> String {
+        let table = match meta.holders.get(&self.table) {
+            Some((schema, name)) => {
+                let name = format!("{}.{}", quote(schema), quote(name));
+                format!("tableoid = {}::regclass AND ", literal(&name))
+            }
+            None if self.table == meta.oid => String::new(),
+            None => format!("tableoid = '{}' AND ", self.table),
+        };
+        format!("{table}ctid = {} AND xmin = {}", literal(self.ctid), literal(self.xmin))
+    }
+}
+
+/// Matches the key as it was shown.
+fn same_key(meta: &TableMeta, key: &[String]) -> Result<String, String> {
     if key.is_empty() || key.len() != meta.primary_key.len() {
         return Err("The table's primary key has changed. Reload the table.".into());
     }
     let parts = meta.primary_key.iter().zip(key);
-    let mut parts: Vec<String> =
+    let parts: Vec<String> =
         parts.map(|(name, value)| format!("{} = {}", quote(name), literal(value))).collect();
-    let mut version = version.splitn(3, ' ');
-    let xmin = version.next().unwrap_or_default();
-    if let (Some(table), Some(ctid)) = (version.next(), version.next()) {
-        let name = table.parse().ok().and_then(|oid| meta.heirs.get(&oid));
-        let table = name.map_or_else(
-            || literal(table),
-            |(schema, name)| {
-                format!("{}::regclass", literal(&format!("{}.{}", quote(schema), quote(name))))
-            },
-        );
-        parts.push(format!("tableoid = {table} AND ctid = {}", literal(ctid)));
-    } else if !meta.heirs.is_empty() {
-        return Err("Other tables inherit from this one now. Reload the table.".into());
-    }
-    parts.push(format!("xmin = {}", literal(xmin)));
     Ok(parts.join(" AND "))
+}
+
+fn same_row(meta: &TableMeta, key: &[String], version: &str) -> Result<String, String> {
+    let version = Version::read(version)?;
+    Ok(format!("{} AND {}", same_key(meta, key)?, version.condition(meta)))
+}
+
+/// A query that finds the row of a change only when Postgres reads its key as another value than the one
+/// it was written from.
+pub fn misread(meta: &TableMeta, change: &Change) -> Option<String> {
+    let (Change::Update { key, xmin, .. } | Change::Delete { key, xmin }) = change else {
+        return None;
+    };
+    let place = Version::read(xmin).ok()?.condition(meta);
+    // Another row can be there by now, but it does not look the same.
+    let shown = meta.primary_key.iter().zip(key);
+    let shown: Vec<String> =
+        shown.map(|(name, value)| format!("{}::text = {}", quote(name), literal(value))).collect();
+    Some(format!(
+        "SELECT 1 FROM {} WHERE {place} AND {} AND ({}) IS NOT TRUE",
+        target(meta),
+        shown.join(" AND "),
+        same_key(meta, key).ok()?
+    ))
 }
 
 /// Why changes were not applied, as far as anybody can know.
 #[derive(Debug)]
 pub enum ApplyFail {
-    /// Nothing was applied, because the row was changed or deleted since it was read.
+    /// Nothing was applied, because the row was not found as it was read.
     Conflict { index: usize },
     /// Nothing was applied. `index` is there only when that statement is at fault.
     Error { index: Option<usize>, error: Box<PgFail> },

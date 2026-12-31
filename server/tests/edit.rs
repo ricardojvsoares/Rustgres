@@ -1,6 +1,10 @@
 mod common;
 
-use common::{TestDb, app::App, both, collect};
+use common::{
+    TestDb,
+    app::{App, connected, form},
+    both, collect,
+};
 use rustgres::{
     pg::{
         catalog::{self, TableMeta},
@@ -24,12 +28,14 @@ fn changes(value: Value) -> Vec<Change> {
     serde_json::from_value(value).unwrap()
 }
 
-fn update(key: &str, xmin: &str, set: Value) -> Value {
-    json!({ "type": "update", "key": [key], "xmin": xmin, "set": set })
+fn update(key: &str, version: &str, set: Value) -> Value {
+    json!({ "type": "update", "key": [key], "xmin": version, "set": set })
 }
 
-async fn xmin(db: &TestDb, table: &str, id: i32) -> String {
-    let sql = format!("select xmin::text from {table} where id = {id}");
+/// The version of a row, as the page gets it.
+async fn version(db: &TestDb, table: &str, id: i32) -> String {
+    let sql =
+        format!("select xmin::text || ' ' || tableoid || ' ' || ctid from {table} where id = {id}");
     db.client().await.query_one(&sql, &[]).await.unwrap().get(0)
 }
 
@@ -122,14 +128,15 @@ async fn sql_is_exact() {
             .await
             .unwrap();
         let meta = meta(&db, "t").await;
+        let seen = format!("123 {} (0,5)", meta.oid);
         let sql = |change: Value| edit_sql(&meta, &changes(json!([change]))).map(|mut s| s.remove(0));
         assert_eq!(
-            sql(update("7", "123", json!({ "na\"me": "O'Brien" }))).unwrap(),
-            r#"UPDATE "public"."t" SET "na""me" = 'O''Brien' WHERE "id" = '7' AND xmin = '123'"#
+            sql(update("7", &seen, json!({ "na\"me": "O'Brien" }))).unwrap(),
+            r#"UPDATE "public"."t" SET "na""me" = 'O''Brien' WHERE "id" = '7' AND ctid = '(0,5)' AND xmin = '123'"#
         );
         assert_eq!(
-            sql(update("7", "123", json!({ "na\"me": null, "n": "1" }))).unwrap(),
-            r#"UPDATE "public"."t" SET "na""me" = NULL, "n" = '1' WHERE "id" = '7' AND xmin = '123'"#
+            sql(update("7", &seen, json!({ "na\"me": null, "n": "1" }))).unwrap(),
+            r#"UPDATE "public"."t" SET "na""me" = NULL, "n" = '1' WHERE "id" = '7' AND ctid = '(0,5)' AND xmin = '123'"#
         );
         assert_eq!(
             sql(json!({ "type": "insert", "values": { "id": "1", "na\"me": "a\\b" } })).unwrap(),
@@ -140,17 +147,17 @@ async fn sql_is_exact() {
             r#"INSERT INTO "public"."t" DEFAULT VALUES"#
         );
         assert_eq!(
-            sql(json!({ "type": "delete", "key": ["7"], "xmin": "123" })).unwrap(),
-            r#"DELETE FROM "public"."t" WHERE "id" = '7' AND xmin = '123'"#
+            sql(json!({ "type": "delete", "key": ["7"], "xmin": seen })).unwrap(),
+            r#"DELETE FROM "public"."t" WHERE "id" = '7' AND ctid = '(0,5)' AND xmin = '123'"#
         );
         for (column, set) in [("gone", json!({ "gone": "1" })), ("auto", json!({ "auto": "1" })),
             ("twice", json!({ "twice": "1" }))]
         {
-            let error = sql(update("7", "123", set)).unwrap_err();
+            let error = sql(update("7", &seen, set)).unwrap_err();
             assert!(error.contains(column), "{error}");
         }
-        assert!(sql(json!({ "type": "delete", "key": [], "xmin": "1" })).is_err());
-        assert!(sql(update("7", "1", json!({}))).is_err());
+        assert!(sql(json!({ "type": "delete", "key": [], "xmin": seen })).is_err());
+        assert!(sql(update("7", &seen, json!({}))).is_err());
         assert!(edit_sql(&meta, &[]).is_err());
     })
     .await;
@@ -204,7 +211,7 @@ async fn apply_is_atomic() {
     both(|db| async move {
         db.client().await.batch_execute(PEOPLE).await.unwrap();
         let (s, table) = (db.session().await, meta(&db, "t").await);
-        let [x1, x2] = [xmin(&db, "t", 1).await, xmin(&db, "t", 2).await];
+        let [x1, x2] = [version(&db, "t", 1).await, version(&db, "t", 2).await];
         let bad = json!([
             update("1", &x1, json!({ "name": "z" })),
             update("2", &x2, json!({ "n": "-1" }))
@@ -234,7 +241,7 @@ async fn too_long_values_are_errors() {
     both(|db| async move {
         db.client().await.batch_execute(PEOPLE).await.unwrap();
         let (s, table) = (db.session().await, meta(&db, "t").await);
-        let long = json!([update("1", &xmin(&db, "t", 1).await, json!({ "name": "too long" }))]);
+        let long = json!([update("1", &version(&db, "t", 1).await, json!({ "name": "too long" }))]);
         match s.apply(&edit_sql(&table, &changes(long)).unwrap()).await {
             Err(ApplyFail::Error { index: Some(0), error }) => {
                 assert_eq!(error.sqlstate.as_deref(), Some("22001"));
@@ -252,7 +259,7 @@ async fn changed_and_deleted_rows_conflict() {
         let (s, table) = (db.session().await, meta(&db, "t").await);
         let mut seen = Vec::new();
         for id in 1..=3 {
-            seen.push(xmin(&db, "t", id).await);
+            seen.push(version(&db, "t", id).await);
         }
         db.client().await.batch_execute("update t set n = 7 where id = 2").await.unwrap();
         db.client().await.batch_execute("delete from t where id = 3").await.unwrap();
@@ -288,7 +295,7 @@ async fn values_of_every_type_survive() {
             "z": "2026-12-21 10:11:12.123456+00", "m": "sad", "n": "12345678901234567890.123456789",
             "d": "0.1", "s": "é\n😀 'x' \\n",
         });
-        let edits = json!([update("1", &xmin(&db, "t", 1).await, set.clone())]);
+        let edits = json!([update("1", &version(&db, "t", 1).await, set.clone())]);
         s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
         let sql = select_sql(&table, true, None, None).unwrap();
         let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
@@ -428,7 +435,7 @@ async fn a_row_with_a_twin_conflicts_once_it_was_changed() {
 }
 
 #[tokio::test]
-async fn only_tables_that_others_inherit_from_say_where_a_row_is() {
+async fn a_statement_names_the_table_of_a_row_where_there_are_several() {
     both(|db| async move {
         let client = db.client().await;
         client.batch_execute(FAMILY).await.unwrap();
@@ -440,7 +447,7 @@ async fn only_tables_that_others_inherit_from_say_where_a_row_is() {
             edit_sql(table, &changes(json!([update("1", version, json!({ "b": "x" }))])))
                 .map(|mut sql| sql.remove(0))
         };
-        let xmin = xmin(&db, "t", 2).await;
+        let xmin = values(&db, "select xmin::text from t where id = 2").await.remove(0);
         let row = |name: &str| format!("(select ctid::text from t where a = '{name}')");
         let [top, last] = [row("top"), row("last")];
         let places = values(&db, &format!("select unnest(array[{top}, {last}])")).await;
@@ -462,15 +469,13 @@ async fn only_tables_that_others_inherit_from_say_where_a_row_is() {
         assert!(read.ends_with(r#" ORDER BY "id", tableoid"#), "{read}");
         // A table that the user may not name is found by its number.
         let oid = values(&db, "select tableoid::text from t where a = 'last'").await.remove(0);
-        table.heirs.remove(&oid.parse().unwrap()).unwrap();
+        table.holders.remove(&oid.parse().unwrap()).unwrap();
         let numbered = sql(&table, &of("last")).unwrap();
         assert!(numbered.contains(&format!("AND tableoid = '{oid}' AND")), "{numbered}");
         s.apply(&[numbered]).await.unwrap();
         assert_eq!(values(&db, "select a from t where b = 'x'").await, ["last"]);
-        // The rows were read before another table inherited from this one.
-        assert!(sql(&table, &xmin).unwrap_err().contains("Reload the table"));
 
-        // The key alone is enough for the last of them, for a table on its own and for one with partitions.
+        // A table on its own has one place only, and so has a partition.
         client
             .batch_execute(
                 "create table single(like t including all); create table parts(like t including all) partition by list (id);
@@ -478,14 +483,108 @@ async fn only_tables_that_others_inherit_from_say_where_a_row_is() {
             )
             .await
             .unwrap();
-        for name in ["single", "parts", "part"] {
-            let table = meta(&db, name).await;
-            assert!(table.heirs.is_empty());
-            let read = select_sql(&table, true, None, None).unwrap();
-            assert_eq!(read, format!(r#"SELECT "id", "a", "b", xmin::text FROM "public"."{name}" ORDER BY "id""#));
-            let sql = sql(&table, "7").unwrap();
-            assert!(sql.ends_with(r#"WHERE "id" = '1' AND xmin = '7'"#), "{sql}");
+        let read = |name: &str, order: &str| {
+            format!(
+                r#"SELECT "id", "a", "b", xmin::text || ' ' || tableoid || ' ' || ctid FROM "public"."{name}" ORDER BY {order}"#
+            )
+        };
+        let [single, parts, part] =
+            [meta(&db, "single").await, meta(&db, "parts").await, meta(&db, "part").await];
+        for table in [&single, &part] {
+            assert_eq!(select_sql(table, true, None, None).unwrap(), read(&table.name, r#""id""#));
+            let sql = sql(table, &format!("7 {} (0,1)", table.oid)).unwrap();
+            assert!(sql.ends_with(r#"WHERE "id" = '1' AND ctid = '(0,1)' AND xmin = '7'"#), "{sql}");
         }
+        assert_eq!(select_sql(&parts, true, None, None).unwrap(), read("parts", r#""id""#));
+        let seen = format!("7 {} (0,1)", part.oid);
+        let whole = r#"WHERE "id" = '1' AND tableoid = '"public"."part"'::regclass AND ctid = '(0,1)' AND xmin = '7'"#;
+        assert!(sql(&parts, &seen).unwrap().ends_with(whole));
+
+        // The rows were read before another table inherited from this one.
+        let seen = format!("7 {} (0,1)", single.oid);
+        client.batch_execute("create table later() inherits (single)").await.unwrap();
+        let sql = sql(&meta(&db, "single").await, &seen).unwrap();
+        assert!(sql.contains(r#"AND tableoid = '"public"."single"'::regclass AND"#), "{sql}");
+        for old in ["7", "7 1", "", "7 x (0,1)"] {
+            let edits = changes(json!([update("1", old, json!({ "b": "x" }))]));
+            assert!(edit_sql(&single, &edits).unwrap_err().contains("Reload the page"), "{old}");
+        }
+    })
+    .await;
+}
+
+/// A change can move another row that was not written yet. Its version is then not the one that was read.
+#[tokio::test]
+async fn a_row_that_an_earlier_change_moved_is_not_written() {
+    let function = "create or replace function move() returns trigger language plpgsql as
+        $$ begin update t set b = 'moved' where id = 2; return null; end $$";
+    let movers = [
+        format!("{function}; create trigger m after update on t for each row when (new.id = 1) execute function move()"),
+        format!("{function}; create table noted(id int); create trigger m after insert on noted for each row execute function move();
+            create rule m as on update to t where old.id = 1 do also insert into noted values (old.id)"),
+    ];
+    both(move |db| async move {
+        let client = db.client().await;
+        for mover in movers {
+            client
+                .batch_execute(&format!(
+                    "drop table if exists t; create table t(id int primary key, a text, b text);
+                     insert into t select g, 'old', 'old' from generate_series(1, 3) g; {mover}"
+                ))
+                .await
+                .unwrap();
+            let (s, table) = (db.session().await, meta(&db, "t").await);
+            let seen = [version(&db, "t", 1).await, version(&db, "t", 2).await];
+            let edits = json!([
+                update("1", &seen[0], json!({ "a": "new" })),
+                update("2", &seen[1], json!({ "a": "new" })),
+            ]);
+            let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
+            assert!(matches!(result, Err(ApplyFail::Conflict { index: 1 })), "{result:?}");
+            let left = "select concat(id, a, b) from t order by id";
+            assert_eq!(values(&db, left).await, ["1oldold", "2oldold", "3oldold"]);
+
+            // In the other order nothing stands in the way.
+            let edits = json!([
+                update("2", &seen[1], json!({ "a": "new" })),
+                update("1", &seen[0], json!({ "a": "new" })),
+            ]);
+            s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await.unwrap();
+            assert_eq!(values(&db, left).await, ["1newold", "2newmoved", "3oldold"]);
+        }
+    })
+    .await;
+}
+
+/// `CLUSTER` keeps `xmin`, as `VACUUM FULL` does, and here it puts another row into the place that was read.
+#[tokio::test]
+async fn a_row_that_was_moved_is_not_taken_for_the_one_in_its_place() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(PEOPLE).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let table = json!({ "connectionId": id, "schema": "public", "table": "t" });
+        let row = version(&db, "t", 1).await;
+        client
+            .batch_execute("create index back on t(id desc); cluster t using back")
+            .await
+            .unwrap();
+        let [xmin, _, ctid] = row.split(' ').collect::<Vec<_>>()[..] else { panic!("{row}") };
+        let there = format!("select id::text from t where xmin = '{xmin}' and ctid = '{ctid}'");
+        assert_eq!(values(&db, &there).await, ["3"]);
+        for change in [
+            update("1", &row, json!({ "name": "mine" })),
+            json!({ "type": "delete", "key": ["1"], "xmin": row }),
+        ] {
+            let mut edits = table.clone();
+            edits["changes"] = json!([change]);
+            let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+            edits["digest"] = review["digest"].clone();
+            let refused = app.post("/api/tabs/t/edits/apply", edits).await;
+            assert_eq!(refused.json()["error"]["code"], "row_conflict");
+            assert!(refused.json()["error"]["message"].as_str().unwrap().contains("moved"));
+        }
+        assert_eq!(values(&db, "select name from t order by id").await, ["a", "b", "c"]);
     })
     .await;
 }
@@ -552,7 +651,7 @@ async fn an_open_transaction_refuses_edits() {
         db.client().await.batch_execute(PEOPLE).await.unwrap();
         let (s, table) = (db.session().await, meta(&db, "t").await);
         common::run(&s, "begin").await.ok();
-        let edits = json!([update("1", &xmin(&db, "t", 1).await, json!({ "n": "5" }))]);
+        let edits = json!([update("1", &version(&db, "t", 1).await, json!({ "n": "5" }))]);
         let result = s.apply(&edit_sql(&table, &changes(edits)).unwrap()).await;
         assert!(matches!(result, Err(ApplyFail::Error { .. })));
         assert_eq!(s.tx(), Tx::Open);
@@ -638,7 +737,7 @@ async fn tables_are_edited_over_http() {
         assert_eq!(again.json()["index"], 0);
 
         let mut bad = edits("0");
-        bad["changes"][0]["xmin"] = json!(xmin(&db, "t", 3).await);
+        bad["changes"][0]["xmin"] = json!(version(&db, "t", 3).await);
         bad["digest"] = reviewed(bad.clone()).await;
         let failed = app.post("/api/tabs/t/edits/apply", bad).await;
         assert_eq!((failed.status.as_u16(), &failed.json()["index"]), (422, &json!(0)));
@@ -655,6 +754,81 @@ async fn tables_are_edited_over_http() {
         let out = app.post("/api/tabs/u/table", open).await.ok().lines().ok();
         assert_eq!(out.0[0]["editable"], false);
         assert_eq!(out.rows()[0].as_array().unwrap().len(), 3);
+    })
+    .await;
+}
+
+/// How a session is set up, and what fills `t(k, a)`: a key, and the name of the row.
+const SETTINGS: [(&str, &str, &str); 4] = [
+    (
+        "extra_float_digits = 0",
+        "float8",
+        "values (0.3::float8, 'first'), (0.30000000000000004, 'second')",
+    ),
+    ("timezone = 'Asia/Kolkata'", "timestamptz", HALF_HOURS),
+    ("timezone = 'Asia/Shanghai'", "timestamptz", HALF_HOURS),
+    ("timezone = 'America/New_York'", "timestamptz", HALF_HOURS),
+];
+
+/// In New York, the first hours have the hour that comes twice.
+const HALF_HOURS: &str = "select '2026-11-01 04:00+00'::timestamptz + g * interval '30 minutes', g
+    from generate_series(0, 40) g";
+
+/// All rows were written together, so they share their `xmin`. The text of a key can stand for another
+/// value than the one it was written from.
+#[tokio::test]
+async fn a_change_reaches_the_row_that_was_shown_or_none() {
+    both(|db| async move {
+        let client = db.client().await;
+        let name = &db.config.database;
+        client
+            .batch_execute(&format!("alter database \"{name}\" set datestyle = 'SQL, DMY'"))
+            .await
+            .unwrap();
+        let (mut wrong, mut misread) = (Vec::new(), Vec::new());
+        for (setting, type_name, rows) in SETTINGS {
+            let mut refused = 0;
+            client
+                .batch_execute(&format!(
+                    "alter database \"{name}\" set {setting}; drop table if exists t;
+                     create table t(k {type_name} primary key, a text, b text); insert into t {rows}"
+                ))
+                .await
+                .unwrap();
+            // The settings are read when a connection begins.
+            let app = App::new().login().await;
+            let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
+            let table = json!({ "connectionId": id, "schema": "public", "table": "t" });
+            let count: usize = values(&db, "select count(*)::text from t").await[0].parse().unwrap();
+            for place in 0..count {
+                client.batch_execute(&format!("truncate t; insert into t {rows}")).await.unwrap();
+                let out = app.post("/api/tabs/t/table", table.clone()).await.ok().lines().ok();
+                let row = out.rows()[place];
+                let mut edits = table.clone();
+                edits["changes"] = json!([{ "type": "update", "key": [row[0]], "xmin": row[3],
+                    "set": { "b": "mine" } }]);
+                let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+                edits["digest"] = review["digest"].clone();
+                let applied = app.post("/api/tabs/t/edits/apply", edits).await;
+                let reached = values(&db, "select a from t where b = 'mine'").await;
+                let expected: &[&str] =
+                    if applied.status == 204 { &[row[1].as_str().unwrap()] } else { &[] };
+                // Nobody else has changed anything here.
+                if applied.status != 204 {
+                    let answer = applied.json();
+                    let told = (&answer["error"]["code"], &answer["index"]);
+                    assert_eq!(told, (&json!("key_misread"), &json!(0)), "{setting}: {row}");
+                    refused += 1;
+                }
+                if reached != expected {
+                    wrong.push(format!("{setting}: {} {} reached {reached:?}", row[1], row[0]));
+                }
+            }
+            misread.push(refused);
+        }
+        assert!(wrong.is_empty(), "{} rows: {:#?}", wrong.len(), wrong.iter().step_by(12).collect::<Vec<_>>());
+        // Newer versions read an abbreviation in the time zone of the session first.
+        assert_eq!(misread, if db.version == 15 { [1, 41, 41, 0] } else { [1, 0, 0, 0] });
     })
     .await;
 }

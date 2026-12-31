@@ -1415,6 +1415,13 @@ impl Session {
         go_on()
     }
 
+    /// Whether a query finds a row. Without an answer, it does not.
+    pub async fn finds(&self, query: &str) -> bool {
+        let Ok(_state) = self.start().await else { return false };
+        let Ok(messages) = self.client.simple_query(query).await else { return false };
+        messages.iter().any(|message| matches!(message, SimpleQueryMessage::Row(_)))
+    }
+
     /// Refuses everything that has not begun, and stops what has.
     pub async fn end(&self, why: &'static str) {
         let _ = self.ended.set(why);

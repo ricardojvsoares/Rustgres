@@ -138,14 +138,15 @@ async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
 }
 
 async fn changes(db: &TestDb, ids: &[i32]) -> Value {
-    let rows = "select xmin::text from t where id = $1";
+    let rows = "select xmin::text || ' ' || tableoid || ' ' || ctid from t where id = $1";
     let client = db.client().await;
     let mut changes = Vec::new();
     for id in ids {
-        let xmin: String = client.query_one(rows, &[id]).await.unwrap().get(0);
+        let version: String = client.query_one(rows, &[id]).await.unwrap().get(0);
         let set = json!({ "a": format!("new {id}") });
-        changes
-            .push(json!({ "type": "update", "key": [id.to_string()], "xmin": xmin, "set": set }));
+        changes.push(
+            json!({ "type": "update", "key": [id.to_string()], "xmin": version, "set": set }),
+        );
     }
     json!(changes)
 }
