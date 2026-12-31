@@ -266,7 +266,11 @@ test("the whole menu can be reached in a small window", async ({ workspace: page
   await page.setViewportSize({ width: 800, height: 420 });
   await select(page, [0, 1]);
   await page.keyboard.press("Shift+F10");
+  // The mouse still rests where the menu is now, and must not take the focus from the keys.
+  await expect(menuItem(page, "Copy cell")).toBeFocused();
   await page.keyboard.press("End");
   await expect(menuItem(page, "Delete row")).toBeFocused();
   await expect(menuItem(page, "Delete row")).toBeInViewport({ ratio: 1 });
+  await menuItem(page, "Duplicate row").hover();
+  await expect(menuItem(page, "Duplicate row")).toBeFocused();
 });

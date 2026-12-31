@@ -83,7 +83,7 @@
         aria-disabled={item.disabled}
         aria-keyshortcuts={item.shortcut?.replace("Ctrl", "Control")}
         onclick={() => choose(item)}
-        onpointerenter={(event) => event.currentTarget.focus()}
+        onpointermove={(event) => event.currentTarget.focus()}
       >
         {#if item.icon}<Icon name={item.icon} />{:else}<span class="gap"></span>{/if}
         <span class="label">{item.label}</span>
