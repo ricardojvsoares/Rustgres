@@ -188,6 +188,13 @@ async fn table_queries_filter_and_sort() {
         assert_eq!(ids(Some("  "), sort("id", true)).await, ["4", "3", "2", "1"]);
         assert!(select_sql(&table, true, None, sort("nope", true).as_ref()).is_err());
 
+        // Postgres gives this name to a column that has none.
+        let unnamed = r#"create table u(id int primary key, "?column?" int); insert into u values (1, 2), (2, 1)"#;
+        db.client().await.batch_execute(unnamed).await.unwrap();
+        let sql = select_sql(&meta(&db, "u").await, true, None, sort("?column?", false).as_ref());
+        let out = collect(|out| s.browse(sql.unwrap(), 1, vec![], out)).await.ok();
+        assert_eq!(out.rows()[0][0], "2");
+
         let attack = select_sql(&table, true, Some("true); drop table t; --"), None).unwrap();
         let out = collect(|out| s.browse(attack, 0, vec![], out)).await;
         assert_eq!(out.all("failed").len(), 1);
@@ -485,7 +492,7 @@ async fn a_statement_names_the_table_of_a_row_where_there_are_several() {
             .unwrap();
         let read = |name: &str, order: &str| {
             format!(
-                r#"SELECT "id", "a", "b", xmin::text || ' ' || tableoid || ' ' || ctid FROM "public"."{name}" ORDER BY {order}"#
+                r#"SELECT "id", "a", "b", xmin::text || ' ' || tableoid || ' ' || ctid AS xmin FROM "public"."{name}" ORDER BY {order}"#
             )
         };
         let [single, parts, part] =

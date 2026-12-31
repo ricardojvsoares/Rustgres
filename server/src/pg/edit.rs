@@ -47,7 +47,8 @@ pub fn select_sql(
 ) -> Result<String, String> {
     let mut columns: Vec<String> = meta.columns.iter().map(|c| quote(&c.name)).collect();
     if editable {
-        columns.push("xmin::text || ' ' || tableoid || ' ' || ctid".into());
+        // The table cannot have a column of this name, so nothing else is meant when it is sorted.
+        columns.push("xmin::text || ' ' || tableoid || ' ' || ctid AS xmin".into());
     }
     let mut sql = format!("SELECT {} FROM {}", columns.join(", "), target(meta));
     if let Some(filter) = filter.filter(|text| !text.trim().is_empty()) {
