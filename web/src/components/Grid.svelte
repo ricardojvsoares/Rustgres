@@ -159,7 +159,7 @@
     style:left="{columns.lefts[i]}px"
     style:width="{columns.widths[i]}px"
     onpointerdown={(event) => press(event, r, i)}
-    onpointerenter={(event) => event.buttons === 1 && selection.move(r, i, true)}
+    onpointerenter={(event) => event.buttons === 1 && !editing.open && selection.move(r, i, true)}
     oncontextmenu={(event) => rightClick(event, r, i)}
     ondblclick={() => report(cells.editable ? editing.edit() : grid.viewValue())}>{cell === undefined ? (r < cells.lead ? "default" : "") : cells.text(cell, i).slice(0, 300)}</span
   >

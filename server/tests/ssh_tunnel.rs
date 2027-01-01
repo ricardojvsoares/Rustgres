@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{running, until},
+    app::{Hold, running, until},
     both, both_with_tls, collect,
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
@@ -141,14 +141,15 @@ async fn a_late_request_does_not_stop_the_next_statement() {
 
             // A tab has nobody who waits for that, because the statement ends by itself.
             let session = db.session().await;
-            let sleeping = "select pg_sleep(0.3), g from generate_series(1, 1) g";
+            let hold = Hold::new(&db).await;
             let ends = async {
-                run(&session, sleeping).await;
+                run(&session, "select held(), g from generate_series(1, 1) g").await;
                 run(&session, "select pg_sleep(1)").await.ok();
             };
             let stop = async {
-                until(&db.client().await, &running("FETCH 10 ")).await;
+                hold.until_reached().await;
                 let _ = timeout(Duration::from_millis(10), session.cancel()).await;
+                hold.release().await;
             };
             tokio::join!(ends, stop);
         }
@@ -485,9 +486,10 @@ async fn a_tunnel_lost_during_commit() {
 /// Sends rows until something goes wrong, and returns what the user reads.
 async fn send_until_it_fails(import: &rustgres::pg::import::Import) -> String {
     let part = format!("{}\n", "x".repeat(1000)).repeat(1000);
-    import.part(0, format!("a\n{part}").as_bytes()).await.unwrap();
-    for number in 1.. {
-        match import.part(number, part.as_bytes()).await {
+    for number in 0.. {
+        // On a busy computer the line can be lost before the first part is through.
+        let header = if number == 0 { "a\n" } else { "" };
+        match import.part(number, format!("{header}{part}").as_bytes()).await {
             Ok(_) => {}
             Err(ImportFail::Pg(fail)) => return fail.message,
             Err(other) => panic!("{other:?}"),

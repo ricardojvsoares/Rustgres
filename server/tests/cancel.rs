@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     Output, TestDb,
-    app::{App, form, running, sleeping, until},
+    app::{App, HELD, Hold, form, running, sleeping, until},
     both, collect,
     importing::{NO_CONNECTION, begin, same},
     run, word,
@@ -48,7 +48,7 @@ const TLS_REQUEST: u32 = 80_877_103;
 const FIRST_ROWS: &str = "FETCH 10 ";
 
 /// Ends by itself before a request that is late can stop it. Nothing has to be sent after it.
-const ENDS: &str = "do 'begin perform pg_sleep(1); end'";
+const ENDS: &str = "do 'begin perform held(); end'";
 
 /// Longer than the limit of 10 seconds, and much shorter than the statements here.
 const LATE: Duration = Duration::from_secs(20);
@@ -188,19 +188,21 @@ impl Between {
         self.go.notify_one();
     }
 
-    /// Stops a statement that ends by itself before the request is there. Returns what the
+    /// Stops a statement that calls `held()`, and ends before the request is there. Returns what the
     /// statement sent, and how the request ends, for which nobody has waited yet.
     async fn stop_late(
         &self,
         session: &Arc<Session>,
         script: &'static str,
     ) -> (Output, JoinHandle<Result<(), PgFail>>) {
-        let client = self.db.client().await;
+        let hold = Hold::new(&self.db).await;
         let events = start(session, script, Options::default());
-        until(&client, &sleeping(1)).await;
+        hold.until_reached().await;
         self.hold();
         let session = session.clone();
         let stopped = tokio::spawn(async move { session.cancel().await });
+        self.until_asked().await;
+        hold.release().await;
         (ended(events).await.ok(), stopped)
     }
 }
@@ -241,7 +243,8 @@ async fn instead(mut db: TestDb, mut before: usize, from: &'static [u8], to: Vec
 
 /// `COMMIT` that is stopped after Postgres has read it, and before it has begun to commit.
 async fn without_commit(db: TestDb) -> TestDb {
-    let stopped = b"do 'begin perform pg_sleep(1); raise query_canceled; end'\0";
+    db.client().await.batch_execute(HELD).await.unwrap();
+    let stopped = b"do 'begin perform held(); raise query_canceled; end'\0";
     let length = u32::try_from(4 + stopped.len()).unwrap().to_be_bytes();
     instead(db, 0, b"Q\0\0\0\x0bCOMMIT\0", [b"Q", &length[..], stopped].concat()).await
 }
@@ -410,7 +413,7 @@ async fn an_open_transaction_is_kept_until_the_request_is_confirmed() {
         let between = Between::new(db.clone(), SslMode::Disable).await;
         let s = between.session().await;
         run(&s, "begin; create table kept(a int); insert into kept values (1)").await.ok();
-        let script = "select g from generate_series(1, 600) g, pg_sleep(1)";
+        let script = "select g from generate_series(1, 600) g, held()";
         let (out, stopped) = between.stop_late(&s, script).await;
         let result = out.one("columns")["resultId"].as_u64().unwrap();
         stopped.await.unwrap().unwrap_err();
@@ -475,7 +478,7 @@ async fn an_unused_result_in_doubt_keeps_no_locks() {
         client.batch_execute("create table t(a int); set lock_timeout = '5s'").await.unwrap();
         let between = Between::new(db.clone(), SslMode::Disable).await;
         let s = between.session().await;
-        let script = "select g from generate_series(1, 600) g left join t on true, pg_sleep(1)";
+        let script = "select g from generate_series(1, 600) g left join t on true, held()";
         let (_, stopped) = between.stop_late(&s, script).await;
         // It cannot be closed yet, and may still turn out to be in order.
         s.close_idle_cursor(Duration::ZERO).await;
@@ -490,7 +493,7 @@ async fn an_unused_result_in_doubt_keeps_no_locks() {
         let s = between.session().await;
         run(&s, "begin; create table kept()").await.ok();
         let (_, stopped) =
-            between.stop_late(&s, "select g from generate_series(1, 600) g, pg_sleep(1)").await;
+            between.stop_late(&s, "select g from generate_series(1, 600) g, held()").await;
         stopped.await.unwrap().unwrap_err();
         s.close_idle_cursor(Duration::ZERO).await;
         assert_eq!((s.is_lost(), s.tx()), (false, Tx::Open));
@@ -530,7 +533,7 @@ async fn a_commit_that_is_stopped_early_leaves_no_transaction() {
 /// Deferred triggers run when the user commits, and say something. Those of 2 also fail.
 const TOLD: &str = "create table kept(a int);
     create function told() returns trigger language plpgsql as $$ begin
-        perform pg_sleep(1);
+        perform held();
         raise notice 'told';
         if new.a = 2 then raise 'no'; end if;
         return null;
@@ -544,9 +547,10 @@ async fn a_stopped_commit_says_that_the_transaction_was_rolled_back() {
         let client = db.client().await;
         client.batch_execute(TOLD).await.unwrap();
         let s = db.session().await;
+        let hold = Hold::new(&db).await;
         let (out, ()) =
             tokio::join!(run(&s, "begin; insert into kept values (1); commit"), async {
-                until(&client, &sleeping(1)).await;
+                hold.until_reached().await;
                 s.cancel().await.unwrap();
             });
         assert_eq!(
@@ -571,9 +575,11 @@ async fn a_commit_without_a_reader_ends_the_transaction() {
             ("begin; insert into kept values (1); commit", 1_i64),
             ("begin; insert into kept values (2); commit", 0),
         ] {
+            let hold = Hold::new(&db).await;
             let events = start(&s, script, Options::default());
-            until(&client, &sleeping(1)).await;
+            hold.until_reached().await;
             drop(events);
+            hold.release().await;
             // A tab that still says "Transaction open" would save this at once.
             let out = run(&s, "insert into kept values (3)").await.ok();
             assert_eq!(out.one("tx")["state"], "auto", "{script}");
@@ -602,9 +608,11 @@ async fn side_effects_whose_commit_is_stopped_leave_no_transaction() {
 
         // The browser goes away meanwhile.
         let s = without_commit(db.clone()).await.session().await;
+        let hold = Hold::new(&db).await;
         let events = start(&s, "select writes()", Options::default());
-        until(&db.client().await, &sleeping(1)).await;
+        hold.until_reached().await;
         drop(events);
+        hold.release().await;
         run(&s, "select 1").await.ok();
     })
     .await;
@@ -743,7 +751,7 @@ async fn without_a_transaction_doubt_costs_the_connection() {
 
 #[tokio::test]
 async fn doubt_costs_an_open_result_too() {
-    let script = "select g from generate_series(1, 600) g, pg_sleep(1)";
+    let script = "select g from generate_series(1, 600) g, held()";
     both(|db| doubt_after(db, script, ", and its open result with it")).await;
 }
 
@@ -890,6 +898,10 @@ fn pass_on(listener: TcpListener, target: (String, u16)) -> Arc<AtomicUsize> {
     calls
 }
 
+/// A condition: no tab has a statement that runs.
+const IDLE: &str = "NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+    AND state = 'active' AND application_name = 'Rustgres')";
+
 /// The time limit of one statement must not end the next one, which has its own.
 #[tokio::test]
 async fn a_limit_that_came_too_late_is_over() {
@@ -899,10 +911,11 @@ async fn a_limit_that_came_too_late_is_over() {
         between.hold();
         // The second statement gets as long to wait for the request.
         let options = Options { timeout_ms: Some(2000), ..Options::default() };
-        let script = "do 'begin perform pg_sleep(2.5); end'; select 1";
-        let events = start(&s, script, options);
+        let hold = Hold::new(&db).await;
+        let events = start(&s, "do 'begin perform held(); end'; select 1", options);
         between.until_asked().await;
-        until(&db.client().await, &sleeping(0)).await;
+        hold.release().await;
+        until(&db.client().await, IDLE).await;
         between.let_go();
         assert_eq!(ended(events).await.ok().rows(), [&json!(["1"])]);
     })
@@ -1175,18 +1188,21 @@ async fn changes_that_are_stopped_between_two_statements_are_not_applied() {
     both(|db| async move {
         let client = db.client().await;
         client.batch_execute(COUNTED).await.unwrap();
-        let slow = "update t set b = 1 from pg_sleep(1) where a = 1";
+        let slow = "update t set b = 1 from held() where a = 1";
         // After the last one comes only the commit.
         for statements in [&[slow, "update t set b = 1 where a = 2"][..], &[slow]] {
             let between = Between::new(db.clone(), SslMode::Disable).await;
             let s = between.session().await;
+            let hold = Hold::new(&db).await;
             let applying = applying(&s, statements);
-            until(&client, &sleeping(1)).await;
+            hold.until_reached().await;
             between.hold();
             let stopped = tokio::spawn({
                 let s = s.clone();
                 async move { s.cancel().await }
             });
+            between.until_asked().await;
+            hold.release().await;
             let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
                 AND state = 'idle in transaction')";
             until(&client, idle).await;
@@ -1245,15 +1261,16 @@ async fn a_stop_during_the_commit_of_changes_tells_what_became_of_them() {
         let client = db.client().await;
         client.batch_execute(COUNTED).await.unwrap();
         let late = "create function late() returns trigger language plpgsql
-                as $$ begin perform pg_sleep(1); return null; end $$;
+                as $$ begin perform held(); return null; end $$;
             create constraint trigger late after update on t deferrable initially deferred
                 for each row execute function late()";
         client.batch_execute(late).await.unwrap();
-        let between = Between::new(db, SslMode::Disable).await;
+        let between = Between::new(db.clone(), SslMode::Disable).await;
         let s = between.session().await;
         for arrives in [true, false] {
+            let hold = Hold::new(&db).await;
             let applying = applying(&s, &["update t set b = 1 where a = 1"]);
-            until(&client, &sleeping(1)).await;
+            hold.until_reached().await;
             if !arrives {
                 between.hold();
             }
@@ -1261,6 +1278,10 @@ async fn a_stop_during_the_commit_of_changes_tells_what_became_of_them() {
                 let s = s.clone();
                 async move { s.cancel().await }
             });
+            if !arrives {
+                between.until_asked().await;
+                hold.release().await;
+            }
             let end = timeout(LATE, applying).await.expect("it must end").unwrap();
             assert_eq!(
                 end.map_err(|fail| fail.1),

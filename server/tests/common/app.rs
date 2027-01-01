@@ -241,11 +241,13 @@ pub async fn until(client: &Client, condition: &str) {
     panic!("this did not become true within 10 seconds: {condition}");
 }
 
-/// A condition: a statement that contains `text` is running in another session.
+/// A condition: a statement that contains `text` sleeps or waits for a lock in another session.
+/// Without such a wait it could still be read or prepared, or be over before the test goes on.
 pub fn running(text: &str) -> String {
     format!(
         "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
-         AND state = 'active' AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
+         AND state = 'active' AND (wait_event = 'PgSleep' OR wait_event_type = 'Lock')
+         AND pid <> pg_backend_pid() AND strpos(query, '{text}') > 0)"
     )
 }
 
@@ -256,3 +258,34 @@ pub fn sleeping(tabs: usize) -> String {
           AND state = 'active' AND wait_event = 'PgSleep') = {tabs}"
     )
 }
+
+/// Statements that call `held()` wait until the test lets them go on, however slow the computer is.
+pub struct Hold(Client);
+
+impl Hold {
+    pub async fn new(db: &TestDb) -> Hold {
+        let client = db.client().await;
+        client.batch_execute(HELD).await.unwrap();
+        client.batch_execute("select pg_advisory_lock(1)").await.unwrap();
+        Hold(client)
+    }
+
+    /// Waits until a statement waits.
+    pub async fn until_reached(&self) {
+        let waits = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'active' AND wait_event = 'advisory')";
+        until(&self.0, waits).await;
+    }
+
+    pub async fn release(self) {
+        self.0.batch_execute("select pg_advisory_unlock(1)").await.unwrap();
+    }
+}
+
+/// Without a [`Hold`] it returns at once. It is `stable`, because Rustgres treats a query with side
+/// effects in another way, and taking a lock is one.
+pub const HELD: &str = "create or replace function held() returns void stable language plpgsql
+    as $$ begin
+        perform pg_advisory_lock_shared(1);
+        perform pg_advisory_unlock_shared(1);
+    end $$";
