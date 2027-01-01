@@ -87,6 +87,7 @@ pub fn ssh(port: u16, login: Login) -> SshServer {
         user: "ana".into(),
         login,
         approved: Some(public_key("host-a-ed25519.pub")),
+        through: None,
     }
 }
 
@@ -99,9 +100,9 @@ pub enum Network {
     Cut,
 }
 
-/// The network between Rustgres and the usual SSH server.
+/// The network between Rustgres and an SSH server, by default the usual one.
 pub struct Line {
-    port: u16,
+    pub port: u16,
     network: watch::Sender<Network>,
     open: Arc<AtomicUsize>,
     made: Arc<AtomicUsize>,
@@ -109,6 +110,10 @@ pub struct Line {
 
 impl Line {
     pub async fn new() -> Line {
+        Line::to("ssh", 22).await
+    }
+
+    pub async fn to(host: &'static str, port_there: u16) -> Line {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let network = watch::Sender::new(Network::Works);
@@ -120,7 +125,7 @@ impl Line {
                 if *network.borrow() == Network::Cut {
                     continue;
                 }
-                let far = TcpStream::connect(("ssh", 22)).await.unwrap();
+                let far = TcpStream::connect((host, port_there)).await.unwrap();
                 open.fetch_add(1, Ordering::SeqCst);
                 made.fetch_add(1, Ordering::SeqCst);
                 let (open, mut cut) = (open.clone(), network.subscribe());
@@ -197,6 +202,12 @@ async fn pass_on(
         }
     }
     let _ = to.shutdown().await;
+}
+
+/// The way to the last of these servers, each of them reached through the one before it.
+pub fn way(servers: impl IntoIterator<Item = SshServer>) -> SshServer {
+    let join = |before, server| SshServer { through: Some(Box::new(before)), ..server };
+    servers.into_iter().reduce(join).unwrap()
 }
 
 /// The same database, reached through this server.
@@ -281,7 +292,8 @@ impl Running {
     /// The way to this server, with its key approved.
     pub fn server(&self, login: Login) -> SshServer {
         let approved = Some(self.odd.key.read().public_key().clone());
-        SshServer { host: "127.0.0.1".into(), port: self.port, approved, ..ssh(0, login) }
+        let (host, user) = ("127.0.0.1".into(), "ana".into());
+        SshServer { host, port: self.port, user, login, approved, through: None }
     }
 
     /// From now on it shows another key.

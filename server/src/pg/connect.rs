@@ -1,7 +1,7 @@
 use super::{
     edit::quote,
     event::{Event, FailKind, PgFail, Styles},
-    tunnel::{SharedTunnel, Tunnel, TunnelStream},
+    tunnel::{SharedTunnel, SshServer, Tunnel, TunnelStream},
 };
 use crate::{secret::Secret, store::SslMode};
 use futures_util::StreamExt;
@@ -58,10 +58,10 @@ impl ConnConfig {
     pub fn target(&self) -> Vec<String> {
         let ConnConfig { host, port, database, user, .. } = self;
         let mut target = vec![host.clone(), port.to_string(), database.clone(), user.clone()];
-        // The same host can be another one from there.
-        if let Some(ssh) = &self.ssh {
-            let server = ssh.server();
-            target.extend([server.host.clone(), server.port.to_string(), server.user.clone()]);
+        // The same host can be another one from there, and so can each server on the way.
+        let way = self.ssh.iter().flat_map(|ssh| ssh.server().way());
+        for (_, SshServer { host, port, user, .. }) in way {
+            target.extend([host.clone(), port.to_string(), user.clone()]);
         }
         target
     }
@@ -73,9 +73,12 @@ impl ConnConfig {
         let bare = |host: &str| if host.contains(':') { format!("[{host}]") } else { host.into() };
         let place = format!("the database {database} on {}:{port} as the user {user}", bare(host));
         let Some(ssh) = &self.ssh else { return place };
-        let server = ssh.server();
-        let port = if server.port == 22 { String::new() } else { format!(":{}", server.port) };
-        format!("{place}, through {}@{}{port}", server.user, bare(&server.host))
+        let name = |(_, server): (_, &SshServer)| {
+            let port = if server.port == 22 { String::new() } else { format!(":{}", server.port) };
+            format!("{}@{}{port}", server.user, bare(&server.host))
+        };
+        let way: Vec<_> = ssh.server().way().into_iter().map(name).collect();
+        format!("{place}, through {}", way.join(", then "))
     }
 }
 

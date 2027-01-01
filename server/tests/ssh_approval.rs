@@ -53,18 +53,37 @@ fn shown(number: u8) -> Value {
 /// The question about a key. Its text is all that the form of today can show.
 #[track_caller]
 fn assert_asked(answer: &Response, port: u16, key: u8, previous: Option<u8>) {
+    assert_asked_about(answer, None, port, key, previous);
+}
+
+/// The same about a jump host, or about the server behind one.
+#[track_caller]
+fn assert_asked_about(
+    answer: &Response,
+    jump: Option<usize>,
+    port: u16,
+    key: u8,
+    previous: Option<u8>,
+) {
     let (code, how) = match previous {
         Some(_) => ("ssh_key_changed", "has changed"),
         None => ("ssh_key_unknown", "is not approved"),
     };
-    let message = format!("The key of 127.0.0.1:{port} {how}. No login was sent.");
+    let mut message = format!("The key of 127.0.0.1:{port} {how}. No login was sent.");
+    if let Some(number) = jump {
+        message = format!("Jump host {number}: {message}");
+    }
+    // Those before it got their logins.
+    let got = answer.json()["error"]["message"].as_str().unwrap().replace(" to it.", ".");
+    assert_eq!(got, message);
+    let message = &answer.json()["error"]["message"];
     let shown_key = shown(key);
     let expected = json!({
         "error": { "code": code, "message": message, "pg": null },
         "sshKey": {
             "host": "127.0.0.1", "port": port, "kind": shown_key["kind"],
             "fingerprint": shown_key["fingerprint"], "key": made_public(key),
-            "previous": previous.map(shown),
+            "previous": previous.map(shown), "jump": jump,
         },
     });
     assert_eq!((answer.status.as_u16(), answer.json()), (409, expected));
@@ -242,4 +261,44 @@ async fn a_connection_is_made_through_an_ssh_server() {
         assert_eq!(from, ssh.ip().to_string());
     })
     .await;
+}
+
+/// Each server is asked about in its turn, and nobody behind it hears anything before that.
+#[tokio::test]
+async fn the_key_of_every_server_on_the_way_is_confirmed_by_itself() {
+    let app = App::new().login().await;
+    let odd = |key| Odd {
+        key: HostKey::Made(key),
+        methods: vec![MethodKind::Password],
+        ..Odd::default()
+    };
+    let servers = [odd(1).start().await, odd(2).start().await, odd(3).start().await];
+    let mut form = behind(&servers[2]);
+    let hop = |n: usize| behind(&servers[n])["ssh"].clone();
+    form["ssh"]["through"] = hop(1);
+    form["ssh"]["through"]["through"] = hop(0);
+    let paths = ["/ssh/through/through", "/ssh/through", "/ssh"];
+    for n in 0..3 {
+        let answer = app.post(TEST, form.clone()).await;
+        let jump = [Some(1), Some(2), None][n];
+        assert_asked_about(&answer, jump, servers[n].port, n as u8 + 1, None);
+        assert_eq!(servers[n].heard(), ["connected"]);
+        assert!(servers[n + 1..].iter().all(|server| server.heard().is_empty()));
+        form.pointer_mut(paths[n]).unwrap()["approvedKey"] = answer.json()["sshKey"]["key"].clone();
+    }
+    assert_let_in(&app.post(TEST, form.clone()).await);
+    let id = app.post("/api/connections", form.clone()).await.ok().json()["id"].clone();
+    let run = json!({ "connectionId": id, "script": "select 1" });
+    assert_let_in(&app.post("/api/tabs/t/run", run).await);
+
+    // The saved keys count for the saved way, and the previous one is shown for a changed one.
+    let mut servers = servers;
+    servers[1].change_key(HostKey::Made(5));
+    let mut saved = of_saved(&form, &id);
+    for path in paths {
+        let server = saved.pointer_mut(path).unwrap();
+        (server["password"], server["approvedKey"]) = (json!(null), json!(null));
+    }
+    let answer = app.post(TEST, saved).await;
+    assert_asked_about(&answer, Some(2), servers[1].port, 5, Some(2));
 }
