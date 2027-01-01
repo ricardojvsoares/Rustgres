@@ -1,7 +1,7 @@
 <script lang="ts">
   import { app, currentConnection, nextTheme, selectConnection } from "../lib/app.svelte";
-  import { shortcutText } from "../lib/commands";
   import { toggleTree, treeShown } from "../lib/layout.svelte";
+  import { shortcutText } from "../lib/shortcut";
   import Brand from "./Brand.svelte";
   import Icon from "./Icon.svelte";
 

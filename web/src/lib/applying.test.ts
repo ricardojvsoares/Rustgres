@@ -73,7 +73,7 @@ function open(name = "t") {
   const table = tab.table!;
   table.meta = { columns: [{ name: "id" }, { name: "a" }], primaryKey: ["id"] } as Table["meta"];
   const result = { row: (index: number) => [String(index), "old", "7"] } as unknown as Result;
-  const change = (row: number) => table.set(result, table.inserts.length + row, 1, "new", "old");
+  const change = (row: number) => table.set(result, table.inserts.length + row, 1, "new");
   const undo = (row: number) => table.undo(result, table.inserts.length + row, 1);
   const apply = async (answer: Answer) => {
     answers.apply = answer;

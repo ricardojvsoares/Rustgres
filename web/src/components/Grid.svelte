@@ -65,13 +65,23 @@
     selection.move(row, column, event.shiftKey);
   }
 
+  /** Browsers send it to the page, and only the focus tells for whom it is. Text fields keep it. */
+  function pasted(event: ClipboardEvent) {
+    if (document.activeElement !== view.box) return;
+    event.preventDefault();
+    report(grid.paste(event.clipboardData?.getData("text/plain") ?? ""));
+  }
+
   function closeValue() {
     grid.viewed = null;
     view.focus();
   }
 </script>
 
+<svelte:document onpaste={pasted} />
+
 <div class="wrap">
+  <p class="sr-only" role="status" aria-label="Paste">{grid.said}</p>
   {#if result.expired}
     <div class="banner" role="status">
       <span>This result is closed, so no more rows can be loaded.</span>

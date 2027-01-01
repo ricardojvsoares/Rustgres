@@ -1,26 +1,22 @@
 import { asNewest, copiedElsewhere, write } from "../clipboard";
+import { fromTsv, plainBreaks } from "./text";
 
 /**
  * Puts a text on the clipboard that is still on its way, or fails and leaves the clipboard as it was.
- * Returns false when a newer copy took its place.
+ * Returns false when a newer copy took its place, or else whether it is still the newest one, at any time.
  *
  * Browsers allow this only shortly after a key or a click, so they are asked at once.
  */
-export function copyLater(text: Promise<string>): Promise<boolean> {
+export function copyLater(text: Promise<string>): ReturnType<typeof asNewest> {
   return asNewest(async (isNewest) => {
     let left = false;
     const leave = () => (left = true);
-    const other = (event: Event) => {
-      if (copies(event as ClipboardEvent)) copiedElsewhere();
-    };
     addEventListener("blur", leave);
-    addEventListener("copy", other);
-    addEventListener("cut", other);
+    addEventListener("copy", notice);
+    addEventListener("cut", notice);
     const ready = text
       .finally(() => {
         removeEventListener("blur", leave);
-        removeEventListener("copy", other);
-        removeEventListener("cut", other);
       })
       .then((text) => {
         if (!isNewest()) throw new Error("There is a newer copy.");
@@ -35,6 +31,29 @@ export function copyLater(text: Promise<string>): Promise<boolean> {
     // The text goes first, because its error says more than that of the clipboard.
     await Promise.all([ready, navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })])]);
   });
+}
+
+/** Hears what the user copies or cuts elsewhere in the page. From the first copy on, it listens for good. */
+function notice(event: ClipboardEvent) {
+  if (copies(event)) copiedElsewhere();
+}
+
+/** The most characters that a paste may have. */
+export const MOST_PASTED = 4_000_000;
+
+export type Copied = readonly (readonly (string | null)[])[];
+
+/** The cells that were copied last, for as long as nothing else is copied in this page. */
+let own: { isNewest: () => boolean; text: string; cells: Copied } | undefined;
+
+/** Keeps the cells of a copy, because its text does not say everything about them. */
+export function remember(isNewest: () => boolean, text: string, cells: Copied) {
+  own = text.length > MOST_PASTED ? undefined : { isNewest, text: plainBreaks(text), cells };
+}
+
+/** The cells of a pasted text. When it is that of the last copy, they are the copied ones. */
+export function cellsOf(text: string): Copied {
+  return own?.isNewest() && own.text === plainBreaks(text) ? own.cells : fromTsv(text);
 }
 
 /** Whether something gets on the clipboard with this event. The key alone does nothing when nothing is selected. */

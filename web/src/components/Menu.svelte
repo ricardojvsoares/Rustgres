@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { shortcutText } from "../lib/commands";
+  import { shortcutText } from "../lib/shortcut";
   import { menu, type MenuItem, type OpenMenu } from "../lib/menu.svelte";
   import Icon from "./Icon.svelte";
 

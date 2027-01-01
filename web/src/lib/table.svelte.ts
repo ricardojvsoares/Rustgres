@@ -1,23 +1,12 @@
-import { api, ApiFail, errorText, isOpen, request, wordless, type Cell, type PgFail, type TableMeta } from "./api";
+import { api, ApiFail, errorText, isOpen, request, wordless, type PgFail, type TableMeta } from "./api";
 import { nextAct } from "./acts";
 import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
 import { leaving } from "./leaving.svelte";
 import type { Result, Selected } from "./result.svelte";
+import { filled, Later, replace, valueIn, written, type Line, type Patch, type RowChange, type Staged, type StoredRow, type Touched } from "./staging";
 import type { Tab } from "./tab.svelte";
-
-export type Values = Record<string, string | null>;
-
-type Change =
-  | { type: "update"; key: string[]; xmin: string; set: Values }
-  | { type: "delete"; key: string[]; xmin: string }
-  | { type: "insert"; values: Values };
-
-interface Changes {
-  readonly inserts: { id: string; values: Values }[];
-  readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
-}
 
 /** Which rows are shown, and in which order. */
 type View = Partial<Pick<Table, "filter" | "sort">>;
@@ -43,6 +32,8 @@ export class Table {
   /** Set when the user asked to edit, which can only be answered once the rows are there. */
   wantsEditing = $state(false);
   meta = $state.raw<TableMeta>();
+  /** Where each column of `meta` is, by name. Outside of the page, a `$derived` would be worked out for every cell. */
+  private placed: { meta?: TableMeta; by: Map<string, number> } = { by: new Map() };
   editable = $state(false);
   /** Why rows cannot be edited. */
   reason = $state<string | null>(null);
@@ -58,10 +49,8 @@ export class Table {
     return this.tab().connectionId;
   }
 
-  /** New rows, shown before the others. */
-  inserts = $state.raw<{ id: string; values: Values }[]>([]);
-  /** Updates and deletes by row: see `identity`. */
-  private staged = $state.raw<ReadonlyMap<string, Exclude<Change, { type: "insert" }>>>(new Map());
+  /** What is staged now. Later changes do not get into it. */
+  changes = $state.raw<Staged>({ inserts: [], rows: new Map() });
 
   /** The statements under review. */
   review = $state.raw<string[] | null>(null);
@@ -89,15 +78,20 @@ export class Table {
   /** The change that stopped the last attempt to apply. */
   failed = $state.raw<{ id: string; index: number; message: string; error?: ApiFail } | null>(null);
   /** Set when nobody knows whether changes were saved: why, the last time, and what each such attempt held since the rows were read. */
-  unsure = $state.raw<{ message: string; pg: PgFail | null; attempts: readonly Changes[] } | null>(null);
+  unsure = $state.raw<{ message: string; pg: PgFail | null; attempts: readonly Staged[] } | null>(null);
 
   constructor(
     private readonly tab: () => Tab,
     readonly object: CatalogObject,
   ) {}
 
+  /** New rows, shown before the others. */
+  get inserts() {
+    return this.changes.inserts;
+  }
+
   get count() {
-    return this.inserts.length + this.staged.size;
+    return this.inserts.length + this.changes.rows.size;
   }
 
   get countText() {
@@ -106,9 +100,9 @@ export class Table {
 
   /** How many rows are changed in which way. */
   get kinds() {
-    const staged = [...this.staged.values()];
-    const deleted = staged.filter(({ type }) => type === "delete").length;
-    return { deleted, changed: staged.length - deleted, new: this.inserts.length };
+    const rows = [...this.changes.rows.values()];
+    const deleted = rows.filter(({ type }) => type === "delete").length;
+    return { deleted, changed: rows.length - deleted, new: this.inserts.length };
   }
 
   /** Whether there is no row, not even a new one. */
@@ -121,9 +115,9 @@ export class Table {
    * that it changed or deleted. So if one of those is staged still, nothing is applied.
    */
   get couldRepeat() {
-    const again = (attempt: Changes) =>
+    const again = (attempt: Staged) =>
       attempt.inserts.some(({ id }) => this.inserts.some((insert) => insert.id === id))
-      && ![...attempt.staged.keys()].some((id) => this.staged.has(id));
+      && ![...attempt.rows.keys()].some((id) => this.changes.rows.has(id));
     return !!this.unsure?.attempts.some(again);
   }
 
@@ -176,12 +170,12 @@ export class Table {
     const mine = (this.wanted = { ...this.wanted, ...view });
     try {
       for (;;) {
-        const { inserts, staged } = this;
+        const { changes } = this;
         // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
         do await this.tab().end();
         while (mine === this.wanted && this.tab().running);
         if (mine !== this.wanted) return;
-        if (!this.applying && inserts === this.inserts && staged === this.staged) break;
+        if (!this.applying && changes === this.changes) break;
         // The user has agreed to lose what was there before this waited, and nothing else.
         if (!(await this.mayDiscard(AGAIN))) return;
       }
@@ -209,8 +203,7 @@ export class Table {
   }
 
   private discard() {
-    this.inserts = [];
-    this.staged = new Map();
+    this.changes = { inserts: [], rows: new Map() };
     this.review = null;
     this.failed = null;
     this.unsure = null;
@@ -229,58 +222,52 @@ export class Table {
   }
 
   /**
-   * The row's primary key and version, or `null` while it is not loaded. The key alone does not tell rows apart:
-   * two can look the same, and those of tables that inherit from this one can have the same. So `xmin` also says
-   * where the row is.
+   * A row that Postgres has, or `null` while it is not loaded. The key alone does not tell rows apart: two can look
+   * the same, and those of tables that inherit from this one can have the same. So `xmin` also says where the row is.
    */
-  private identity(result: Result, row: number): { id: string; key: string[]; xmin: string } | null {
+  private stored(result: Result, row: number): (StoredRow & { id: string }) | null {
     const cells = result.row(row - this.inserts.length);
     if (!cells || !this.meta) return null;
     const { columns, primaryKey } = this.meta;
-    const key = primaryKey.map((name) => cells[columns.findIndex((c) => c.name === name)] as string);
+    if (this.placed.meta !== this.meta) this.placed = { meta: this.meta, by: new Map(columns.map(({ name }, i) => [name, i])) };
+    const { by } = this.placed;
+    const value = (name: string) => cells[by.get(name) ?? -1];
+    const key = primaryKey.map((name) => value(name) as string);
     const xmin = cells[columns.length] as string;
-    return { id: JSON.stringify([...key, xmin]), key, xmin };
-  }
-
-  private change(result: Result, row: number) {
-    const identity = this.identity(result, row);
-    return identity ? this.staged.get(identity.id) : undefined;
+    return { id: JSON.stringify([...key, xmin]), key, xmin, value };
   }
 
   state(result: Result, row: number): RowState {
     if (row < this.inserts.length) return "added";
-    if (!this.staged.size) return undefined;
-    const change = this.change(result, row);
+    const { rows } = this.changes;
+    if (!rows.size) return undefined;
+    const change = rows.get(this.stored(result, row)?.id ?? "");
     return change && (change.type === "delete" ? "removed" : "changed");
   }
 
   /** How many selected rows have changes in the selected columns. Not `sure` when a changed row that is not here could be one of them. */
   changesIn(result: Result, { first, rows, columns }: Selected): { rows: number; sure: boolean } {
-    if (!this.staged.size) return { rows: 0, sure: true };
+    const staged = this.changes.rows;
+    if (!staged.size) return { rows: 0, sure: true };
     const names = new Set(columns.map((column) => this.column(column)?.name));
     const [here, changed] = [new Set<number>(), new Set<number>()];
     // How many changes are of rows that are here, wherever these are.
     const known = new Set<string>();
     for (const row of result.here()) {
-      const id = this.identity(result, row + this.inserts.length)?.id ?? "";
-      const change = this.staged.get(id);
+      const id = this.stored(result, row + this.inserts.length)?.id ?? "";
+      const change = staged.get(id);
       if (change) known.add(id);
       if (row < first || row >= first + rows) continue;
       here.add(row);
       if (change?.type === "delete" || (change && Object.keys(change.set).some((name) => names.has(name)))) changed.add(row);
     }
-    return { rows: changed.size, sure: known.size === this.staged.size || here.size === rows };
+    return { rows: changed.size, sure: known.size === staged.size || here.size === rows };
   }
 
   /** Whether the last attempt to apply stopped at this row. */
   isFailed(result: Result, row: number): boolean {
     if (!this.failed) return false;
-    return this.failed.id === (this.inserts[row]?.id ?? this.identity(result, row)?.id);
-  }
-
-  /** What is staged now. Later changes do not get into it. */
-  get changes(): Changes {
-    return { inserts: this.inserts, staged: this.staged };
+    return this.failed.id === (this.inserts[row]?.id ?? this.stored(result, row)?.id);
   }
 
   /** Why nothing can be applied at the moment, if that is so. */
@@ -289,101 +276,113 @@ export class Table {
   }
 
   /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
-  value(result: Result, row: number, column: number, { inserts, staged }: Changes = this.changes): string | null | undefined {
+  value(result: Result, row: number, column: number, { inserts, rows }: Staged = this.changes): string | null | undefined {
     const name = this.column(column)?.name;
     if (name === undefined) return undefined;
-    if (row < inserts.length) return inserts[row]!.values[name];
-    if (!staged.size) return undefined;
-    const change = staged.get(this.identity(result, row)?.id ?? "");
-    return change?.type === "update" ? change.set[name] : undefined;
+    if (row < inserts.length) return valueIn(inserts[row]!.values, name);
+    if (!rows.size) return undefined;
+    const change = rows.get(this.stored(result, row)?.id ?? "");
+    return change?.type === "update" ? valueIn(change.set, name) : undefined;
   }
 
-  /** Stages a new value. `original` is what the database holds. */
-  set(result: Result, row: number, column: number, value: string | null, original: Cell | undefined) {
-    const { name } = this.column(column)!;
-    if (row < this.inserts.length) {
-      this.inserts = this.inserts.map((insert, i) =>
-        i === row ? { ...insert, values: { ...insert.values, [name]: value } } : insert,
-      );
-      return;
+  /** What was written later than each action was asked for that still waits, in the order asked for. */
+  private readonly waiting = new Set<Later>();
+
+  /** Notes from now on what is written, for an action that has to wait. `reads` when it writes nothing itself. */
+  noteLater(reads = false): Later {
+    const later: Later = new Later(reads, () => this.waiting.delete(later));
+    this.waiting.add(later);
+    return later;
+  }
+
+  /** Whether one of these cells was written to later. What is to be deleted stays so, whatever is written there. */
+  wasChanged(later: Later, result: Result, row: number, columns: readonly string[]): boolean {
+    const id = this.inserts[row]?.id ?? this.stored(result, row)?.id ?? "";
+    return later.has(id, columns) && this.state(result, row) !== "removed";
+  }
+
+  /** Stages what an action does, all at once. Every change goes through here. `by` belongs to an action that waited. */
+  private stage(patch: Patch, touched: Touched, by?: Later) {
+    const before = this.changes;
+    this.changes = replace(before, patch);
+    let isAfter = false;
+    for (const later of this.waiting) {
+      isAfter ||= later === by;
+      // Those that were asked for after it may write over it. But what one of them has read is old now.
+      if (!isAfter || later.reads) later.note(touched);
     }
-    const identity = this.identity(result, row);
-    if (!identity) return;
-    const { id, key, xmin } = identity;
-    const change = this.staged.get(id);
-    const set = { ...(change?.type === "update" ? change.set : {}), [name]: value };
-    if (value === original) delete set[name];
-    this.stage(id, Object.keys(set).length ? { type: "update", key, xmin, set } : undefined);
+    const id = this.failed?.id;
+    if (id === undefined) return;
+    const insert = ({ inserts }: Staged) => inserts.find((insert) => insert.id === id);
+    // Its error speaks of what was there before.
+    if (patch.rows.has(id) || insert(before) !== insert(this.changes)) this.failed = null;
+  }
+
+  /**
+   * Stages new values in the rows from `top` on, which must be loaded. A row that is to be deleted stays so.
+   * The `added` lines become new rows, below those that are there.
+   */
+  write(result: Result, top: number, lines: readonly Line[], added: readonly Line[] = [], by?: Later) {
+    const lead = this.inserts.length;
+    const rows: [string, RowChange | undefined][] = [];
+    const touched = new Map(lines.slice(0, Math.max(0, lead - top)).map((line, i) => [this.inserts[top + i]!.id, Object.keys(line)]));
+    for (let i = Math.max(0, lead - top); i < lines.length; i++) {
+      const row = this.stored(result, top + i)!;
+      touched.set(row.id, Object.keys(lines[i]!));
+      rows.push([row.id, written(this.changes.rows.get(row.id), row, lines[i]!)]);
+    }
+    const inserts = [
+      ...this.inserts.map((insert, i) => (lines[i - top] ? { ...insert, values: filled(insert.values, lines[i - top]!) } : insert)),
+      ...added.map((line) => ({ id: newId(), values: filled({}, line) })),
+    ];
+    this.stage({ rows: new Map(rows), inserts: top < lead || added.length ? inserts : undefined }, touched, by);
+  }
+
+  /** Stages a new value for one cell. */
+  set(result: Result, row: number, column: number, value: string | null) {
+    this.write(result, row, [{ [this.column(column)!.name]: value }]);
   }
 
   /** Stages NULL in every given column of some rows, which must be loaded. */
-  setNull(result: Result, first: number, last: number, columns: number[]) {
-    const names = columns.map((column) => this.column(column)!.name);
-    const nulls = Object.fromEntries(names.map((name) => [name, null]));
-    this.inserts = this.inserts.map((insert, i) =>
-      i >= first && i <= last ? { ...insert, values: { ...insert.values, ...nulls } } : insert,
-    );
-    const staged = new Map(this.staged);
-    for (let row = Math.max(first, this.inserts.length); row <= last; row++) {
-      const { id, key, xmin } = this.identity(result, row)!;
-      const change = staged.get(id);
-      if (change?.type === "delete") continue;
-      const set: Values = { ...change?.set, ...nulls };
-      const cells = result.row(row - this.inserts.length)!;
-      columns.forEach((column, i) => {
-        if (cells[column] === null) delete set[names[i]!];
-      });
-      if (Object.keys(set).length) staged.set(id, { type: "update", key, xmin, set });
-      else staged.delete(id);
-    }
-    this.staged = staged;
-    this.failed = null;
-  }
-
-  private stage(id: string, change?: Exclude<Change, { type: "insert" }>) {
-    const staged = new Map(this.staged);
-    if (change) staged.set(id, change);
-    else staged.delete(id);
-    this.staged = staged;
-    if (this.failed?.id === id) this.failed = null;
+  setNull(result: Result, first: number, last: number, columns: number[], by?: Later) {
+    const nulls = Object.fromEntries(columns.map((column) => [this.column(column)!.name, null]));
+    this.write(result, first, Array.from({ length: last - first + 1 }, () => nulls), [], by);
   }
 
   add() {
-    this.inserts = [...this.inserts, { id: newId(), values: {} }];
+    this.stage({ rows: new Map(), inserts: [...this.inserts, { id: newId(), values: {} }] }, new Map());
   }
 
   /** Stages the deletion of some rows, which must be loaded. */
   remove(result: Result, first: number, last: number) {
-    const inserts = this.inserts.length;
-    const staged = new Map(this.staged);
-    for (let row = Math.max(first, inserts); row <= last; row++) {
-      const { id, key, xmin } = this.identity(result, row)!;
-      staged.set(id, { type: "delete", key, xmin });
+    const lead = this.inserts.length;
+    const rows = new Map<string, RowChange>();
+    for (let row = Math.max(first, lead); row <= last; row++) {
+      const { id, key, xmin } = this.stored(result, row)!;
+      rows.set(id, { type: "delete", key, xmin });
     }
-    this.staged = staged;
-    this.failed = null;
-    if (first < inserts) this.inserts = this.inserts.filter((_, i) => i < first || i > last);
+    // It needs no note: nothing is written to these rows any more, unless that is undone.
+    this.stage({ rows, inserts: first < lead ? this.inserts.filter((_, i) => i < first || i > last) : undefined }, new Map());
   }
 
   /** Undoes the change to a cell, or to its whole row when the cell itself has none. */
   undo(result: Result, row: number, column: number) {
-    if (row < this.inserts.length) {
-      this.inserts = this.inserts.filter((_, i) => i !== row);
-      return;
-    }
-    const identity = this.identity(result, row);
-    const change = identity && this.staged.get(identity.id);
+    if (row < this.inserts.length) return this.stage({ rows: new Map(), inserts: this.inserts.filter((_, i) => i !== row) }, new Map());
+    const id = this.stored(result, row)?.id ?? "";
+    const change = this.changes.rows.get(id);
     if (!change) return;
     const name = this.column(column)?.name ?? "";
-    if (change.type === "update" && name in change.set && Object.keys(change.set).length > 1) {
+    let left: RowChange | undefined;
+    if (change.type === "update" && Object.hasOwn(change.set, name) && Object.keys(change.set).length > 1) {
       const { [name]: _, ...set } = change.set;
-      this.stage(identity.id, { ...change, set });
-    } else this.stage(identity.id);
+      left = { ...change, set };
+    }
+    this.stage({ rows: new Map([[id, left]]) }, new Map([[id, change.type === "delete" ? "all" : left ? [name] : Object.keys(change.set)]]));
   }
 
   /** Deletes come first, so that a new row may take a deleted row's place. */
-  private list(): { id: string; change: Change }[] {
-    const staged = [...this.staged].map(([id, change]) => ({ id, change }));
+  private list() {
+    const staged = [...this.changes.rows].map(([id, change]) => ({ id, change }));
     return [
       ...staged.filter(({ change }) => change.type === "delete"),
       ...staged.filter(({ change }) => change.type === "update"),

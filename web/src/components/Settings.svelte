@@ -1,11 +1,12 @@
 <script lang="ts">
   import { app, setTheme, type Category, type Theme } from "../lib/app.svelte";
-  import { shortcuts, shortcutText } from "../lib/commands";
+  import { shortcuts } from "../lib/commands";
   import { closing } from "../lib/dialog";
   import type { IconName } from "../lib/icons";
   import { resetLayout } from "../lib/layout.svelte";
   import { DEFAULTS, FONT_SIZES, isValid, NULL_LENGTH, type Preferences } from "../lib/options";
   import { prefer, preferences } from "../lib/preferences.svelte";
+  import { shortcutText } from "../lib/shortcut";
   import Icon from "./Icon.svelte";
   import Tabs from "./Tabs.svelte";
 

@@ -335,6 +335,91 @@ async fn values_of_every_type_survive() {
     .await;
 }
 
+/// A paste writes the texts that Postgres gave for the values of another table.
+#[tokio::test]
+async fn a_row_of_every_type_can_be_written_into_another_table() {
+    const TYPES: [(&str, &str); 37] = [
+        ("int2", "-32768"),
+        ("int8", "9223372036854775807"),
+        ("numeric(30, 9)", "12345678901234567890.123456789"),
+        ("float4", "1.17549435e-38"),
+        ("float8", "0.1"),
+        ("float8", "-Infinity"),
+        ("money", "-1234.56"),
+        ("bool", "true"),
+        ("char(4)", "a"),
+        ("varchar", " a "),
+        ("bytea", r"\xdeadbeef00"),
+        ("date", "0044-03-15 BC"),
+        ("time", "10:11:12.123456"),
+        ("timetz", "10:11:12+02"),
+        ("timestamp", "infinity"),
+        ("timestamptz", "2026-12-21 10:11:12.123456+05:30"),
+        ("interval", "-1 year 2 days 03:04:05.6"),
+        ("uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ("json", r#"{"a":  "it's \\ \"quoted\""}"#),
+        ("jsonb", r#"{"a": [1, null, "\t"]}"#),
+        ("xml", r#"<a b="c">d</a>"#),
+        ("inet", "192.168.1.5/24"),
+        ("cidr", "::1/128"),
+        ("macaddr", "08:00:2b:01:02:03"),
+        ("bit(3)", "101"),
+        ("varbit", "10101"),
+        ("point", "(1.5,-2)"),
+        ("polygon", "((0,0),(1,1),(1,0))"),
+        ("int4range", "[1,5)"),
+        ("tsvector", "'a':1 'b c':2"),
+        ("tsquery", "'a' & !'b'"),
+        ("int[]", "{{1,2},{3,NULL}}"),
+        ("text[]", r#"{"a,b",NULL,"c\"d","NULL",""}"#),
+        ("mood", r#"so "so""#),
+        ("pair", r#"(1,"a, ""b""")"#),
+        ("positive", "3"),
+        ("text", "\r\n \t\n \r \"\\N 😀 "),
+    ];
+    both(|db| async move {
+        let client = db.client().await;
+        let columns: Vec<String> =
+            TYPES.iter().enumerate().map(|(i, (name, _))| format!("c{i} {name}")).collect();
+        let columns = columns.join(", ");
+        let values: Vec<String> =
+            TYPES.iter().map(|(_, value)| format!("'{}'", value.replace('\'', "''"))).collect();
+        let values = values.join(", ");
+        client
+            .batch_execute(&format!(
+                r#"create type mood as enum ('ok', 'so "so"');
+                   create type pair as (a int, b text);
+                   create domain positive as int check (value > 0);
+                   create table source(id int primary key, {columns});
+                   create table target(like source including all);
+                   insert into source values (1, {values});
+                   insert into source(id) values (2)"#
+            ))
+            .await
+            .unwrap();
+        let s = db.session().await;
+        let sql = select_sql(&meta(&db, "source").await, true, None, None).unwrap();
+        let out = collect(|out| s.browse(sql, 0, vec![], out)).await.ok();
+        let table = meta(&db, "target").await;
+        let edits: Vec<Value> = out
+            .rows()
+            .iter()
+            .map(|row| {
+                let named = table.columns.iter().enumerate();
+                let values = named.map(|(i, column)| (column.name.clone(), row[i].clone()));
+                json!({ "type": "insert", "values": values.collect::<serde_json::Map<_, _>>() })
+            })
+            .collect();
+        s.apply(&edit_sql(&table, &changes(json!(edits))).unwrap()).await.unwrap();
+        let other = "select coalesce(s::text, '') || ' ' || coalesce(t::text, '')
+            from source s full join target t using (id) where s::text is distinct from t::text";
+        assert_eq!(self::values(&db, other).await, [""; 0]);
+        let count = "select count(*)::text from target where c0 is null or c36 like '%\\N%'";
+        assert_eq!(self::values(&db, count).await, ["2"]);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn partitioned_tables_can_be_edited() {
     both(|db| async move {

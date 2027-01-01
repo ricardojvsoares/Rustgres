@@ -4,7 +4,7 @@ import type { CatalogObject } from "./catalog.svelte";
 import { prepare } from "./export";
 import { Cells } from "./grid/cells.svelte";
 import { copy } from "./grid/copy";
-import type { GridState } from "./grid/state.svelte";
+import { GridState } from "./grid/state.svelte";
 import { leaving } from "./leaving.svelte";
 import { Result } from "./result.svelte";
 import { Tab } from "./tab.svelte";
@@ -12,7 +12,7 @@ import { Tab } from "./tab.svelte";
 // What a page has, and these modules look for when they are loaded.
 vi.hoisted(() => Object.assign(globalThis, { addEventListener() {}, localStorage: { getItem: () => null, setItem() {} } }));
 vi.mock("./layout.svelte", () => ({ layout: { results: true }, setLayout() {} }));
-vi.mock("./grid/clipboard", () => ({ copyLater: async (text: Promise<string>) => !!(await text) }));
+vi.mock("./grid/clipboard", async (original) => ({ ...(await original()), copyLater: async (text: Promise<string>) => !!(await text), remember() {} }));
 vi.mock("./history.svelte", () => ({ history: { changed() {} } }));
 vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null, connectionId: null }, ask: vi.fn(async () => true), report: vi.fn() }));
 
@@ -36,6 +36,7 @@ beforeEach(() => {
   result.finish(Array.from({ length: 500 }, () => [{ short: "a", bytes: 9_999 }]), "more", 500, 1, true);
   tab.results = [result];
   tab.shown = result;
+  vi.stubGlobal("document", { activeElement: null, body: {} });
   vi.stubGlobal("fetch", (url: string, { signal, body }: { signal?: AbortSignal; body?: string } = {}) => {
     const what = new URL(url, "http://localhost").pathname.split("/").at(-1)!;
     if (signal?.aborted) return Promise.reject(signal.reason);
@@ -43,7 +44,7 @@ beforeEach(() => {
     if (what === "table") bodies.push(JSON.parse(body!));
     return new Promise((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason));
-      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}' }[what];
+      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":2000}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}', rows: '["a","7"]\n["a","7"]\n{"type":"tx","state":"auto"}\n' }[what];
       answer[what] = async () => {
         resolve(what === "apply" ? new Response(null, { status: 204 }) : new Response(text ?? '{"type":"tx","state":"auto"}\n'));
         await vi.advanceTimersByTimeAsync(50);
@@ -66,6 +67,16 @@ function copyCell() {
   return copy({ of: { tab, result }, cells: new Cells({ tab, result }), selection } as unknown as GridState);
 }
 
+/** Pastes two rows, of which the second one is not here yet. */
+function pasteRows(top = 499) {
+  result.total = 2000;
+  Object.assign(tab.table!, { editable: true, meta: { columns: [{ name: "a", writable: true }], primaryKey: ["a"] } });
+  const grid = new GridState({ tab, result, table: tab.table }, "grid");
+  result.grid = grid.tools;
+  grid.selection.move(top, 0, false);
+  return grid.paste("x\ny");
+}
+
 /** Everything that Postgres does for a tab. */
 const works: Record<string, () => Promise<unknown>> = {
   run: () => tab.run("select 2"),
@@ -73,8 +84,9 @@ const works: Record<string, () => Promise<unknown>> = {
   refine: () => tab.refine(result, result.refinement),
   explain: () => tab.explain("select 2", 0, true),
   rows: () => result.pages.fetch(500, 501),
+  "rows of a paste": () => pasteRows(),
   count: () => result.count(tab),
-  cell: () => new Cells({ tab, result }).full(0, 0),
+  cell: () => new Cells({ tab, result }).open(0, 0),
   cells: () => copyCell(),
   exports: () => prepare(tab, result, { format: "csv" }),
   "exports of a part": () => prepare(tab, result, { format: "csv" }, { part: { first: 0, rows: 1, added: 0, columns: [0] } }),
@@ -150,7 +162,7 @@ for (const [name, begin] of Object.entries(works)) {
     // Also without the answer to the first stop.
     expect(ended).toHaveBeenCalled();
     const said = [ended.mock.calls[0]![0]?.message, tab.failure?.text, result.problem, tab.table!.failed?.message];
-    const own: Record<string, string> = { cells: "Nothing was copied, because it was stopped.", apply: "Stopped. Nothing was applied." };
+    const own: Record<string, string> = { cells: "Nothing was copied, because it was stopped.", "rows of a paste": "Nothing was pasted, because it was stopped.", apply: "Stopped. Nothing was applied." };
     expect(said).toContain(own[name] ?? "Cancelled before this statement ran.");
     expect([tab.running, tab.stopping, tab.canStop]).toEqual([false, false, false]);
     // Of changes that were never sent, everybody knows the end.
@@ -337,6 +349,30 @@ test("a reload that waits asks before it drops what was changed meanwhile", asyn
   // It was asked before anything waited, so once is enough.
   expect(ask).toHaveBeenCalledTimes(2);
   expect([table.count, table.filter]).toEqual([0, "two"]);
+});
+
+test("a reload ends a paste that waits, and one that begins while the reload waits writes nothing", async () => {
+  const counted = result.count(tab);
+  await later(SHOWN);
+  const first = pasteRows().catch((e: Error) => e.message);
+  const reloaded = tab.table!.reload({ filter: "one" });
+  await later(50);
+  await answer.rows!();
+  expect(await first).toBe("Nothing was pasted, because it was stopped.");
+  const next = pasteRows(999).catch((e: Error) => e.message);
+  await answer.count!();
+  await counted;
+  await answer.cancel!();
+  await later(50);
+  // It was sent only when the stop was over, as the load was.
+  expect(sent).toEqual(["count", "rows", "cancel", "table", "rows"]);
+  await answer.rows!();
+  expect(await next).toBe("Nothing was pasted, because the rows changed meanwhile.");
+  await answer.table!();
+  await reloaded;
+  expect([tab.table!.count, tab.table!.filter, loads()]).toEqual([0, "one", [["one", null]]]);
+  // Nothing was lost, so nobody was asked.
+  expect(ask).not.toHaveBeenCalled();
 });
 
 test("a reload that waits asks before it stops what is being applied by then", async () => {

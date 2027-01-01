@@ -6,6 +6,7 @@ import { Table } from "../table.svelte";
 import { Cells, type Shown } from "./cells.svelte";
 import { Editing } from "./editing.svelte";
 import { Selection } from "./selection.svelte";
+import { PAGE } from "./pages";
 import { GridState } from "./state.svelte";
 import type { Viewport } from "./viewport.svelte";
 
@@ -15,6 +16,8 @@ vi.mock("../preferences.svelte", () => ({ preferences: {} }));
 const COLUMNS = [{ name: "id", typeName: "int4", writable: true }, { name: "a", typeName: "text", writable: true }] as unknown as Column[];
 
 let of: Shown;
+let cells: Cells;
+let selection: Selection;
 let table: Table;
 let editing: Editing;
 /** Lets the rows arrive that an action waits for. */
@@ -22,7 +25,7 @@ let arrive: () => void;
 
 /** A grid of an editable table with two rows, both selected. Actions wait until the rows `arrive`. */
 beforeEach(() => {
-  const tab = { id: "t" } as Tab;
+  const tab = { id: "t", settled: async () => {} } as unknown as Tab;
   const result = new Result("", tab);
   result.columns = COLUMNS;
   result.finish([["1", "x", "7"], ["2", "y", "8"]], "all", 2, 1, true);
@@ -31,13 +34,13 @@ beforeEach(() => {
   Object.assign(table, { editable: true, meta: { columns: COLUMNS, primaryKey: ["id"] } });
   of = { tab, result, table };
   const view = { reveal() {}, focus() {}, focusLater: () => () => {} } as unknown as Viewport;
-  const cells = new Cells(of);
+  cells = new Cells(of);
   const { load } = cells;
   cells.load = async (...rows) => {
     await new Promise<void>((resolve) => (arrive = resolve));
     return load.apply(cells, rows);
   };
-  const selection = new Selection(of, cells, view);
+  selection = new Selection(of, cells, view);
   selection.move(0, 0, false);
   selection.move(1, 1, true);
   editing = new Editing(of, cells, selection, view);
@@ -62,6 +65,137 @@ for (const [name, act, kinds] of [
   });
 }
 
+for (const [name, act] of [["Delete row", () => editing.deleteRows()], ["Set NULL", () => editing.setNull()]] as const) {
+  test(`"${name}" that waited for rows changes nothing while a cell is edited`, async () => {
+    const late = act();
+    editing.open = { value: "x" };
+    arrive();
+    await expect(late).rejects.toThrow("Nothing was changed, because a cell is being edited.");
+    expect(table.count).toBe(0);
+  });
+}
+
+/** The grid of a table with two new rows and more stored ones than are here. The others come when the test says so. */
+function paged() {
+  const { result } = of;
+  const row = (i: number) => [String(i), "x", "7"];
+  result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
+  Object.assign(result, { resultId: 1, total: 2 * PAGE });
+  vi.stubGlobal("document", { activeElement: null, body: {} });
+  Object.assign(of.tab, { waitFor: (work: () => Promise<unknown>) => work() });
+  let come!: () => void;
+  const held = new Promise<void>((done) => (come = done));
+  vi.stubGlobal("fetch", async (url: string) => {
+    await held;
+    const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
+    const lines = [...Array.from({ length: PAGE }, (_, i) => row(offset + i)), { type: "tx", state: "auto" }];
+    return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
+  });
+  table.add();
+  table.add();
+  return { grid: new GridState(of, "grid"), come };
+}
+const soon = () => new Promise((resolve) => setTimeout(resolve));
+
+const ACTIONS = [["Delete row", (grid: GridState) => grid.editing.deleteRows()], ["Set NULL", (grid: GridState) => grid.editing.setNull()]] as const;
+test.each(ACTIONS.flatMap(([name, act]) => [
+  // As many new rows as before, but not the same ones.
+  [name, "another new row took the place", act, () => (table.undo(of.result, 0, 0), table.add())],
+  [name, "the last new row is gone", act, () => table.undo(of.result, 1, 0)],
+  // A grid that is gone sees the new tab, but still its own result, which the old tab goes on showing.
+  [name, "the tab was left", act, () => Object.assign(of, { tab: { id: "u" } })],
+  [name, "the grid shows another tab", act, () => {
+    const tab = { id: "u" } as Tab;
+    Object.assign(of, { tab, result: (tab.shown = new Result("", tab)) });
+  }],
+] as const))('"%s" that waited for rows changes nothing once %s', async (_, _why, act, meanwhile) => {
+  const { grid, come } = paged();
+  grid.selection.move(1, 1, false);
+  grid.selection.move(PAGE + 5, 1, true);
+  const late = act(grid);
+  await soon();
+  meanwhile();
+  const { changes } = table;
+  come();
+  await expect(late).rejects.toThrow("Nothing was changed, because the rows changed meanwhile.");
+  expect(table.changes).toBe(changes);
+  vi.unstubAllGlobals();
+});
+
+test("who selects something else while rows are to be deleted stays on it", async () => {
+  const { grid, come } = paged();
+  const { selection } = grid;
+  const focus = vi.spyOn(grid.view, "focus");
+  selection.move(1, 1, false);
+  selection.move(PAGE + 5, 1, true);
+  const late = grid.editing.deleteRows();
+  await soon();
+  selection.move(PAGE + 9, 0, false);
+  selection.move(PAGE + 8, 1, true);
+  come();
+  await late;
+  await soon();
+  // One new row above is gone.
+  expect(table.kinds).toEqual({ deleted: PAGE + 4, changed: 0, new: 1 });
+  expect(selection.range).toEqual({ top: PAGE + 7, bottom: PAGE + 8, left: 0, right: 1 });
+  expect(selection.cursor).toEqual({ row: PAGE + 7, column: 1 });
+  // The button that was pressed may have the focus still.
+  expect(focus).toHaveBeenCalledOnce();
+  vi.unstubAllGlobals();
+});
+
+test("a cell is not opened when its value arrives after the rows have moved", async () => {
+  const { result, tab } = of;
+  let answer = (_: Response) => {};
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => (answer = resolve)));
+  const opening = async (meanwhile: () => void) => {
+    result.finish([["1", "x", "7"], ["2", { short: "y", bytes: 5000 }, "8"]], "all", 2, 1, true);
+    result.resultId = 1;
+    selection.move(cells.lead + 1, 1, false);
+    const done = editing.edit();
+    await new Promise((resolve) => setTimeout(resolve));
+    meanwhile();
+    answer(Response.json({ value: "long" }));
+    await done;
+    const { open } = editing;
+    editing.open = null;
+    return open;
+  };
+  expect(await opening(() => {})).toEqual({ value: "long" });
+  // Another row is then where the cursor is.
+  expect(await opening(() => table.add())).toBeNull();
+  expect(await opening(() => table.remove(result, cells.lead + 1, cells.lead + 1))).toBeNull();
+  table.undo(result, cells.lead + 1, 1);
+  expect(await opening(() => {})).toEqual({ value: "long" });
+  expect(await opening(() => (tab.shown = undefined))).toBeNull();
+  vi.unstubAllGlobals();
+});
+
+test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are written at once", (rows, columns) => {
+  const { result } = of;
+  const names = Array.from({ length: columns }, (_, i) => `c${i}`);
+  table.meta = { ...table.meta!, primaryKey: ["c0"], columns: names.map((name) => ({ name, writable: true })) as never };
+  result.finish(Array.from({ length: rows }, (_, i) => [String(i), ...names.slice(1).map(() => "x"), "7"]), "all", rows, 1, true);
+  const line = Object.fromEntries(names.slice(1).map((name) => [name, "y"]));
+  const began = performance.now();
+  table.write(result, 0, Array.from({ length: rows }, () => line));
+  expect(performance.now() - began).toBeLessThan(2000);
+  expect(table.count).toBe(rows);
+});
+
+test("a column can have the name of what every object has", () => {
+  const { result } = of;
+  const columns = table.meta!.columns.map((c) => (c.name === "a" ? { ...c, name: "constructor" } : c));
+  table.meta = { ...table.meta!, columns: [...columns, { name: "b" } as never] };
+  table.add();
+  table.set(result, 1, 0, "9");
+  expect([table.value(result, 0, 1), table.value(result, 1, 1)]).toEqual([undefined, undefined]);
+  // Undoing a cell without a change undoes its row, also when others there are changed.
+  table.set(result, 1, 2, "9");
+  table.undo(result, 1, 1);
+  expect(table.kinds).toEqual({ deleted: 0, changed: 0, new: 1 });
+});
+
 test("a grid says whether a cell is being edited", () => {
   const { editing: cell, tools } = new GridState(of, "grid");
   expect(tools.isEditing()).toBe(false);
@@ -69,4 +203,19 @@ test("a grid says whether a cell is being edited", () => {
   expect(tools.isEditing()).toBe(true);
   cell.done(undefined, "elsewhere");
   expect(tools.isEditing()).toBe(false);
+});
+
+test("a row keeps its failure until it is changed itself", () => {
+  const { result } = of;
+  table.add();
+  table.add();
+  const added = { id: table.inserts[0]!.id, touch: () => table.set(result, 0, 1, "y"), other: () => table.set(result, 1, 1, "y") };
+  const stored = { id: '["1","7"]', touch: () => table.setNull(result, 2, 2, [1]), other: () => table.remove(result, 3, 3) };
+  for (const { id, touch, other } of [added, stored]) {
+    table.failed = { id, index: 0, message: "refused" };
+    other();
+    expect(table.failed?.id).toBe(id);
+    touch();
+    expect(table.failed).toBeNull();
+  }
 });

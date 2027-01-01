@@ -4,6 +4,7 @@ import { Cells, type Shown } from "./cells.svelte";
 import { Columns } from "./columns.svelte";
 import { copy } from "./copy";
 import { Editing } from "./editing.svelte";
+import { paste, pasteClipboard } from "./paste";
 import { Selection } from "./selection.svelte";
 import { sortBy } from "./sort";
 import { Viewport } from "./viewport.svelte";
@@ -17,6 +18,14 @@ export class GridState {
   readonly editing: Editing;
   /** The value that is shown in full. */
   viewed = $state<{ column: string; typeName: string; value: string | null; incomplete: boolean } | null>(null);
+
+  /** Counts the values that were asked for. */
+  private views = 0;
+
+  /** What a screen reader says about the last paste. */
+  said = $state("");
+  /** Ends with the last paste, however that ends. */
+  private pasted = Promise.resolve();
 
   /** Belongs to the component that creates it, and ends with it. `id` is unique on the page. */
   constructor(
@@ -59,12 +68,21 @@ export class GridState {
     focus();
   }
 
-  /** Shows the value at the cursor in full. */
+  /** Shows the value at the cursor in full. The one that was asked for last counts. */
   async viewValue() {
     const { row, column } = this.selection.cursor;
     const info = this.of.result.columns[column];
     if (!info || !this.cells.has(row)) return;
-    this.viewed = { column: info.name, typeName: info.typeName, ...(await this.cells.full(row, column)) };
+    const view = ++this.views;
+    const full = await this.cells.open(row, column);
+    if (full && view === this.views) this.viewed = { column: info.name, typeName: info.typeName, ...full };
+  }
+
+  /** Pastes a text, after the pastes that are not over yet. So the later one wins. */
+  paste(text: string, at?: Parameters<typeof paste>[3]): Promise<void> {
+    const work = paste(this, text, this.pasted, at);
+    this.pasted = Promise.allSettled([this.pasted, work]).then(() => {});
+    return work;
   }
 
   readonly tools: GridTools = {
@@ -75,6 +93,7 @@ export class GridState {
     copy: () => report(copy(this)),
     copyRow: () => report(copy(this, { rows: true })),
     copyAs: (as) => report(copy(this, { as })),
+    paste: () => report(pasteClipboard(this)),
     view: () => report(this.viewValue()),
     sort: (descending) => sortBy(this.of, this.selection.cursor.column, descending),
     addRow: () => this.editing.addRow(),

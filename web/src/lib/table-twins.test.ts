@@ -33,8 +33,8 @@ const states = () => ROWS.map((_, row) => table.state(result, row));
 const [P, C] = [ROWS[0]![3], ROWS[1]![3]];
 
 test("changes to different columns of two rows with one key stay with their rows", async () => {
-  table.set(result, 0, 1, "new a", "pa");
-  table.set(result, 1, 2, "new b", "cb");
+  table.set(result, 0, 1, "new a");
+  table.set(result, 1, 2, "new b");
   expect(table.count).toBe(2);
   const shown = [0, 1, 2].map((row) => [1, 2].map((column) => table.value(result, row, column)));
   expect(shown).toEqual([["new a", undefined], [undefined, "new b"], [undefined, undefined]]);
@@ -44,11 +44,18 @@ test("changes to different columns of two rows with one key stay with their rows
 });
 
 test("the same column of two rows with one key gets two values", async () => {
-  table.set(result, 1, 1, "c", "ca");
-  table.set(result, 0, 1, "p", "pa");
+  table.set(result, 1, 1, "c");
+  table.set(result, 0, 1, "p");
   expect([table.value(result, 0, 1), table.value(result, 1, 1)]).toEqual(["p", "c"]);
   table.setNull(result, 1, 1, [2]);
   expect([table.value(result, 0, 2), table.value(result, 1, 2)]).toEqual([undefined, null]);
+});
+
+test("one paste over rows with one key gives each its own line", () => {
+  table.write(result, 0, [{ a: "p", b: "pb" }, { a: "c", b: null }, { a: "q" }]);
+  expect([0, 1, 2].map((row) => [1, 2].map((column) => table.value(result, row, column))))
+    .toEqual([["p", undefined], ["c", null], ["q", undefined]]);
+  expect(table.count).toBe(3);
 });
 
 test("two rows with one key are deleted both, or one alone", async () => {
@@ -58,15 +65,15 @@ test("two rows with one key are deleted both, or one alone", async () => {
   expect(sent.map(({ type, xmin }) => [type, xmin])).toEqual([["delete", P], ["delete", C]]);
   table.undo(result, 0, 1);
   expect(states()).toEqual([undefined, "removed", undefined]);
-  table.set(result, 0, 1, "kept", "pa");
+  table.set(result, 0, 1, "kept");
   expect(states()).toEqual(["changed", "removed", undefined]);
   await table.preview();
   expect(sent.map(({ type, xmin }) => [type, xmin])).toEqual([["delete", C], ["update", P]]);
 });
 
 test("only the row that failed is marked", async () => {
-  table.set(result, 0, 1, "p", "pa");
-  table.set(result, 1, 1, "c", "ca");
+  table.set(result, 0, 1, "p");
+  table.set(result, 1, 1, "c");
   await table.preview();
   await table.apply();
   expect([0, 1, 2].map((row) => table.isFailed(result, row))).toEqual([false, true, false]);

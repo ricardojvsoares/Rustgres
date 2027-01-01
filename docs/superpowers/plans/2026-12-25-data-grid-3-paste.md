@@ -56,9 +56,12 @@ Not known until tried by hand: where Firefox and Safari send the event, and whet
 - **What then has no tab and no LF is one value, taken literally,** quotes included. This also covers a single cell of Excel, which ends with CRLF.
 - **A field is quoted only if all of it is:** it starts with a quote, inner quotes are doubled, and after the closing quote comes a tab, an LF or the end. Everything else is literal up to the next tab or LF: `5"`, `"a" b`, `"never closed`.
 - **The reading takes one pass.** A quote that is never closed is looked for only once, or many of them would take quadratic time.
-- **An empty field is NULL, and `""` is an empty text.** An empty line between others is one empty field, as the design says, so it stages NULL in the first column.
+- **An empty field is NULL, and `""` is an empty text.** An empty line between others is one empty field, as the design says, so it stages NULL in the first column. A text that is only a line break is one empty field too: a spreadsheet gives that for one empty cell.
 - **An empty clipboard, or one with only a picture, changes nothing** and says so. So a copied lone NULL cannot be pasted, and the message names "Set NULL".
 - **The event is heard on the document,** and counts only while the grid itself has the focus. The text field of an open cell, the filter and dialogs keep the paste of the browser.
+- **Whoever goes on while a paste waits stays there.** The pasted cells are selected only if nothing else was selected since the paste was asked for, even when that was the same cell again. Otherwise the next key would change what was pasted. When new rows are added above, the selection moves with its rows. "Delete row" does the same.
+- **The new rows must be the same ones,** not only as many. Their ids are compared, so a paste never goes into another new row than the one that was selected.
+- **A text of more than 100,000 rows** is refused without being read to its end, because reading 4 million line breaks takes 800 MB for a moment.
 - **The menu entry "Paste"** reads the clipboard at once, because browsers allow it only right after a click. Without HTTPS, without permission or in a browser that cannot do it, the message says to press `Ctrl+V`. In an empty table there is no cell menu, so `Ctrl+K` has the entry too.
 
 ### Our own copy
@@ -92,6 +95,7 @@ The target is the selection when the event comes. The rows are loaded, then ever
 | NULL into a NOT NULL column | New row: the cell is "default" again, also when it had a value. Stored row: NULL is staged, and Postgres refuses it, as with "Set NULL" |
 | The value that the database has | No change is staged, and one that was there goes away |
 | The rows are read again meanwhile, a new row was added, the tab was left | "Nothing was pasted, because the rows changed meanwhile." |
+| One of the cells was changed meanwhile | "Nothing was pasted, because you changed one of these cells meanwhile." |
 | A second paste while one waits | It waits for the first, so the later one wins |
 | A filter or sort that does not fit the new values | Staged rows stay where they are until they are applied. After that the filter counts. If rows were added or changed while a filter is on, a message says that it may hide some of them |
 
@@ -128,10 +132,47 @@ export function replace(staged: Staged, patch: Patch): Staged;   // the only pla
 export function written(before: RowChange | undefined, row: StoredRow, values: Values): RowChange | undefined;
 ```
 
-- Every change goes through `Table.change(patch)`: a typed value, "Set NULL", a new row, a deletion, undo and a paste. It copies once and draws once.
+- Every change goes through `Table.stage(patch)`: a typed value, "Set NULL", a new row, a deletion, undo and a paste. It copies once and draws once.
 - `Staged` and what it holds are never changed in place.
-- **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. A paste follows the same rule.
+- **A cell that is edited stays the same cell.** Rows are counted from the top, new rows first. "Delete row" and "Set NULL" can wait for rows, and the user can begin to edit a cell meanwhile. When new rows above it then go away, the open field belongs to another row, and what is typed is staged there. This was found by reading the code and is not seen yet, so the test comes first. An action that waited changes nothing while a cell is edited, and says so. It does nothing under an open review either, since step 3a. A paste follows the same rules. A long value that is read to be edited does not open its cell once the rows have moved.
 - **Undo can build on it.** The patch that takes an action back is what `staged` holds for the same keys before `replace`, and the old `inserts`. Applying that gives the patch for redo in the same way. It holds references, not copies. Step 3 does not build it, because nothing would use it yet.
+
+## Decisions: what happens while an action waits
+
+Rows or a value can take a while, and the user goes on meanwhile. Four rules hold for every action:
+
+1. **It acts where it was asked for,** on the rows and columns that were selected then.
+2. **It ends with its grid.** Another grid shows the rows after a review, after another tab and after reading again, also when it is the same result. Its cursor and its editor are its own.
+3. **It never overwrites what the user did later.** What was written since counts, also when the value was the same before. All or nothing stays: one such cell among those it would write, and it changes nothing. The same holds between two actions that wait: the later one wins.
+4. **It leaves the selection to who went on.** When rows above go away or are added, the selection stays on its rows.
+
+"Rows" stands for "…, because the rows changed meanwhile.", "cells" for "…, because you changed one of these cells meanwhile.", "edited" for "…, because a cell is being edited." While the review is open, "rows" says "…, because the review was opened meanwhile." After each of these nothing was done. "Quiet" means that nothing is done and nothing is said.
+
+| Meanwhile | Copy | Paste | Set NULL | Delete row | Opening a cell | View value |
+|---|---|---|---|---|---|---|
+| Something else is selected | done | done | done | done | quiet | done |
+| A cell is being typed in | done, without it | edited | edited | edited | quiet | done |
+| One of its cells was typed in, set to NULL or taken back | done, without it | cells | cells | cells | quiet | done |
+| Another cell of these rows was changed | done | done | done | cells | done | done |
+| A cell of another row was changed | done | done | done | done | done | done |
+| One of its rows was deleted, also after typing in it | done, with it | done, left out and counted | done, left out | done | quiet | done |
+| A new row was added or taken away, or one took the place of another | rows | rows | rows | rows | quiet | done |
+| Sorted, filtered, read again, run again | rows | rows | rows | rows | quiet | quiet |
+| Another tab, the review or "Details", whether the user came back or not | rows | rows | rows | rows | quiet | quiet |
+| The tab was closed, or the user logged out | "…, because the tab was closed." | the same | quiet | quiet | quiet | quiet |
+| A change that was asked for before it comes first | done, without it | done, and wins | done, and wins | done | quiet | done |
+| The same is asked for once more | the newer one | both, one after the other | both | both | the first to come | the newer one |
+
+- `lib/grid/waiting.test.ts` has a test for each of these cells, the last two rows by examples. Whoever adds an action adds a column there and here.
+- "Delete row" takes away everything that is staged in its rows, so each column of them counts. Typed values in new rows would be gone without a trace.
+- A copy takes the staged values of the moment of the press. So changes do not stop it, and rows that move do.
+- A paste whose clipboard is read only after its tab was closed is quiet as well: there is nothing to tell any more.
+- **The export of a selection** does not wait for rows. The panel gets the numbers of the rows and columns at the press, and the server reads them. New rows are not among them. If the user went on while the panel was loaded, it does not open and a message says so (`export.test.ts`).
+- **"Go to row" and "Go to end"** are older than this step. They do nothing while a cell is edited, but move the cursor of who went on. Step 4 brings them, filling and duplicating under these rules.
+
+**The check comes right before the act.** Rows can arrive for two actions at once. Each looks whether its rows are still in their places once it has them, and then the first one takes new rows away. So the second one has to look again, with no wait in between. A random mix of actions, typing and undo found this. It is the last test of the file: whatever order the answers come in, the result must be as if each action had been done at once, or not at all.
+
+How it is done: `Cells.stay()` tells whether the grid is still there, `Cells.watch()` whether its rows are still in their places as well. `Table.noteLater()` gives an action a list of the cells that are written from then on. Every change goes through `Table.stage`, which adds to the lists of all actions that wait, except those that were asked for after the one that writes and write themselves. An action that only reads, such as opening a cell, is told of every change.
 
 ## Decisions: applying
 
@@ -204,27 +245,28 @@ These go into `fix/grid-focus`. `fix/focus-more` has the buttons for pages and s
 
 ## Task 6: staging as one operation
 
-- [ ] `staging.test.ts` first: a value equal to the stored one, over a deletion, new rows, a patch with nothing in it, the old `Staged` stays as it was, and a patch made from the state before brings that state back.
-- [ ] 100,000 cells take less than a second in the test, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
+- [x] `staging.test.ts` first: a value equal to the stored one, over a deletion, new rows, a patch with nothing in it, the old `Staged` stays as it was, and a patch made from the state before brings that state back.
+- [x] 100,000 cells take less than two seconds in the test, also on a slow computer, as 10,000 × 10 and as 63 × 1,599. Then `Table` goes through it, with the present end-to-end tests unchanged. Commit.
 
-- [ ] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
+- [x] `editing.test.ts`: "Delete row" and "Set NULL" while a cell is opened, and a long value that arrives after the rows have moved. This needs no browser, because `GridState` and `Table` work in Node.
+- [x] End-to-end: "Delete row" for new rows and rows that are still loading, while a cell below them is opened and typed into. What is typed is staged in that cell or nowhere. Commit.
 
 ## Task 7: reading the text
 
-- [ ] `paste.test.ts`: the rules above, the texts that Excel, LibreOffice and Google Sheets give, `fromTsv(toTsv(cells))` for many odd cells, and 4 MB of quotes that are never closed in less than a second. Commit.
-- [ ] `copy.ts` remembers, `copyText` says whether the clipboard took the text. A test for each line of the table of our own copy. Commit.
+- [x] `tsv.test.ts`: the rules above, the texts that Excel, LibreOffice and Google Sheets give, `fromTsv(toTsv(cells))` for many odd cells, and 4 MB of quotes that are never closed in less than a second. Commit.
+- [x] `copy.ts` remembers the cells once the clipboard has taken the text. A test for each line of the table of our own copy. Commit.
 
 ## Task 8: pasting
 
-- [ ] End-to-end for each line of the table "where it goes", each limit at its last allowed value and one beyond, a paste into the text field of a cell, into the filter and into a query's result. After each refusal, the staged changes are as before.
-- [ ] On 15 and 19: every type is copied and pasted into another table, applied, and the rows are equal, with NULL, empty text, long values, CR and CRLF. Commit.
-- [ ] Menu and palette, with and without HTTPS and permission. Commit.
+- [x] End-to-end for each line of the table "where it goes", each limit at its last allowed value and one beyond, a paste into the text field of a cell, into the filter and into a query's result. After each refusal, the staged changes are as before.
+- [x] On 15 and 19: every type is copied and pasted into another table, applied, and the rows are equal, with NULL, empty text, long values, CR and CRLF. Commit.
+- [x] Menu and palette, with and without HTTPS and permission. Commit.
 
 ## Task 9: finish
 
-- [ ] Break each check on purpose and see a test fail.
+- [x] Break each check on purpose and see a test fail.
 - [ ] The list for trying by hand: Excel, LibreOffice and Google Sheets in both directions, with a cell that has a quote, a line break or nothing. `Ctrl+V` and "Paste" in Firefox and Safari. 10,000 rows over a slow connection, with "Stop".
-- [ ] Settings lists `Ctrl+V`. `ARCHITECTURE.md`, `README.md` where it lists what the grid can do, row 1.2 of the roadmap. All checks, new tests ten times, the first page load.
+- [x] Settings lists `Ctrl+V`. `ARCHITECTURE.md`, `README.md` where it lists what the grid can do, row 1.2 of the roadmap. All checks, new tests ten times, the first page load.
 
 ## Later
 

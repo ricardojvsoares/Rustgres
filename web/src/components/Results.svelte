@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { shortcutText } from "../lib/commands";
+  import { shortcutText } from "../lib/shortcut";
   import { keepFocus } from "../lib/focus.svelte";
   import { layout, toggleResults } from "../lib/layout.svelte";
   import type { Tab } from "../lib/tab.svelte";

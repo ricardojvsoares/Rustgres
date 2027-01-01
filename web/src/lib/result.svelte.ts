@@ -26,6 +26,7 @@ export interface GridTools {
   /** Whether a cell is being edited. Its text is not staged yet. */
   isEditing: () => boolean;
   copy: () => void;
+  paste: () => void;
   view: () => void;
   sort: (descending: boolean) => void;
   copyRow: () => void;

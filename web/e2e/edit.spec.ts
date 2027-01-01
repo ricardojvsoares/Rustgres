@@ -254,6 +254,48 @@ test("a sort by a column that is gone is dropped, and the page says so", async (
   expect(await read(backend, "select name from people where id = 2")).toEqual([["mine"]]);
 });
 
+for (const still of [true, false]) {
+  test(`what is typed below rows that are still to be deleted stays in its cell, ${still ? "and nothing is deleted while it is open" : "and the others are deleted"}`, async ({ workspace: page, backend }) => {
+    await open(page, backend, "create table many(id int primary key, name text); insert into many select g, 'name ' || g from generate_series(1, 2000) g", "many");
+    await button(page, "Add row").click();
+    await cell(page, "name 1").click();
+    await page.keyboard.press("Control+End");
+    // From here up to the new row. Most of the rows between are not loaded.
+    await cell(page, "name 1995").click();
+    await page.keyboard.press("Control+Shift+Home");
+    let go = () => {};
+    const held = new Promise<void>((done) => (go = done));
+    await page.route(/\/rows\?/, async (route) => {
+      await held;
+      await route.continue().catch(() => {});
+    });
+    const asked = page.waitForRequest(/\/rows\?/);
+    await page.keyboard.press("Control+Delete");
+    await asked;
+    // The grid is at its start now, so the last rows have to be loaded first.
+    await page.keyboard.press("Control+End");
+    await cell(page, "name 1998").click();
+    await page.keyboard.type("typed");
+    if (!still) await page.keyboard.press("Enter");
+    go();
+    if (still) {
+      await expect(page.getByRole("alert")).toContainText("Nothing was changed, because a cell is being edited.");
+      await page.keyboard.press("Enter");
+      // The new row is still there.
+      await expect(button(page, "Review 2 changes")).toBeVisible();
+      await expect(cell(page, "typed")).toBeVisible();
+      return;
+    }
+    await expect(button(page, "Review 1,996 changes")).toBeVisible();
+    await expect(cell(page, "typed")).toBeVisible();
+    await apply(page);
+    await applied(page);
+    expect(await read(backend, "select * from many order by id")).toEqual([
+      ["1996", "name 1996"], ["1997", "name 1997"], ["1998", "typed"], ["1999", "name 1999"], ["2000", "name 2000"],
+    ]);
+  });
+}
+
 test("a new filter replaces a load that is still running", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep(20) is null");

@@ -4,9 +4,10 @@
   import { duration, rowCount, when } from "../lib/time";
   import { app } from "../lib/app.svelte";
   import type { CatalogObject } from "../lib/catalog.svelte";
-  import { commands, shortcutText } from "../lib/commands";
+  import { commands } from "../lib/commands";
   import { closing } from "../lib/dialog";
   import { openPast } from "../lib/run.svelte";
+  import { shortcutText } from "../lib/shortcut";
   import { tabs } from "../lib/tabs.svelte";
 
   let { mode }: { mode: "commands" | "history" | "tables" } = $props();

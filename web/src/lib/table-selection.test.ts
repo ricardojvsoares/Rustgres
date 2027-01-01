@@ -21,7 +21,7 @@ function open(page = pageOf()) {
   result.resultId = 1;
   result.finish(page(0), "more", PAGE, 1, true);
   result.pages.put(2, page(2));
-  const set = (row: number, column: number) => table.set(result, row + table.inserts.length, column, "new", "a");
+  const set = (row: number, column: number) => table.set(result, row + table.inserts.length, column, "new");
   const changes = (first: number, rows: number, ...columns: number[]) => table.changesIn(result, { first, rows, added: 0, columns });
   return { table, result, set, changes };
 }
