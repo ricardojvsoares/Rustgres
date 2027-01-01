@@ -17,7 +17,16 @@ export interface Backend {
   connect(change?: object): Promise<string>;
   /** Runs SQL outside the interface and returns its rows. */
   sql(script: string): Promise<string[][]>;
+  /** Makes SQL with `HELD` wait until the returned function is called. */
+  hold(): Promise<() => Promise<void>>;
 }
+
+/** Waits while a test holds it, however long the page takes. A sleep can be over before the page has looked. */
+export const HELD = "held()";
+
+/** Rustgres works out all rows of a query with side effects before it shows any. Taking a lock is one, unless this hides it. */
+const HOLD = `create function held() returns text stable language plpgsql
+  as $$ begin perform pg_advisory_xact_lock_shared(1); return ''; end $$; select pg_advisory_lock(1)`;
 
 export const test = base.extend<{ backend: Backend; workspace: Page }>({
   baseURL: async ({}, use, info) => {
@@ -74,6 +83,12 @@ export const test = base.extend<{ backend: Backend; workspace: Page }>({
         } finally {
           await api.delete(`/api/connections/${id}`);
         }
+      },
+      hold: async () => {
+        const id = await save(form(database));
+        await run("holder", id, HOLD);
+        // Its session ends with the connection, and the lock with the session.
+        return async () => expect((await api.delete(`/api/connections/${id}`)).ok()).toBe(true);
       },
     });
 

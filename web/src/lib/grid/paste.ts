@@ -87,7 +87,7 @@ async function pasteAt(grid: GridState, text: string, before: Promise<void>, { t
   const ready = find().catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was pasted, because ${stop.signal.reason}.`) : e;
   });
-  const at = await tab.waitFor(ready, (why) => stop.abort(why));
+  const at = await tab.waitFor(() => ready, (why) => stop.abort(why));
   check();
   const wasEmpty = !cells.total;
   const { written, remark } = stage(of, table, at, lines, lead, later!);

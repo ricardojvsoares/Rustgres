@@ -113,6 +113,7 @@ export async function prepare(
   const file = fileOf(tab, choice.format, part);
   if (result.onServer) {
     try {
+      await tab.settled();
       const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
       const { first, rows, columns } = part ?? {};
       const body = { ...choice, name, part: part && { first, rows, columns } };

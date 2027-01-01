@@ -10,6 +10,7 @@ pub mod import;
 pub mod imports;
 pub mod refine;
 pub mod registry;
+mod requests;
 pub mod session;
 pub mod template;
 pub mod tunnel;

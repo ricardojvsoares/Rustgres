@@ -25,7 +25,7 @@ let arrive: () => void;
 
 /** A grid of an editable table with two rows, both selected. Actions wait until the rows `arrive`. */
 beforeEach(() => {
-  const tab = { id: "t" } as Tab;
+  const tab = { id: "t", settled: async () => {} } as unknown as Tab;
   const result = new Result("", tab);
   result.columns = COLUMNS;
   result.finish([["1", "x", "7"], ["2", "y", "8"]], "all", 2, 1, true);
@@ -82,7 +82,7 @@ function paged() {
   result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
   Object.assign(result, { resultId: 1, total: 2 * PAGE });
   vi.stubGlobal("document", { activeElement: null, body: {} });
-  Object.assign(of.tab, { waitFor: (work: Promise<unknown>) => work });
+  Object.assign(of.tab, { waitFor: (work: () => Promise<unknown>) => work() });
   let come!: () => void;
   const held = new Promise<void>((done) => (come = done));
   vi.stubGlobal("fetch", async (url: string) => {

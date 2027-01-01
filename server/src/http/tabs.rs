@@ -133,17 +133,18 @@ pub async fn run(
     let config = resolve(&app, &body.connection_id).await?;
     let session =
         open(&app, asked, &id, &body.connection_id, &config, body.options.reconnect).await?;
-    if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
-        app.sessions.release_results(&id, &config).await;
-    }
+    let Run { connection_id, script, options } = body;
+    let history = Recorder { store: app.store.clone(), connection_id, running: None, last: None };
     let (sender, receiver) = mpsc::channel(QUEUE);
-    tokio::spawn(async move { session.run(&body.script, body.options, sender).await });
-    let history = Recorder {
-        store: app.store.clone(),
-        connection_id: body.connection_id,
-        running: None,
-        last: None,
-    };
+    tokio::spawn(async move {
+        let statements = sql::split(&script);
+        let release = async {
+            if statements.iter().any(|statement| sql::needs_table_alone(&statement.text)) {
+                app.sessions.release_results(&id, &config).await;
+            }
+        };
+        session.run_after(release, &script, options, sender).await;
+    });
     Ok(stream(receiver, Some(history)))
 }
 

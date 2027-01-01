@@ -102,7 +102,7 @@ test("going to the end can be cancelled", async ({ workspace: page }) => {
   await button(page, "Go to end").click();
   await expect(status(page)).toContainText("Loading");
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Loading");
+  await expect(status(page)).not.toContainText(/Loading|Stopping/);
   await expect(cell(page, "1")).toBeVisible();
 });
 
@@ -159,12 +159,14 @@ test("editing keeps line endings", async ({ workspace: page, backend }) => {
 test("reconnecting loads the table again", async ({ workspace: page, backend }) => {
   await openTable(page, backend, "create table things(id int primary key, name text); insert into things values (1, 'here')");
   await expect(cell(page, "here")).toBeVisible();
-  await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep(0.7) is not null");
+  await backend.sql("create table naps(seconds int); insert into naps values (30)");
+  await page.getByRole("textbox", { name: "Filter rows" }).fill("pg_sleep((select seconds from naps)) is not null");
   await page.keyboard.press("Enter");
   await expect(status(page)).toContainText("Running");
   await backend.sql(
     "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()",
   );
+  await backend.sql("update naps set seconds = 0");
   await button(page, "Reconnect").click();
   await expect(cell(page, "here")).toBeVisible();
 });

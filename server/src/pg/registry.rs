@@ -11,15 +11,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
-use tokio::{
-    task::{JoinHandle, JoinSet},
-    time::timeout,
-};
+use tokio::{task::JoinHandle, time::timeout};
 
 /// How long to wait before looking again whether a session with earlier settings is still in use.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// How long a statement waits for the results of other tabs to close.
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+/// How long whoever ends sessions waits for the statements that this stops.
+pub const END_WITHIN: Duration = Duration::from_secs(1);
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
 const CLOSED: &str = "This tab's connection was closed, so nothing was run.";
@@ -193,10 +192,15 @@ impl Tabs {
 
 type Entries = Mutex<Tabs>;
 
-/// Ends them all together, because each may wait for a server that does not answer.
-async fn end(sessions: Vec<Arc<Session>>, why: &'static str) {
-    let end = |session: Arc<Session>| async move { session.end(why).await };
-    sessions.into_iter().map(end).collect::<JoinSet<()>>().join_all().await;
+/// Ends them all together, and returns what waits for that. Each goes on by itself when nobody
+/// waits, because its server may not answer.
+fn end(sessions: Vec<Arc<Session>>, why: &'static str) -> impl Future<Output = ()> + Send {
+    let ending: Vec<_> = sessions.into_iter().map(|s| tokio::spawn(s.end(why))).collect();
+    async {
+        for one in ending {
+            let _ = one.await;
+        }
+    }
 }
 
 /// What a tab's next statement should use.
@@ -303,13 +307,16 @@ impl Registry {
             tabs.closed.insert(tab.to_owned(), (turn, Instant::now()));
             tabs.take(|id, _| id == tab)
         };
-        end(sessions, CLOSED).await;
+        let _ = timeout(END_WITHIN, end(sessions, CLOSED)).await;
     }
 
-    /// Ends every session of a connection that was deleted.
-    pub async fn close_all(&self, connection: &str) {
+    /// Ends every session of a connection that was deleted, and returns what waits until all have
+    /// ended. They end when nobody waits, too.
+    ///
+    /// Must be called inside a Tokio runtime.
+    pub fn close_all(&self, connection: &str) -> impl Future<Output = ()> + Send + use<> {
         let sessions = lock(&self.entries).take(|_, of| of == connection);
-        end(sessions, DELETED).await;
+        end(sessions, DELETED)
     }
 
     /// Closes the sessions that were opened with other settings than the connection has now, each as

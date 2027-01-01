@@ -1,7 +1,7 @@
 mod common;
 
 use common::{
-    app::{App, connected, form, hang_up, running, until},
+    app::{App, connected, form, hang_up, running, sleeping, until},
     both,
 };
 use futures_util::StreamExt;
@@ -135,8 +135,9 @@ async fn results_are_paged_counted_and_cancelled() {
         assert_eq!(r.one("failed")["error"]["kind"], "expired");
         assert_eq!(r.one("tx")["state"], "auto");
 
+        let client = db.client().await;
         let (out, _) = tokio::join!(run(&app, "t", &id, "select pg_sleep(30)"), async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            until(&client, &sleeping(1)).await;
             app.post("/api/tabs/t/cancel", json!({})).await.ok()
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
