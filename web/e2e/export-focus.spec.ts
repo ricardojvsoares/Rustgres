@@ -9,7 +9,7 @@ const MANY = "select g as n, 'row ' || g as label from generate_series(1, 3000) 
 /** Goes on until it is stopped. */
 const SLOW = "select g, case when g > 1500 then pg_sleep(20) end from generate_series(1, 3000) g";
 const exporting = (page: Page) => expect(status(page)).toContainText("Exporting");
-const ended = (page: Page) => expect(status(page)).not.toContainText("Exporting");
+const ended = (page: Page) => expect(status(page)).not.toContainText(/Exporting|Stopping/);
 
 test("closing the panel gives the focus back to where it was", async ({ workspace: page }) => {
   await run(page, MANY);

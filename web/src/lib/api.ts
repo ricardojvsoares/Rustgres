@@ -142,7 +142,7 @@ export async function request(
       ...options,
     });
   } catch (e) {
-    if (options.signal?.aborted) throw e;
+    if (options.signal?.aborted && options.signal.reason?.name !== "TimeoutError") throw e;
     throw new ApiFail(0, "offline", "Rustgres is not answering. Check that its container is running.");
   }
   if (response.ok) return response;

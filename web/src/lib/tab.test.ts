@@ -51,6 +51,17 @@ test("a page that breaks off is no page, and is asked for again", async () => {
   expect([result.known, result.total]).toEqual([503, 503]);
 });
 
+test("a page that is refused for a moment leaves the result open", async () => {
+  const result = await opened();
+  const error = { kind: "rejected" as const, message: "Try again in a moment.", detail: null, hint: null, sqlstate: null, position: null };
+  answers.push([{ type: "failed", index: 0, error, ms: 1 }, tx]);
+  await expect(result.pages.fetch(500, 502)).rejects.toThrow("Try again in a moment.");
+  expect(result.expired).toBe(false);
+  answers.push([{ type: "failed", index: 0, error: { ...error, kind: "sql" }, ms: 1 }, tx]);
+  await expect(result.pages.fetch(500, 502)).rejects.toThrow();
+  expect(result.expired).toBe(true);
+});
+
 test("a page without rows that breaks off does not tell how many rows there are", async () => {
   const result = await opened();
   answers.push([]);

@@ -53,6 +53,15 @@ async fn each_mode_connects_and_stops_a_statement() {
             let result = timeout(Duration::from_secs(10), stopped).await.expect("it goes on");
             let code = result.unwrap_err().code().unwrap().code().to_owned();
             assert_eq!(code, "57014", "{mode:?}");
+
+            // In a tab, the same connection goes on with the next statement.
+            let stop = async {
+                until(&db.client().await, &running("FETCH 10 ")).await;
+                session.cancel().await.unwrap();
+            };
+            let (stopped, ()) = tokio::join!(run(&session, "select pg_sleep(60)"), stop);
+            assert_eq!(stopped.one("failed")["error"]["kind"], "cancelled", "{mode:?}");
+            run(&session, "select 1").await.ok();
         }
     })
     .await;

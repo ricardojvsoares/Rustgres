@@ -19,7 +19,13 @@ interface Changes {
   readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
 }
 
+/** Which rows are shown, and in which order. */
+type View = Partial<Pick<Table, "filter" | "sort">>;
+
 export type RowState = "added" | "changed" | "removed" | undefined;
+
+/** What the user is asked about before the rows are read again. */
+const AGAIN = "Loading the rows again";
 
 const MEGABYTE = 1024 * 1024;
 /** The most that a request may hold, as UTF-8. */
@@ -43,6 +49,8 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** What the last reload asked for that still waits, with the changes of those before it. */
+  private wanted = $state.raw<View>();
   /** The column that these rows should have been sorted by, but that the table no longer has. */
   lostSort = $state<string>();
 
@@ -124,7 +132,10 @@ export class Table {
     return this.applying || !!this.unsure;
   }
 
-  async load() {
+  async load(view: View = {}) {
+    // The filter and the sort on screen are always those of the rows.
+    this.tab().mustBeFree();
+    Object.assign(this, view);
     this.discard();
     this.outdated = undefined;
     this.lostSort = undefined;
@@ -146,12 +157,38 @@ export class Table {
   }
 
   /** Loads again, after asking about changes that would be lost. */
-  async reload(change: { filter?: string; sort?: Table["sort"] } = {}) {
-    if (!(await this.mayDiscard("Loading the rows again"))) return;
-    // A slow load must not keep the user from changing the filter.
-    await this.tab().cancel();
-    Object.assign(this, change);
-    await this.load();
+  async reload(view: View = {}) {
+    if (await this.mayDiscard(AGAIN)) await this.replace(view);
+  }
+
+  /** Whether a reload waits until something else has stopped. */
+  get waits() {
+    return !!this.wanted;
+  }
+
+  /** A reload that waits loads nothing any more. */
+  stopWaiting() {
+    this.wanted = undefined;
+  }
+
+  /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
+  private async replace(view: View = {}) {
+    const mine = (this.wanted = { ...this.wanted, ...view });
+    try {
+      for (;;) {
+        const { inserts, staged } = this;
+        // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
+        do await this.tab().end();
+        while (mine === this.wanted && this.tab().running);
+        if (mine !== this.wanted) return;
+        if (!this.applying && inserts === this.inserts && staged === this.staged) break;
+        // The user has agreed to lose what was there before this waited, and nothing else.
+        if (!(await this.mayDiscard(AGAIN))) return;
+      }
+    } finally {
+      if (mine === this.wanted) this.wanted = undefined;
+    }
+    await this.load(mine);
   }
 
   async mayDiscard(action: string): Promise<boolean> {
@@ -181,7 +218,8 @@ export class Table {
 
   /** Sorts by a column: ascending, then descending, then not at all. */
   nextSort(column: string) {
-    const now = this.sort?.column === column ? this.sort : null;
+    const { sort: before } = { sort: this.sort, ...this.wanted };
+    const now = before?.column === column ? before : null;
     const sort = !now ? { column, descending: false } : now.descending ? null : { column, descending: true };
     return this.reload({ sort });
   }
@@ -404,15 +442,19 @@ export class Table {
     this.saved = false;
     this.tells = false;
     this.sending = new AbortController();
+    const endWork = this.tab().beginWork();
     const { changes } = this;
     const list = this.list();
     try {
+      await this.tab().settled("cancelled", "Stopped. Nothing was applied.");
+      if (this.held) throw new Error(this.held);
       const reply = await request("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), digest: this.digest }, { signal: this.sending.signal });
       // Rustgres says it with this one. Anything else is the answer of something in between.
       if (reply.status !== 204) throw wordless(reply.status);
       this.saved = true;
-      // These are in the table now. That an earlier attempt could have added new rows too was said before this one.
-      this.unsure = null;
+      // They are in the table now, also when no rows are loaded after that. Applied again, new rows would be there
+      // twice. That an earlier attempt could have added them too was said before this one.
+      this.discard();
     } catch (e) {
       const why = whyUnsure(e);
       const error = e instanceof ApiFail ? e : undefined;
@@ -428,10 +470,13 @@ export class Table {
       return;
     } finally {
       this.applying = false;
+      endWork();
       end();
     }
     if (this.tells) app.notice = `The changes to ${this.object.name} were applied before they could be stopped.`;
-    if (!this.tab().closed) await this.load();
+    if (this.tab().closed) return;
+    // A reload that waits has the last word, and what else goes on, such as an export, need not end.
+    await (this.tab().running ? this.replace() : this.load());
   }
 
   /** Notes that applying is to end, and whether it `tells` when that was too late. The tab asks the server. */

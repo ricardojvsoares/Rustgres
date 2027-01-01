@@ -138,6 +138,19 @@ async fn a_late_request_does_not_stop_the_next_statement() {
             let waited = started.elapsed();
             connected.client.simple_query("select pg_sleep(1)").await.unwrap();
             assert!(waited > Duration::from_millis(400), "{waited:?}");
+
+            // A tab has nobody who waits for that, because the statement ends by itself.
+            let session = db.session().await;
+            let sleeping = "select pg_sleep(0.3), g from generate_series(1, 1) g";
+            let ends = async {
+                run(&session, sleeping).await;
+                run(&session, "select pg_sleep(1)").await.ok();
+            };
+            let stop = async {
+                until(&db.client().await, &running("FETCH 10 ")).await;
+                let _ = timeout(Duration::from_millis(10), session.cancel()).await;
+            };
+            tokio::join!(ends, stop);
         }
     })
     .await;

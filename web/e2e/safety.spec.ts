@@ -102,7 +102,7 @@ test("going to the end can be cancelled", async ({ workspace: page }) => {
   await button(page, "Go to end").click();
   await expect(status(page)).toContainText("Loading");
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Loading");
+  await expect(status(page)).not.toContainText(/Loading|Stopping/);
   await expect(cell(page, "1")).toBeVisible();
 });
 

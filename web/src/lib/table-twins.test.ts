@@ -17,7 +17,7 @@ let result: Result;
 let sent: { type: string; xmin?: string; set?: unknown }[];
 
 beforeEach(() => {
-  const tab = { id: "t", connectionId: "c" } as Tab;
+  const tab = { id: "t", connectionId: "c", settled: async () => {}, beginWork: () => () => {} } as unknown as Tab;
   table = new Table(() => tab, { schema: "public", name: "t", kind: "table" } as CatalogObject);
   table.meta = { columns: [{ name: "id" }, { name: "a" }, { name: "b" }], primaryKey: ["id"] } as TableMeta;
   result = new Result("", tab);

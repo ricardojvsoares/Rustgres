@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
-import { textSaved } from "./helpers";
+import { sleeping, textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 /** Says how long a run took once it has ended. What it did to the transaction is known a little earlier. */
@@ -78,8 +78,9 @@ for (const [name, keys] of [["running", "Control+Shift+Enter"], ["explaining", "
   });
 }
 
-test("Escape cancels a running query", async ({ workspace: page }) => {
+test("Escape cancels a running query", async ({ workspace: page, backend }) => {
   await runAll(page, "select pg_sleep(30)");
+  await sleeping(backend);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 
@@ -88,9 +89,97 @@ test("Escape cancels a running query", async ({ workspace: page }) => {
   await page.waitForTimeout(500);
   const began = Date.now();
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Running");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
   expect(Date.now() - began).toBeLessThan(2000);
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
+});
+
+test("a stop that takes a while shows, also after it has failed once", async ({ workspace: page, backend }) => {
+  let answer = () => {};
+  const asked = new Promise<void>((resolve) => {
+    void page.route("**/cancel", async (route) => {
+      resolve();
+      await new Promise<void>((go) => (answer = go));
+      const error = { code: "postgres", message: "db:5432 did not answer in 10 seconds.", pg: null };
+      await route.fulfill({ status: 422, json: { error } });
+    });
+  });
+  await runAll(page, "select pg_sleep(30)");
+  await sleeping(backend);
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await asked;
+  await expect(status(page)).toContainText("Stopping");
+  answer();
+  await expect(page.getByText("db:5432 did not answer in 10 seconds.")).toBeVisible();
+  await expect(status(page)).toContainText("Stopping");
+  await page.unroute("**/cancel");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("alert").filter({ hasText: "statement was cancelled" })).toBeVisible();
+  await runAll(page, "select pg_sleep(1)");
+  await expect(status(page)).toContainText("Running");
+});
+
+test("a stop whose answer is late does not reach the next run", async ({ workspace: page, backend }) => {
+  await backend.sql("create table go(a int); create table kept(a int)");
+  await runAll(page, "begin; insert into kept values (1)");
+  await expect(status(page)).toContainText(" ms · Transaction open");
+  let answer = () => {};
+  const late = new Promise<void>((go) => (answer = go));
+  const asked = page.waitForRequest("**/cancel");
+  await page.route("**/cancel", async (route) => {
+    await late;
+    await route.continue();
+  });
+  await runAll(page, "do $$ begin while not exists (select from go) loop perform pg_sleep(0.05); end loop; end $$");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await asked;
+  await expect(status(page)).toContainText("Stopping");
+  // The first run ends by itself.
+  await backend.sql("insert into go values (1)");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
+  await runAll(page, "insert into kept select 2 from pg_sleep(1)");
+  await expect(status(page)).toContainText("Running");
+  answer();
+  await expect(status(page)).toContainText(" ms · Transaction open");
+  await runAll(page, "commit");
+  await expect(status(page)).toContainText(" ms · Auto-commit");
+  expect(await backend.sql("select a from kept order by a")).toEqual([["1"], ["2"]]);
+});
+
+test("a run that is stopped before it was sent does nothing", async ({ workspace: page, backend }) => {
+  await backend.sql("create table go(a int); create table kept(a int); insert into kept values (1)");
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    const what = request.url().split("/").at(-1)!;
+    if (["run", "cancel"].includes(what)) asked.push(what);
+  });
+  let answer = () => {};
+  const late = new Promise<void>((go) => (answer = go));
+  await page.route("**/cancel", async (route) => {
+    await late;
+    await route.continue();
+  });
+  await runAll(page, "do $$ begin while not exists (select from go) loop perform pg_sleep(0.05); end loop; end $$");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await expect(status(page)).toContainText("Stopping");
+  await backend.sql("insert into go values (1)");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
+  await runAll(page, "insert into kept values (2)");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  // It ends at once, although the first stop has no answer yet.
+  await expect(page.getByText("Cancelled before this statement ran.").first()).toBeVisible();
+  await expect(status(page)).toContainText("Cancelled");
+  expect(asked).toEqual(["run", "cancel"]);
+  const answered = page.waitForResponse("**/cancel");
+  answer();
+  await answered;
+  await runAll(page, "select count(*) from kept");
+  await expect(page.getByRole("gridcell", { name: "1", exact: true })).toBeVisible();
+  expect(asked).toEqual(["run", "cancel", "run"]);
 });
 
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {

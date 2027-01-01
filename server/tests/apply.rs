@@ -238,6 +238,58 @@ async fn a_stop_between_two_statements_counts() {
     .await;
 }
 
+/// It is the last statement before `COMMIT`.
+#[tokio::test]
+async fn a_stop_while_the_tables_are_compared_counts() {
+    both(|db| async move {
+        let (client, watcher) = (db.client().await, db.client().await);
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        // The request gets lost in one case, and the comparison ends as if nobody had asked.
+        for lost in [0, usize::MAX] {
+            between.deaf.store(lost, Ordering::SeqCst);
+            let s = between.db.session().await;
+            let mut script = updates(&db, &[1]).await;
+            lock(&client, 2).await;
+            let waits = "select 0 from t as compared where id = 2 for update offset 1";
+            script.rewritten = Some(waits.into());
+            let applying = apply(&s, script);
+            until(&watcher, &running("as compared")).await;
+            s.cancel().await.unwrap();
+            client.batch_execute("commit").await.unwrap();
+            assert_stopped(timeout(SOON, applying).await.unwrap().unwrap());
+            assert_undone(&db, &s).await;
+            client.batch_execute("update t set a = 'old'").await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Why a change was refused is asked after applying has ended, and somebody can have locked the table.
+#[tokio::test]
+async fn a_question_about_a_row_ends_with_a_stop_and_with_the_session() {
+    both(|db| async move {
+        let (client, watcher) = (db.client().await, db.client().await);
+        client.batch_execute(ROWS).await.unwrap();
+        for ends in [false, true] {
+            let s = db.session().await;
+            client.batch_execute("begin; lock table t").await.unwrap();
+            let asked = s.clone();
+            let asked = tokio::spawn(async move { asked.finds("select 1 from t as asked").await });
+            until(&watcher, &running("as asked")).await;
+            if ends {
+                s.clone().end("It is over.").await;
+            } else {
+                s.cancel().await.unwrap();
+            }
+            assert!(!timeout(SOON, asked).await.unwrap().unwrap());
+            client.batch_execute("commit").await.unwrap();
+            assert_eq!(s.finds("select 1 from t").await, !ends);
+        }
+    })
+    .await;
+}
+
 /// A request to stop can get lost, and the user presses the button only once.
 #[tokio::test]
 async fn a_stop_is_asked_again() {

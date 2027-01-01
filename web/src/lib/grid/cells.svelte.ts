@@ -58,6 +58,7 @@ export class Cells {
     if (staged !== undefined) return { value: staged, incomplete: false };
     const cell = this.stored(row, column) ?? null;
     if (cell === null || typeof cell === "string") return { value: cell, incomplete: false };
+    await tab.settled();
     if (!result.canOpenCells) return { value: cell.short, incomplete: true };
     const { value } = await api<{ value: string | null }>(
       "GET",

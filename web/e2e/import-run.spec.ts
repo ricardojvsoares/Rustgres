@@ -4,7 +4,7 @@ import { createServer, request as forward } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Page } from "@playwright/test";
 import { expect, PASSWORD, test, type Backend } from "./fixtures";
-import { button, cell, treeItem } from "./helpers";
+import { button, cell, sleeping, treeItem } from "./helpers";
 import { begin, ended, field, gate, give, importButton, openImport, openImports, reviewButton, screen, target } from "./importing";
 
 const PEOPLE = "create table people(id int primary key, name text)";
@@ -29,9 +29,6 @@ const progress = (page: Page) => screen(page).getByRole("progressbar", { name: "
 const cancel = (page: Page) => screen(page).getByRole("button", { name: /^Cancel/ });
 const writing = (page: Page) => screen(page).getByRole("heading", { name: "Postgres is checking and writing the rows…" });
 const question = (page: Page) => page.getByRole("dialog", { name: "Stop the import into people?" });
-/** Waits until the slow trigger runs. */
-const sleeping = (backend: Backend) =>
-  expect.poll(() => backend.sql("select count(*) from pg_stat_activity where wait_event = 'PgSleep' and datname = current_database()")).toEqual([["1"]]);
 
 /** Keeps the first part on its way until the gate opens. */
 async function hold(page: Page) {
