@@ -38,14 +38,16 @@ function fields(page: Page, name: "Jump host 1" | "Jump host 2" | "SSH server") 
  * 23, which takes passwords only, and 26, which shows other keys.
  */
 async function far(backend: Backend, change: { first?: object; second?: object; last?: object } = {}) {
-  const [key, password, a, b] = await made(backend, KEY, "password", HOST_A!, HOST_B!);
+  const [password] = await made(backend, "password");
+  const [key, a, b] = await made(backend, KEY, HOST_A!, HOST_B!);
   const first = { host: HOST, port: 22, user: USER, login: "key", privateKey: key, approvedKey: a, ...change.first };
   const second = { host: "localhost", port: 23, user: USER, login: "password", password, approvedKey: a, through: first, ...change.second };
   return { host: "localhost", port: 26, user: USER, login: "key", privateKey: key, approvedKey: b, through: second, ...change.last };
 }
 
 test("a way through two jump hosts is set up, asks about each key, and works", async ({ page, backend }) => {
-  const [key, password, a, b] = await made(backend, KEY, "password", HOST_A!, HOST_B!);
+  const [password] = await made(backend, "password");
+  const [key, a, b] = await made(backend, KEY, HOST_A!, HOST_B!);
   await login(page);
   await fillDatabase(page, backend);
   await fillServer(page, 26);
