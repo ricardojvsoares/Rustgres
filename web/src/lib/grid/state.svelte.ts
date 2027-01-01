@@ -123,8 +123,9 @@ export class GridState {
 
   /** Closes the editor, and writes its value to all selected cells. */
   setAll(value: string | null, to: "stay" | "elsewhere"): Promise<void> {
+    const old = this.editing.open?.value ?? null;
     this.editing.done(undefined, to);
-    return this.act((before) => setAll(this, value, to === "stay", before));
+    return this.act((before) => setAll(this, value, old, to === "stay", before));
   }
 
   readonly tools: GridTools = {

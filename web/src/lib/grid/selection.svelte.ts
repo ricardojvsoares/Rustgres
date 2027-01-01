@@ -38,6 +38,12 @@ export class Selection {
     return whole ? range(0, this.of.result.columns.length) : range(left, right + 1);
   }
 
+  /** How many cells are selected. */
+  get count(): number {
+    const { top, bottom, left, right } = this.range;
+    return (bottom - top + 1) * (right - left + 1);
+  }
+
   /** What is selected now, for an export. Nothing when there is no cell. */
   selected(): Selected | undefined {
     const { lead, total } = this.cells;

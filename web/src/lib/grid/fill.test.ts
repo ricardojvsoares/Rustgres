@@ -4,6 +4,7 @@ import { app } from "../app.svelte";
 import { Result } from "../result.svelte";
 import type { Tab } from "../tab.svelte";
 import { Table } from "../table.svelte";
+import { copy } from "./copy";
 import { PAGE } from "./pages";
 import { GridState } from "./state.svelte";
 
@@ -13,6 +14,8 @@ vi.mock("../preferences.svelte", () => ({ preferences: { nullText: "NULL" } }));
 const column = (name: string, more = {}) => ({ name, typeName: "text", nullable: true, default: null, writable: true, made: false, ...more });
 /** `id` cannot be NULL, and Postgres computes `g`. */
 const COLUMNS = [column("id", { nullable: false }), column("a"), column("b"), column("g", { writable: false })];
+/** Twenty columns, so that 5,000 rows have as many cells as are allowed. */
+const WIDE = [column("id"), ...Array.from({ length: 19 }, (_, i) => column(`c${i}`))];
 const row = (id: number | string) => [String(id), `a${id}`, `b${id}`, "g"];
 /** A value of so many bytes, of which only the start is here. */
 const long = (bytes: number) => ({ short: "y", bytes });
@@ -221,8 +224,7 @@ test("each limit of filling is told, and what is just allowed goes in", async ()
   table.set(result, 0, 1, "x".repeat(401));
   expect(await refused(grid.fillDown())).toBe("Fill up to 4 million characters at a time. These are 4,010,000. For more, use SQL.");
 
-  const wide = [column("id"), ...Array.from({ length: 19 }, (_, i) => column(`c${i}`))];
-  many(5_002, wide);
+  many(5_002, WIDE);
   select(0, 0, 5_001, 19);
   expect(await refused(grid.fillDown())).toContain("These are 5,001 rows with 100,020 cells.");
   select(0, 0, 5_000, 19);
@@ -313,6 +315,39 @@ test("NULL goes into every selected cell that can have it", async () => {
   expect(await refused(grid.setNull())).toBe("Nothing was changed, because Postgres itself sets the column g.");
 });
 
+test("an old error of these rows goes with the next action that goes well, and others stay", async () => {
+  vi.stubGlobal("addEventListener", () => {});
+  vi.stubGlobal("removeEventListener", () => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText: async () => {} }, platform: "Win32" });
+  const fails = async (work: Promise<void>) => (app.notice = await work.then(() => "", (e: Error) => e.message));
+  const actions = [() => grid.setNull(), () => grid.paste("x"), () => grid.duplicate(), () => grid.deleteRows(), () => copy(grid)];
+  for (const action of actions) {
+    select(1, 1);
+    expect(await fails(grid.fillDown())).toBe("Nothing was filled. Select the row to copy and the rows below it.");
+    await action();
+    expect(app.notice).toBeNull();
+    app.notice = "Something else.";
+    await action();
+    expect(app.notice).toBe("Something else.");
+  }
+  select(0, 0);
+  result.columns = [];
+  expect(await fails(copy(grid))).toBe("There are no columns to copy.");
+  result.columns = COLUMNS as never;
+  await grid.setNull();
+  expect(app.notice).toBeNull();
+  // What is said instead of doing something is such an error too.
+  select(2, 3);
+  await grid.editing.edit();
+  expect(app.notice).toBe("Postgres sets the column g itself.");
+  select(2, 1);
+  await grid.setNull();
+  expect(app.notice).toBeNull();
+  table.editable = false;
+  await grid.paste("x");
+  expect(app.notice).toBe("These rows cannot be edited.");
+});
+
 test("without rows there is nothing to set to NULL", async () => {
   show([]);
   expect(await refused(grid.setNull())).toBe("done");
@@ -343,6 +378,19 @@ test("each limit of setting all is told, and what is just allowed goes in", asyn
   expect(await refused(grid.setAll("x".repeat(1_000_001), "elsewhere"))).toBe("Change up to 4 million characters at a time. These are 4,000,004. For more, use SQL.");
   await grid.setAll("x".repeat(1_000_000), "stay");
   expect(table.count).toBe(4);
+
+  many(5_001, WIDE);
+  select(0, 0, 5_000, 19);
+  for (const action of [grid.setNull, grid.editAll, () => grid.setAll("x", "elsewhere")]) {
+    expect(await refused(action())).toContain("These are 5,001 rows with 100,020 cells.");
+  }
+  select(0, 0, 4_999, 19);
+  for (const action of [grid.setNull, () => grid.setAll("x", "stay")]) {
+    await action();
+    expect(grid.said).toBe("100,000 cells changed.");
+  }
+  await grid.editAll();
+  expect(grid.editing.open).not.toBeNull();
 });
 
 test("the editor for all cells starts with the value at the cursor", async () => {
@@ -358,13 +406,13 @@ test("the editor for all cells starts with the value at the cursor", async () =>
 });
 
 test.each<[string | null, object | null]>([
-  ["x", { value: null, typed: "x" }],
+  ["x\r\ny", { value: "a\r\nb", typed: "x\r\ny", all: true }],
   // For NULL there is a command, and nothing was typed.
   [null, null],
 ])("%s that could not be set is in the editor again when it was typed", async (value, open) => {
   const arrive = paged(PAGE + 5);
   select(PAGE + 1, 1, PAGE - 1, 1);
-  grid.editing.open = { value: "a" };
+  grid.editing.open = { value: "a\r\nb" };
   const work = grid.setAll(value, "stay");
   expect(grid.editing.open).toBeNull();
   await soon();
@@ -499,6 +547,12 @@ test("each limit of duplicating is told, and what is just allowed goes in", asyn
   select(0, 1, 9_999, 1);
   await grid.duplicate();
   expect(table.inserts).toHaveLength(10_000);
+  many(5_001, WIDE);
+  select(0, 1, 5_000, 1);
+  expect(await refused(grid.duplicate())).toContain("These are 5,001 rows with 100,020 cells.");
+  select(0, 1, 4_999, 1);
+  await grid.duplicate();
+  expect(table.inserts).toHaveLength(5_000);
   show([["1", "x".repeat(2_000_000), null, "g"], ["2", "x".repeat(1_999_998), null, "g"], ["3", "", null, "g"]]);
   select(0, 0, 2, 0);
   expect(await refused(grid.duplicate())).toBe("Duplicate up to 4 million characters at a time. These are 4,000,001. For more, use SQL.");

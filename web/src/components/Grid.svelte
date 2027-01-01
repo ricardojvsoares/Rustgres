@@ -119,6 +119,7 @@
         {#key editing.open}
           <CellEditor
             {...editing.open}
+            count={selection.count}
             left={columns.lefts[selection.cursor.column]!}
             top={view.top + (selection.cursor.row - view.first) * view.rowHeight}
             height={view.rowHeight}

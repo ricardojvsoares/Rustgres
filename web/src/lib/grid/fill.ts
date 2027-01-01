@@ -58,8 +58,11 @@ export async function editAll({ of: { result, table }, selection, editing }: Gri
   await editing.edit(undefined, true);
 }
 
-/** Writes what the editor held to all selected cells. If that fails, the editor opens again with the text. */
-export async function setAll(grid: GridState, value: string | null, stays: boolean, before: Promise<void>) {
+/**
+ * Writes what the editor held to all selected cells. If that fails, the editor opens again with the text, and is still
+ * for all of them. The `old` value, which it began with, says which line endings the text gets.
+ */
+export async function setAll(grid: GridState, value: string | null, old: string | null, stays: boolean, before: Promise<void>) {
   const { of, selection, editing, view } = grid;
   const { row, column } = selection.cursor;
   // Who went on elsewhere keeps the focus there.
@@ -71,7 +74,7 @@ export async function setAll(grid: GridState, value: string | null, stays: boole
     const isSame = !at.moved() && selection.moves === at.moves
       && !of.table!.wasChanged(at.later!, at.result, row, [of.table!.column(column)!.name]);
     const isFree = stays && !editing.open && document.activeElement === view.box;
-    if (value !== null && isSame && isFree) editing.open = { value: null, typed: value };
+    if (value !== null && isSame && isFree) editing.open = { value: old, typed: value, all: true };
     throw e;
   }
 }
