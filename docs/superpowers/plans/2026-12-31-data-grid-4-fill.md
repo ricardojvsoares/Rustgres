@@ -54,9 +54,13 @@ Not seen are:
 - A trigger that sets the key. The same message appears, and the trigger still has the last word.
 - A key column that is computed from others has no message of its own. Postgres refuses the row when nothing else makes the key another one.
 
-**A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It does not when the user went on elsewhere, or when the rows moved: then it would stand in another cell. Nor when the user has written to that cell since, because `Enter` would undo that.
+**A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It is still for all selected cells, and the line endings are those of the value that it began with. It does not open when the user went on elsewhere, or when the rows moved: then it would stand in another cell. Nor when the user has written to that cell since, because `Enter` would undo that.
 
-**One after the other.** Pasting, filling, setting, duplicating and deleting wait for the action before them. So each finds what the one before it left, and the last one wins.
+**The editor for all cells says how many they are,** at its right edge. Otherwise it would look like the one for a single cell, where `Enter` does something else.
+
+**An old error goes** when the next action in the same tab goes well, or it would look as if it were about that. Messages from elsewhere stay.
+
+**One after the other.** Pasting, filling, setting, duplicating and deleting wait for the action before them. So each finds what the one before it left, and the last one wins. When its turn comes while the rows are moved, for example because a new row was added and not taken back yet, it reads nothing and says so.
 
 "Set NULL" used to do nothing at all when one of the columns was filled by Postgres. Now it leaves that column out, as the design says.
 
@@ -65,6 +69,8 @@ Not seen are:
 As for a paste: 10,000 rows, 100,000 cells and 4 million characters are written at most. Filling 10,001 selected rows writes 10,000. Rows and cells are checked before anything is loaded. Long values are read only if they can still fit: a character has at most three bytes for each unit that the page counts, so a third of the bytes is the least they can have.
 
 The design suggests an import beyond the limits. Nobody can import a fill, so these messages suggest SQL, as "Set NULL" has done so far.
+
+**What is duplicated is what is shown.** When `extra_float_digits` is below 1, Postgres gives rounded floats, and the new rows get those. A second "Duplicate" that was asked for before the first one had its rows is refused, because the first one moves them.
 
 ## Decisions: words
 

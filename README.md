@@ -377,6 +377,8 @@ other sites.
   is also refused when Postgres reads the key as another value than the one it was
   written from. That can happen when `extra_float_digits` is below 1, or
   `DateStyle` is not `ISO`.
+- **Duplicated rows have the values that you see.** When `extra_float_digits` is below
+  1, Postgres shows floats rounded, and the new rows get the rounded ones.
 - **Replacing the rows of a table can change other tables**, when their foreign
   keys delete or clear the rows that refer to it. Rustgres names those tables
   before you confirm.
