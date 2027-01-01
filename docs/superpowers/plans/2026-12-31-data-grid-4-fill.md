@@ -45,20 +45,24 @@
 | The value that the database has | No change is staged. A long value cannot be compared, so it is one | As before it | |
 | The user goes on while it waits | See the table in the plan of step 3, under "What happens while an action waits" | The same | The same |
 
-**Which key columns Postgres makes.** An identity, and a column whose default calls a volatile function, such as `nextval`, `gen_random_uuid` or `random`. So says the catalog of Postgres, and the server asks for it together with the columns. The functions can be anywhere in the default, also in a cast or behind an operator, and the default can be that of a domain. A key with any other default is copied, or the new row would silently get another one: with `primary key (region text default 'eu', nr int)`, the copy of `('us', 5)` was saved as `('eu', 5)`. `now()` and `CURRENT_DATE` do not count, because they give the same value to all rows of a transaction.
+**Which key columns Postgres makes.** An identity, and a column whose default calls a volatile function, such as `nextval`, `gen_random_uuid` or `random`. So says the catalog of Postgres, and the server asks for it together with the columns. The functions can be anywhere in the default, also in a cast or behind an operator, and the default can be that of a domain. A key with any other default is copied, or the new row would silently get another one: with `primary key (region text default 'eu', nr int)`, the copy of `('us', 5)` was saved as `('eu', 5)`. `now()` and `CURRENT_DATE` do not count, because they give the same value to all rows of a transaction. Nor do `currval` and `lastval`, which are volatile too but repeat what `nextval` gave. When a key has more than one column, a message always names those that Postgres makes, also when it makes all of them.
+
+The question costs little: for a table with 1,600 columns that all have a default, 50 ms on Postgres 15 and 27 ms on 19. Reading the texts of the defaults, which was there before, takes 8 s and 0.3 s.
 
 Not seen are:
 
-- A function that somebody wrote is volatile unless it says otherwise. If it gives the same value each time, the key is left to it all the same. The message about a part of the key names the column. If the function is the whole key, Postgres refuses the second row.
+- A function that somebody wrote is volatile unless it says otherwise. If it gives the same value each time, the key is left to it all the same. The message about a key with several columns names it. If the function is the whole key, Postgres refuses the second row.
 - A function that calls itself stable or immutable although it makes new values. Its key is copied, and the message says that it must be changed.
 - A trigger that sets the key. The same message appears, and the trigger still has the last word.
 - A key column that is computed from others has no message of its own. Postgres refuses the row when nothing else makes the key another one.
 
 **A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It is still for all selected cells, and the line endings are those of the value that it began with. It does not open when the user went on elsewhere, or when the rows moved: then it would stand in another cell. Nor when the user has written to that cell since, because `Enter` would undo that.
 
+What is too much for all cells is known at once, so then the editor does not close at all. Who presses another cell stays in it, and nothing that is selected moves, or the text would be sent once more with each click and then be gone. `Esc` drops it. Who goes somewhere outside the grid is not held, and the text is lost there, as with "Esc".
+
 **The editor for all cells says how many they are,** at its right edge. Otherwise it would look like the one for a single cell, where `Enter` does something else.
 
-**An old error goes** when the next action in the same tab goes well, or it would look as if it were about that. Messages from elsewhere stay.
+**An old error goes** when the next action in the same tab goes well, or it would look as if it were about that. Only errors from before that action was asked for go, because nobody may have seen a later one. Messages from elsewhere stay, also when they have the same words, such as "Rustgres is not answering."
 
 **One after the other.** Pasting, filling, setting, duplicating and deleting wait for the action before them. So each finds what the one before it left, and the last one wins. When its turn comes while the rows are moved, for example because a new row was added and not taken back yet, it reads nothing and says so.
 
