@@ -466,13 +466,15 @@ async fn idle_cursor_closes() {
 async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
-        let r = registry(60_000, 1000);
+        // Much longer than the time between two pings, which a busy computer can stretch.
+        let r = registry(60_000, 3000);
         let idle = r.get_or_open("idle", "shop", &db.config).await.unwrap();
         let kept = r.get_or_open("kept", "shop", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
-        for _ in 0..10 {
+        // Without the pings, the second session would have ended by then too.
+        for _ in 0..25 {
             sleep(Duration::from_millis(200)).await;
             r.ping(&["kept".into(), "unknown".into()]);
         }
@@ -624,9 +626,9 @@ async fn backend_termination_is_reported() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
         let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
-        run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
+        run(&s, "set idle_in_transaction_session_timeout = 1000").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
-        sleep(Duration::from_millis(600)).await;
+        eventually(|| async { s.is_lost() }).await;
         let started = Instant::now();
         let out = rows(&s, id, 500).await;
         assert_eq!(failure(&out), "connection");
@@ -644,7 +646,7 @@ async fn backend_termination_is_reported() {
             )
             .await
             .unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| async { fresh.is_lost() }).await;
         assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
         assert_eq!(fresh.tx(), Tx::Auto);
         run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
@@ -658,13 +660,15 @@ async fn a_lost_transaction_is_reported_once() {
         let r = registry(60_000, 1000);
         let kill = "select pg_terminate_backend(pid) from pg_stat_activity
                     where application_name = 'Rustgres' and datname = current_database()";
+        // Until then a request would still get the session.
+        let is_lost = || async { r.get("tab").is_none_or(|session| session.is_lost()) };
         for lose_by_timeout in [false, true] {
             run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
             if lose_by_timeout {
-                sleep(Duration::from_millis(1600)).await;
+                eventually(|| async { backends(&db).await.is_empty() }).await;
             } else {
                 db.client().await.batch_execute(kill).await.unwrap();
-                sleep(Duration::from_millis(100)).await;
+                eventually(is_lost).await;
             }
             let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
             assert_eq!(fail.kind, FailKind::Connection);
@@ -674,7 +678,7 @@ async fn a_lost_transaction_is_reported_once() {
 
         // Without a transaction, only a notice says that the connection is new.
         db.client().await.batch_execute(kill).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(is_lost).await;
         let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));

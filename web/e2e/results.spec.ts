@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { HELD, expect, test } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, status } from "./helpers";
 
 const header = (page: Page, name: RegExp) => page.getByRole("columnheader", { name });
@@ -128,14 +128,21 @@ test("a transaction that was lost is not shown as open", async ({ workspace: pag
   await expect(status(page)).not.toContainText("Transaction open");
 });
 
-test("Escape in a dialog does not stop the statement behind it", async ({ workspace: page }) => {
-  await editor(page).fill("select pg_sleep(2), 'finished' as word");
+test("Escape in a dialog does not stop the statement behind it", async ({ workspace: page, backend }) => {
+  const release = await backend.hold();
+  const stops: string[] = [];
+  page.on("request", (request) => request.url().endsWith("/cancel") && stops.push(request.url()));
+  await editor(page).fill(`select ${HELD}, 'finished' as word`);
   await page.keyboard.press("Control+Enter");
   await expect(button(page, "Stop").first()).toBeEnabled();
   await page.keyboard.press("Control+,");
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
+  await release();
   await expect(cell(page, "finished")).toBeVisible();
+  // It could have finished before the request to stop it came.
+  expect(stops).toEqual([]);
 });
 
 test("rows that have arrived are shown while the next one takes long", async ({ workspace: page, backend }) => {
@@ -221,12 +228,14 @@ test("a result that is complete is not drawn once more", async ({ workspace: pag
   await expect(cell(page, "2000")).toBeVisible();
 });
 
-test("the way to the end can be asked for before the first row is there", async ({ workspace: page }) => {
-  await editor(page).fill("select g as a, g * 2 as b from generate_series(1, 3) g where pg_sleep(0.5) is not null");
+test("the way to the end can be asked for before the first row is there", async ({ workspace: page, backend }) => {
+  const release = await backend.hold();
+  await editor(page).fill(`select g as a, g * 2 as b from generate_series(1, 3) g where ${HELD} is not null`);
   await page.keyboard.press("Control+Enter");
   await expect(page.getByRole("grid")).toBeVisible();
   await expect(page.getByRole("gridcell")).toHaveCount(0);
   await page.getByRole("grid").focus();
   await page.keyboard.press("Control+End");
+  await release();
   await expect(page.locator("[role=gridcell].active")).toHaveText("6");
 });
