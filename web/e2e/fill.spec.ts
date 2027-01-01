@@ -389,6 +389,16 @@ test("a part of a key is left to Postgres only when it makes another value each 
   await expect(remark(page)).toContainText("Of the key, region is copied, and Postgres makes nr.");
   await apply(page);
   expect(await backend.sql("select * from parts order by nr")).toEqual([["us", "5", "of us"], ["us", "100", "of us"]]);
+
+  // Nobody has said that this function gives the same value each time, so the tenant becomes another one.
+  await open(page, backend, `create function own_tenant() returns int language sql as 'select 7';
+    create table notes(tenant int default own_tenant(), id uuid default gen_random_uuid(), name text, primary key (tenant, id));
+    insert into notes values (1, '00000000-0000-0000-0000-000000000001', 'of 1')`, "notes");
+  await at(page, 0, 2).click();
+  await command(page, "Duplicate rows");
+  await expect(remark(page)).toContainText("Of the key, Postgres makes tenant and id.");
+  await apply(page);
+  expect(await backend.sql("select tenant, name from notes order by tenant")).toEqual([["1", "of 1"], ["7", "of 1"]]);
 });
 
 test("the whole menu can be reached in a small window", async ({ workspace: page, backend }) => {
