@@ -15,7 +15,6 @@ use std::{
     future::{pending, ready},
     io::ErrorKind,
     net::SocketAddr,
-    path::Path,
     pin::Pin,
     str::FromStr,
     sync::{Arc, Mutex, PoisonError, Weak},
@@ -401,7 +400,7 @@ impl ConnConfig {
         #[cfg(unix)]
         if self.host.starts_with('/') {
             let (client, connection) = config.connect(tls.clone()).await?;
-            let path = Path::new(&self.host).join(format!(".s.PGSQL.{}", self.port));
+            let path = std::path::Path::new(&self.host).join(format!(".s.PGSQL.{}", self.port));
             return Ok((client, connection, Way::Socket(path)));
         }
         let found = lookup_host((self.host.as_str(), self.port)).await;

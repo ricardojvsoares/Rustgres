@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
-import { expect, PASSWORD, test as base, type Backend } from "./fixtures";
+import { expect, HELD, PASSWORD, test as base, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // What is copied is complete, or nothing is.
@@ -527,7 +527,7 @@ test("the names that JSON repeats count too, and short values as much as long on
   expect(asked).toBe(0);
 });
 
-test("a result without rows gives its names, as its file does", async ({ workspace: page }) => {
+test("a result without rows gives its names, as its file does", async ({ workspace: page, backend }) => {
   await run(page, 'select 1 as a, 2 as "b,c" where false');
   await grid(page).focus();
   await command(page, "copy as csv");
@@ -540,7 +540,8 @@ test("a result without rows gives its names, as its file does", async ({ workspa
   expect(await copied(page)).toBe("[\n]\n");
 
   // These have some, which are not here yet.
-  await editor(page).fill("select g as late, pg_sleep(1) from generate_series(1, 3) g");
+  await backend.hold();
+  await editor(page).fill(`select g as late, ${HELD} from generate_series(1, 3) g`);
   await page.keyboard.press("Control+Enter");
   await expect(page.getByRole("columnheader", { name: /^late/ })).toBeVisible();
   await command(page, "copy as csv");

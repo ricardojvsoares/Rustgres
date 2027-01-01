@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, login, test } from "./fixtures";
+import { expect, HELD, login, test } from "./fixtures";
 import { sleeping, textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
@@ -116,7 +116,8 @@ test("a stop that takes a while shows, also after it has failed once", async ({ 
   await page.unroute("**/cancel");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("alert").filter({ hasText: "statement was cancelled" })).toBeVisible();
-  await runAll(page, "select pg_sleep(1)");
+  await backend.hold();
+  await runAll(page, `select ${HELD}`);
   await expect(status(page)).toContainText("Running");
 });
 
@@ -139,9 +140,13 @@ test("a stop whose answer is late does not reach the next run", async ({ workspa
   // The first run ends by itself.
   await backend.sql("insert into go values (1)");
   await expect(status(page)).not.toContainText(/Running|Stopping/);
-  await runAll(page, "insert into kept select 2 from pg_sleep(1)");
+  const release = await backend.hold();
+  await runAll(page, `insert into kept select 2 from ${HELD}`);
   await expect(status(page)).toContainText("Running");
+  const answered = page.waitForResponse("**/cancel");
   answer();
+  await answered;
+  await release();
   await expect(status(page)).toContainText(" ms · Transaction open");
   await runAll(page, "commit");
   await expect(status(page)).toContainText(" ms · Auto-commit");
