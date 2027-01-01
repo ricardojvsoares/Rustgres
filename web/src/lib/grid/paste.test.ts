@@ -33,7 +33,7 @@ function show(rows: Cell[][], { more = false } = {}) {
   tab = {
     id: "t", closed: false, results: [],
     // Pages wait here as well, and cannot be stopped alone.
-    waitFor: (work: Promise<unknown>, how = stop) => ((stop = how), work),
+    waitFor: (work: () => Promise<unknown>, how = stop) => ((stop = how), work()),
   } as unknown as Tab;
   result = new Result("", tab);
   result.columns = COLUMNS as never;

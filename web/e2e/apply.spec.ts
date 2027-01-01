@@ -316,7 +316,7 @@ test("a changed row keeps new ones from being added twice", async ({ workspace: 
   await expect(alert(page)).toContainText("so the changes may be in the table or not");
   await expect(alert(page)).not.toContainText("twice");
   await apply(page).click();
-  await expect(alert(page).filter({ hasText: "changed or deleted after you read it" })).toBeVisible();
+  await expect(alert(page).filter({ hasText: "changed, deleted or moved after you read it" })).toBeVisible();
   // The refusal is about this attempt only.
   await expect(alert(page).filter({ hasText: "An earlier attempt is still open. Rustgres did not say" })).toBeVisible();
   await expect(button(page, "Reload rows")).toBeFocused();

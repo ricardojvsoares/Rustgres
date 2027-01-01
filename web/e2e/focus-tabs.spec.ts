@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, test, type Backend } from "./fixtures";
+import { HELD, expect, test, type Backend } from "./fixtures";
 import { button, cell, cells, editor, run, status, treeItem } from "./helpers";
 
 // Who works with the keyboard always knows where they are.
@@ -60,7 +60,8 @@ test("the buttons for pages keep the focus on the last and the first page", asyn
 for (const name of ["Run", "Run all"]) {
   test(`"${name}" keeps the focus while the query runs, and runs once for each press`, async ({ workspace: page, backend }) => {
     await backend.sql("create table runs(at timestamptz)");
-    await editor(page).fill("with once as (insert into runs values (now()) returning at) select pg_sleep(0.5) from once");
+    const release = await backend.hold();
+    await editor(page).fill(`with once as (insert into runs values (now()) returning at) select ${HELD} from once`);
     const start = starts(page, name);
     await start.focus();
     await page.keyboard.down("Enter");
@@ -70,6 +71,7 @@ for (const name of ["Run", "Run all"]) {
     await expect(start).toBeFocused();
     // Held, while it runs and after it has ended.
     await page.keyboard.down("Enter");
+    await release();
     await expect(status(page)).toContainText(" ms");
     await page.keyboard.down("Enter");
     await page.keyboard.up("Enter");
@@ -225,8 +227,9 @@ test("the table has the focus after the way back from the connection form", asyn
   await expect(grid(page)).toBeFocused();
 });
 
-test("a button that rests does nothing", async ({ workspace: page }) => {
-  await editor(page).fill("select pg_sleep(1.5)");
+test("a button that rests does nothing", async ({ workspace: page, backend }) => {
+  const release = await backend.hold();
+  await editor(page).fill(`select ${HELD}`);
   await starts(page, "Run").click();
   const explain = button(page, "Explain");
   await explain.focus();
@@ -234,6 +237,7 @@ test("a button that rests does nothing", async ({ workspace: page }) => {
   await page.keyboard.press("Enter");
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expect(explain).toBeFocused();
+  await release();
   await expect(explain).toBeEnabled();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("menu")).toBeVisible();

@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { HELD, expect, test } from "./fixtures";
 import { button, cell, command, editor, exportPanel, expire, menuItem, run, setting, status, treeItem } from "./helpers";
 
 /** What the browser saves when this is done. */
@@ -78,7 +78,7 @@ test("a running export shows and can be cancelled", async ({ workspace: page }) 
   await expect(status(page)).toContainText("Exporting");
   await page.waitForTimeout(300);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });
 
@@ -257,7 +257,7 @@ test("Stop while the server checks an export saves nothing, however late the ans
   await waiting;
   await expect(status(page)).toContainText("Exporting");
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   arrive();
   await page.waitForTimeout(300);
   expect(files).toEqual([]);
@@ -339,8 +339,9 @@ test("a result that turns out to be closed does not disturb who went on", async 
   await expect(editor(page)).toHaveText(`${MANY} -- more text`);
 });
 
-test("two tabs export at once, and both failures are told", async ({ workspace: page }) => {
-  const failing = "select g, case when g = 1600 then pg_sleep(2)::text when g = 1700 then (1 / (g - 1700))::text end from generate_series(1, 3000) g";
+test("two tabs export at once, and both failures are told", async ({ workspace: page, backend }) => {
+  const release = await backend.hold();
+  const failing = `select g, case when g = 1600 then ${HELD} when g = 1700 then (1 / (g - 1700))::text end from generate_series(1, 3000) g`;
   await run(page, failing);
   await command(page, "Export CSV");
   await expect(status(page)).toContainText("Exporting");
@@ -348,6 +349,7 @@ test("two tabs export at once, and both failures are told", async ({ workspace: 
   await run(page, failing);
   await command(page, "Export JSON");
   await expect(status(page)).toContainText("Exporting");
+  await release();
   await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
   await expect(page.getByRole("alert")).toContainText("query2.json is incomplete: division by zero");
   await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
@@ -390,7 +392,7 @@ for (const [how, sql, says, rows] of [
       await expect(cell(page, "1").first()).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(status(page)).toContainText("Cancelled");
-    }
+    } else await expect(page.getByRole("alert")).toContainText("division by zero");
     await page.getByRole("tab", { name: "Result", exact: true }).click();
     // The second time as well.
     for (const format of ["CSV", "JSON"]) {
@@ -415,7 +417,8 @@ for (const [how, sql, says, rows] of [
 }
 
 test("the rows of a table that were stopped are not on screen, and not offered as a file", async ({ workspace: page, backend }) => {
-  await backend.sql("create table slow as select g as id from generate_series(1, 1200) g; create view waits as select id, case when id > 300 and (select count(*) from slow) > 0 then pg_sleep(0.005) end::text as t from slow");
+  await backend.hold();
+  await backend.sql(`create table slow as select g as id from generate_series(1, 1200) g; create view waits as select id, case when id > 300 and (select count(*) from slow) > 0 then ${HELD} end as t from slow`);
   await button(page, "Refresh all schemas").click();
   await treeItem(page, "Views").click();
   await treeItem(page, "waits").click();
@@ -580,7 +583,7 @@ test("Stop works at once while three tabs export", async ({ workspace: page }) =
   // Not before Postgres works on it.
   await page.waitForTimeout(500);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting", { timeout: 3_000 });
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/, { timeout: 3_000 });
   await expect(page.getByRole("alert")).toContainText("query3.csv is incomplete");
 });
 

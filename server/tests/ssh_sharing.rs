@@ -5,9 +5,10 @@ mod common;
 
 use common::{
     TestDb,
-    app::{App, form, running, until},
+    app::{App, form, running, sleeping, until},
     both,
-    ssh::{Line, Odd, file, made_public},
+    ssh::{Line, Odd, Running, file, made_public},
+    word,
 };
 use serde_json::{Value, json};
 use std::{
@@ -187,6 +188,47 @@ async fn deleting_a_connection_closes_all_its_tunnels() {
         let rows = client.query("select * from t", &[]).await.unwrap();
         assert!(rows.is_empty(), "open transactions are rolled back");
         assert_eq!(app.put_bytes(&part, "a\n1\n").await.status, 410);
+    })
+    .await;
+}
+
+/// The database's connection through this server, which lets everybody in.
+fn through(db: &TestDb, server: &Running) -> Value {
+    let mut form = form(db);
+    form["ssh"] = json!({ "host": "127.0.0.1", "port": server.port, "user": "ana",
+        "login": "password", "password": word(), "approvedKey": made_public(9) });
+    form
+}
+
+/// The request to stop goes through the tunnel too, and takes longer than anybody waits for it.
+#[tokio::test]
+async fn a_tunnel_ends_after_what_ran_through_it_was_stopped() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let later = Duration::from_secs(4);
+        let server = Odd { later, ..Odd::default() }.start().await;
+        let (app, id) = connected(through(&db, &server)).await;
+        let mut writes = pin!(run(&app, &id, "t", "insert into t select 1 from pg_sleep(60)"));
+        let started = sleeping(1);
+        tokio::select! {
+            _ = &mut writes => panic!("it ended too soon"),
+            () = until(&client, &started) => {}
+        }
+        let delete = async {
+            let started = Instant::now();
+            app.delete(&format!("/api/connections/{id}")).await.ok();
+            assert!(started.elapsed() < later, "{:?}", started.elapsed());
+        };
+        let (writes, ()) = tokio::join!(writes, delete);
+        assert_eq!(writes.one("failed")["error"]["sqlstate"], "57014");
+        until(&client, common::importing::NO_CONNECTION).await;
+        assert!(client.query("select from t", &[]).await.unwrap().is_empty());
+        let stopped = Instant::now();
+        while server.ended() == 0 {
+            assert!(stopped.elapsed() < Duration::from_secs(5), "the tunnel is still open");
+            sleep(Duration::from_millis(20)).await;
+        }
     })
     .await;
 }

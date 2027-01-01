@@ -182,8 +182,8 @@ NOT NULL. A NOT NULL that is still `NOT VALID` does not count. Of several indexe
 the one with the fewest columns is used, then the first by name. The review names
 it.
 
-- Rows are sorted by this key, and found by it and `xmin`. `xmin` alone is not
-  enough, because rows written together share it.
+- Rows are sorted by this key, and found by it, their place and `xmin`, as with a
+  primary key.
 - The browser sends the names of the key columns with their values. If the table
   has another key by then, the server refuses. Today it compares only how many
   columns there are, so a value could be matched to the wrong one.

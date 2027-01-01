@@ -32,7 +32,7 @@ export async function copy(grid: GridState, how: How = {}) {
   const made = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  const isNewest = await copyLater(grid.of.tab.waitFor(made, (why) => stop.abort(why)).then(({ text }) => text));
+  const isNewest = await copyLater(grid.of.tab.waitFor(() => made, (why) => stop.abort(why)).then(({ text }) => text));
   if (!isNewest) return;
   const { text, cells } = await made;
   if (cells) remember(isNewest, text, cells);
@@ -140,6 +140,7 @@ export async function inFull(
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
     if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
+    await tab.settled();
     if (!result.canOpenCells) {
       throw new Error(`${nothing}, because the result is closed and only the start of its long values is here.`);
     }

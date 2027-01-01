@@ -2,7 +2,11 @@
 
 mod common;
 
-use common::{Output, both, collect, run};
+use common::{
+    Output,
+    app::{sleeping, until},
+    both, collect, run,
+};
 use rustgres::pg::{
     event::{FailKind, Tx},
     registry::{Limits, Registry},
@@ -79,9 +83,9 @@ async fn a_timeout_is_a_failure_that_names_the_limit() {
 #[tokio::test]
 async fn a_cancelled_statement_is_told_apart_from_a_failure() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         let failed = out.one("failed");

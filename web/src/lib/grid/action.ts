@@ -100,7 +100,7 @@ export async function act(
   let write: Write;
   let staged: ReturnType<typeof stage>;
   try {
-    write = await tab.waitFor(ready, (why) => stop.abort(why));
+    write = await tab.waitFor(() => ready, (why) => stop.abort(why));
     check();
     staged = stage(of, table, write, words, lead, later);
   } finally {

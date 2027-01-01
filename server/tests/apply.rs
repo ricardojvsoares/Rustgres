@@ -9,7 +9,7 @@ use common::{
 };
 use rustgres::pg::{
     catalog,
-    edit::{ApplyFail, Change, edit_sql},
+    edit::{ApplyFail, Change, EditSql, edit_sql},
     event::{FailKind, PgFail, Tx},
     session::Session,
 };
@@ -130,7 +130,7 @@ const REFUSED_CHECK: &str = "
         for each row execute function refuse()";
 
 /// Statements that write into these rows, in this order.
-async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
+async fn updates(db: &TestDb, ids: &[i32]) -> EditSql {
     let client = catalog::open(&db.config).await.unwrap();
     let meta = catalog::table_meta(&client, "public", "t").await.unwrap();
     edit_sql(&meta, &serde_json::from_value::<Vec<Change>>(changes(db, ids).await).unwrap())
@@ -138,14 +138,15 @@ async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
 }
 
 async fn changes(db: &TestDb, ids: &[i32]) -> Value {
-    let rows = "select xmin::text from t where id = $1";
+    let rows = "select xmin::text || ' ' || tableoid || ' ' || ctid || ' ' || pg_relation_filenode(tableoid) from t where id = $1";
     let client = db.client().await;
     let mut changes = Vec::new();
     for id in ids {
-        let xmin: String = client.query_one(rows, &[id]).await.unwrap().get(0);
+        let version: String = client.query_one(rows, &[id]).await.unwrap().get(0);
         let set = json!({ "a": format!("new {id}") });
-        changes
-            .push(json!({ "type": "update", "key": [id.to_string()], "xmin": xmin, "set": set }));
+        changes.push(
+            json!({ "type": "update", "key": [id.to_string()], "xmin": version, "set": set }),
+        );
     }
     json!(changes)
 }
@@ -156,9 +157,9 @@ async fn written(client: &Client) -> i64 {
 
 type Applying = JoinHandle<Result<(), ApplyFail>>;
 
-fn apply(session: &Arc<Session>, statements: Vec<String>) -> Applying {
+fn apply(session: &Arc<Session>, script: EditSql) -> Applying {
     let session = session.clone();
-    tokio::spawn(async move { session.apply(&statements).await })
+    tokio::spawn(async move { session.apply(&script).await })
 }
 
 /// Makes changes to one row wait until the client commits.
@@ -232,6 +233,58 @@ async fn a_stop_between_two_statements_counts() {
             other.batch_execute("commit").await.unwrap();
             assert_undone(&db, &s).await;
             client.batch_execute("update t set a = 'old'").await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// It is the last statement before `COMMIT`.
+#[tokio::test]
+async fn a_stop_while_the_tables_are_compared_counts() {
+    both(|db| async move {
+        let (client, watcher) = (db.client().await, db.client().await);
+        client.batch_execute(ROWS).await.unwrap();
+        let between = Between::new(db.clone()).await;
+        // The request gets lost in one case, and the comparison ends as if nobody had asked.
+        for lost in [0, usize::MAX] {
+            between.deaf.store(lost, Ordering::SeqCst);
+            let s = between.db.session().await;
+            let mut script = updates(&db, &[1]).await;
+            lock(&client, 2).await;
+            let waits = "select 0 from t as compared where id = 2 for update offset 1";
+            script.rewritten = Some(waits.into());
+            let applying = apply(&s, script);
+            until(&watcher, &running("as compared")).await;
+            s.cancel().await.unwrap();
+            client.batch_execute("commit").await.unwrap();
+            assert_stopped(timeout(SOON, applying).await.unwrap().unwrap());
+            assert_undone(&db, &s).await;
+            client.batch_execute("update t set a = 'old'").await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// Why a change was refused is asked after applying has ended, and somebody can have locked the table.
+#[tokio::test]
+async fn a_question_about_a_row_ends_with_a_stop_and_with_the_session() {
+    both(|db| async move {
+        let (client, watcher) = (db.client().await, db.client().await);
+        client.batch_execute(ROWS).await.unwrap();
+        for ends in [false, true] {
+            let s = db.session().await;
+            client.batch_execute("begin; lock table t").await.unwrap();
+            let asked = s.clone();
+            let asked = tokio::spawn(async move { asked.finds("select 1 from t as asked").await });
+            until(&watcher, &running("as asked")).await;
+            if ends {
+                s.clone().end("It is over.").await;
+            } else {
+                s.cancel().await.unwrap();
+            }
+            assert!(!timeout(SOON, asked).await.unwrap().unwrap());
+            client.batch_execute("commit").await.unwrap();
+            assert_eq!(s.finds("select 1 from t").await, !ends);
         }
     })
     .await;
@@ -540,7 +593,7 @@ async fn a_copy_of_the_database_takes_changes_after_another_review() {
         db.client().await.batch_execute(ROWS).await.unwrap();
         let statements = updates(&db, &[1]).await;
         let copy = db.duplicate().await;
-        assert_eq!(updates(&copy, &[1]).await, statements);
+        assert_eq!(updates(&copy, &[1]).await.statements, statements.statements);
         let app = App::new().login().await;
         let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
         let mut edits =

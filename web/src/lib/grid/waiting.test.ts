@@ -72,11 +72,11 @@ afterEach(() => vi.unstubAllGlobals());
 /** Two new rows, and so many pages, of which only the first one is here. */
 function show(pages = 2) {
   stops = new Set();
-  const waitFor = (work: Promise<unknown>, stop?: (why: string) => void) => {
+  const waitFor = (work: () => Promise<unknown>, stop?: (why: string) => void) => {
     if (stop) stops.add(stop);
-    return work;
+    return work();
   };
-  tab = { id: "t", closed: false, results: [], waitFor } as unknown as typeof tab;
+  tab = { id: "t", closed: false, results: [], waitFor, settled: async () => {} } as unknown as typeof tab;
   result = new Result("", tab);
   result.columns = COLUMNS as never;
   result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);

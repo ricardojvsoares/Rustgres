@@ -1,8 +1,13 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run, way::Way};
+use common::{
+    Output, TestDb,
+    app::{sleeping, until},
+    both, collect, run,
+    way::Way,
+};
 use rustgres::pg::{
-    edit::ApplyFail,
+    edit::{ApplyFail, EditSql},
     event::{FailKind, Tx},
     export::{Choices, Format},
     exports::Order,
@@ -352,10 +357,10 @@ async fn paging_works_inside_a_user_transaction() {
 #[tokio::test]
 async fn cancel_stops_pg_sleep() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let started = Instant::now();
         let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
@@ -370,10 +375,10 @@ async fn cancel_stops_pg_sleep() {
 #[tokio::test]
 async fn repeated_cancels_leave_no_failed_transaction() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         for _ in 0..10 {
             let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-                sleep(Duration::from_millis(50)).await;
+                until(&client, &sleeping(1)).await;
                 let cancels = (0..12).map(|_| s.cancel());
                 futures_util::future::join_all(cancels).await;
             });
@@ -388,11 +393,11 @@ async fn repeated_cancels_leave_no_failed_transaction() {
 #[tokio::test]
 async fn cancel_during_paging_recovers() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let sql = "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
         let id = result_id(&run(&s, sql).await.ok());
         let (out, ()) = tokio::join!(rows(&s, id, 500), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
@@ -461,13 +466,15 @@ async fn idle_cursor_closes() {
 async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
-        let r = registry(60_000, 1000);
+        // Much longer than the time between two pings, which a busy computer can stretch.
+        let r = registry(60_000, 3000);
         let idle = r.get_or_open("idle", "shop", &db.config).await.unwrap();
         let kept = r.get_or_open("kept", "shop", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
-        for _ in 0..10 {
+        // Without the pings, the second session would have ended by then too.
+        for _ in 0..25 {
             sleep(Duration::from_millis(200)).await;
             r.ping(&["kept".into(), "unknown".into()]);
         }
@@ -532,7 +539,10 @@ async fn nothing_begins_on_a_session_that_has_ended() {
                 // Its transaction, if it had one, ends with it.
                 assert_eq!(out.one("tx")["state"], "auto");
             }
-            let fail = s.apply(&[delete.into()]).await.unwrap_err();
+            let fail = s
+                .apply(&EditSql { statements: vec![delete.into()], rewritten: None })
+                .await
+                .unwrap_err();
             let ApplyFail::Error { index: None, error } = fail else { panic!("{fail:?}") };
             let (parts, mut file) = mpsc::channel(4);
             s.export(download, parts).await;
@@ -560,7 +570,7 @@ async fn what_a_tab_left_behind_ends_with_the_tab_or_the_connection() {
             let r = registry(60_000, 60_000);
             let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
             let slow = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
-            sleep(Duration::from_millis(300)).await;
+            until(&db.client().await, &sleeping(1)).await;
             r.get_or_open("tab", "copy", &db.config).await.unwrap();
             match how {
                 "close the tab" => r.close("tab").await,
@@ -619,9 +629,9 @@ async fn backend_termination_is_reported() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
         let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
-        run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
+        run(&s, "set idle_in_transaction_session_timeout = 1000").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
-        sleep(Duration::from_millis(600)).await;
+        eventually(|| async { s.is_lost() }).await;
         let started = Instant::now();
         let out = rows(&s, id, 500).await;
         assert_eq!(failure(&out), "connection");
@@ -639,7 +649,7 @@ async fn backend_termination_is_reported() {
             )
             .await
             .unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(|| async { fresh.is_lost() }).await;
         assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
         assert_eq!(fresh.tx(), Tx::Auto);
         run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
@@ -653,13 +663,15 @@ async fn a_lost_transaction_is_reported_once() {
         let r = registry(60_000, 1000);
         let kill = "select pg_terminate_backend(pid) from pg_stat_activity
                     where application_name = 'Rustgres' and datname = current_database()";
+        // Until then a request would still get the session.
+        let is_lost = || async { r.get("tab").is_none_or(|session| session.is_lost()) };
         for lose_by_timeout in [false, true] {
             run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
             if lose_by_timeout {
-                sleep(Duration::from_millis(1600)).await;
+                eventually(|| async { backends(&db).await.is_empty() }).await;
             } else {
                 db.client().await.batch_execute(kill).await.unwrap();
-                sleep(Duration::from_millis(100)).await;
+                eventually(is_lost).await;
             }
             let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
             assert_eq!(fail.kind, FailKind::Connection);
@@ -669,7 +681,7 @@ async fn a_lost_transaction_is_reported_once() {
 
         // Without a transaction, only a notice says that the connection is new.
         db.client().await.batch_execute(kill).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        eventually(is_lost).await;
         let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
