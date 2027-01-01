@@ -3,7 +3,7 @@ import { api, wordless, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater, remember } from "./clipboard";
 import { isPlainDate } from "./dates";
-import { noted, settle } from "./notice";
+import { noted, settle, soFar } from "./notice";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { sizeInCopy, toTsv } from "./text";
@@ -29,6 +29,7 @@ export const copy = (grid: GridState, how: How = {}) => noted(grid.of.tab, copyC
 async function copyCells(grid: GridState, how: How) {
   const stop = new AbortController();
   const { tab, result } = grid.of;
+  const asked = soFar();
   const chosen = grid.selection.places(how.rows).map((column) => result.columns[column]);
   // Postgres computes the values of generated columns again, but not these.
   const without = how.as === "insert" ? chosen.find((column) => column?.fill === "identity") : undefined;
@@ -40,7 +41,7 @@ async function copyCells(grid: GridState, how: How) {
   const { text, cells } = await made;
   if (cells) remember(isNewest, text, cells);
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
-  settle(tab);
+  settle(tab, asked);
 }
 
 async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<{ text: string; cells?: (string | null)[][] }> {

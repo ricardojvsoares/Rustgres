@@ -4,7 +4,7 @@ import type { Later, Line } from "../staging";
 import type { Table } from "../table.svelte";
 import type { Shown } from "./cells.svelte";
 import { range } from "./scroll";
-import { settle, warn } from "./notice";
+import { settle, soFar, warn } from "./notice";
 import type { GridState } from "./state.svelte";
 
 // What pasting, filling and the other actions on many cells share: all of one is staged, or nothing is.
@@ -48,7 +48,7 @@ export type Aim = ReturnType<typeof aim>;
 export function aim({ of, cells, selection, view }: GridState, focus = view.focusLater()) {
   return {
     tab: of.tab, table: of.table, result: of.result, lead: cells.lead, moved: cells.watch(), later: of.table?.noteLater(),
-    chosen: { ...selection.range }, moves: selection.moves, focus,
+    chosen: { ...selection.range }, moves: selection.moves, focus, asked: soFar(),
   };
 }
 
@@ -112,7 +112,7 @@ export async function act(
   else if (write.select) selection.select(write);
   at.focus();
   app.remark = staged.remark || null;
-  settle(tab);
+  settle(tab, at.asked);
   // The same words are said again only when they were gone in between.
   grid.said = "";
   await tick();

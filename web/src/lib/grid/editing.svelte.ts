@@ -1,7 +1,7 @@
 import { tick } from "svelte";
 import { changed } from "./action";
 import type { Cells, Shown } from "./cells.svelte";
-import { settle, warn } from "./notice";
+import { settle, soFar, warn } from "./notice";
 import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
@@ -81,6 +81,7 @@ export class Editing {
     const table = this.of.table!;
     if (!cells.total) return;
     const { moves } = selection;
+    const asked = soFar();
     const { top, bottom } = selection.range;
     if (bottom - top >= 10_000) {
       warn(tab, "Change up to 10,000 rows at a time, or use SQL.");
@@ -116,7 +117,7 @@ export class Editing {
     } finally {
       later.end();
     }
-    settle(tab);
+    settle(tab, asked);
     if (selection.moves === moves) return this.stay(focus);
     // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
     selection.follow(top, by);

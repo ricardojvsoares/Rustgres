@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Cell } from "../api";
-import { app } from "../app.svelte";
+import { app, report } from "../app.svelte";
 import { Result } from "../result.svelte";
 import type { Tab } from "../tab.svelte";
 import { Table } from "../table.svelte";
@@ -8,7 +8,11 @@ import { copy } from "./copy";
 import { PAGE } from "./pages";
 import { GridState } from "./state.svelte";
 
-vi.mock("../app.svelte", () => ({ app: { notice: null, remark: null }, ask: vi.fn(), report: vi.fn() }));
+vi.mock("../app.svelte", async () => {
+  const { Attention } = await import("../attention.svelte");
+  const app = Object.assign(new Attention(), { remark: null });
+  return { app, ask: vi.fn(), report: (work: Promise<unknown>) => void work.catch((e: Error) => app.say(e.message, e)) };
+});
 vi.mock("../preferences.svelte", () => ({ preferences: { nullText: "NULL" } }));
 
 const column = (name: string, more = {}) => ({ name, typeName: "text", nullable: true, default: null, writable: true, made: false, ...more });
@@ -72,6 +76,13 @@ async function refused(action: Promise<void>) {
   expect(table.changes).toBe(changes);
   expect(grid.selection.range).toEqual(before);
   return why;
+}
+
+/** What a page has that can copy. */
+function letCopy() {
+  vi.stubGlobal("addEventListener", () => {});
+  vi.stubGlobal("removeEventListener", () => {});
+  vi.stubGlobal("navigator", { clipboard: { writeText: async () => {} }, platform: "Win32" });
 }
 
 /** Answers for long values, once the test says so. Remembers which were asked for. */
@@ -316,10 +327,8 @@ test("NULL goes into every selected cell that can have it", async () => {
 });
 
 test("an old error of these rows goes with the next action that goes well, and others stay", async () => {
-  vi.stubGlobal("addEventListener", () => {});
-  vi.stubGlobal("removeEventListener", () => {});
-  vi.stubGlobal("navigator", { clipboard: { writeText: async () => {} }, platform: "Win32" });
-  const fails = async (work: Promise<void>) => (app.notice = await work.then(() => "", (e: Error) => e.message));
+  letCopy();
+  const fails = async (work: Promise<void>) => (report(work), await work.catch(() => {}), app.notice);
   const actions = [() => grid.setNull(), () => grid.paste("x"), () => grid.duplicate(), () => grid.deleteRows(), () => copy(grid)];
   for (const action of actions) {
     select(1, 1);
@@ -346,6 +355,76 @@ test("an old error of these rows goes with the next action that goes well, and o
   table.editable = false;
   await grid.paste("x");
   expect(app.notice).toBe("These rows cannot be edited.");
+});
+
+test.each([
+  ["Set NULL", () => grid.setNull()],
+  ["Delete row", () => grid.deleteRows()],
+])("an error that came after %s was asked for stays when that goes well", async (_, action) => {
+  const arrive = paged(PAGE + 5);
+  select(PAGE - 1, 1, PAGE + 1);
+  const first = grid.fillDown();
+  report(first);
+  select(0, 1);
+  const second = action();
+  // The row to copy.
+  table.set(result, PAGE - 1, 1, "typed");
+  arrive();
+  await Promise.allSettled([first, second]);
+  expect([table.count, app.notice]).toEqual([2, "Nothing was filled, because you changed one of these cells meanwhile."]);
+  // Now it has been seen.
+  select(1, 1);
+  await grid.setNull();
+  expect(app.notice).toBeNull();
+});
+
+test("a copy that began before an error does not take it away", async () => {
+  letCopy();
+  const arrive = paged(PAGE + 5);
+  select(0, 1, PAGE + 2);
+  const copied = copy(grid);
+  await soon();
+  select(1, 1);
+  report(grid.fillDown());
+  await soon();
+  arrive();
+  await copied;
+  expect(app.notice).toBe("Nothing was filled. Select the row to copy and the rows below it.");
+});
+
+test("a message from elsewhere stays, also when it has the words of an error of these rows", async () => {
+  const words = "Rustgres is not answering. Check that its container is running.";
+  const other = new Error(words);
+  const fails = async () => {
+    vi.stubGlobal("fetch", () => Promise.reject(new Error(words)));
+    show([["1", long(9000), "b", "g"]]);
+    select(0, 1);
+    report(grid.viewValue());
+    await soon();
+    expect(app.notice).toBe(words);
+  };
+  const succeeds = () => grid.setNull();
+  for (const elsewhere of [() => (app.notice = words), () => app.say(words, other)]) {
+    app.notice = null;
+    await fails();
+    elsewhere();
+    await succeeds();
+    expect(app.notice).toBe(words);
+    app.notice = null;
+    elsewhere();
+    await fails();
+    await succeeds();
+    expect(app.notice).toBe(words);
+  }
+  // Only its own, and it goes. That of another tab stays.
+  app.notice = null;
+  await fails();
+  await succeeds();
+  expect(app.notice).toBeNull();
+  await fails();
+  show([1, 2].map(row));
+  await grid.setNull();
+  expect(app.notice).toBe(words);
 });
 
 test("without rows there is nothing to set to NULL", async () => {

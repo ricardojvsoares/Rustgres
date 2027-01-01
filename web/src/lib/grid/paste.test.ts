@@ -8,7 +8,10 @@ import { PAGE } from "./pages";
 import { pasteClipboard } from "./paste";
 import { GridState } from "./state.svelte";
 
-vi.mock("../app.svelte", () => ({ app: { notice: null, remark: null }, ask: vi.fn(), report: vi.fn() }));
+vi.mock("../app.svelte", async () => {
+  const { Attention } = await import("../attention.svelte");
+  return { app: Object.assign(new Attention(), { remark: null }), ask: vi.fn(), report: vi.fn() };
+});
 vi.mock("../preferences.svelte", () => ({ preferences: {} }));
 
 const column = (name: string, more = {}) => ({ name, typeName: "text", nullable: true, default: null, writable: true, ...more });
