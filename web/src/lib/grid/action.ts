@@ -4,6 +4,7 @@ import type { Later, Line } from "../staging";
 import type { Table } from "../table.svelte";
 import type { Shown } from "./cells.svelte";
 import { range } from "./scroll";
+import { settle, warn } from "./notice";
 import type { GridState } from "./state.svelte";
 
 // What pasting, filling and the other actions on many cells share: all of one is staged, or nothing is.
@@ -52,8 +53,8 @@ export function aim({ of, cells, selection, view }: GridState, focus = view.focu
 }
 
 /** Whether these rows can be edited. Says why when they cannot. */
-export function canEdit({ of: { table } }: GridState): boolean {
-  if (!table?.editable) app.notice = table?.reason ?? "These rows cannot be edited.";
+export function canEdit({ of: { tab, table } }: GridState): boolean {
+  if (!table?.editable) warn(tab, table?.reason ?? "These rows cannot be edited.");
   return !!table?.editable;
 }
 
@@ -111,6 +112,7 @@ export async function act(
   else if (write.select) selection.select(write);
   at.focus();
   app.remark = staged.remark || null;
+  settle(tab);
   // The same words are said again only when they were gone in between.
   grid.said = "";
   await tick();

@@ -1,7 +1,7 @@
 import { tick } from "svelte";
-import { app } from "../app.svelte";
 import { changed } from "./action";
 import type { Cells, Shown } from "./cells.svelte";
+import { settle, warn } from "./notice";
 import { range } from "./scroll";
 import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
@@ -23,7 +23,7 @@ export class Editing {
   private writable(column: number): boolean {
     const meta = this.of.table?.column(column);
     if (meta?.writable) return true;
-    app.notice = `Postgres sets the column ${meta?.name} itself.`;
+    warn(this.of.tab, `Postgres sets the column ${meta?.name} itself.`);
     return false;
   }
 
@@ -47,8 +47,8 @@ export class Editing {
     const name = table.column(column)!.name;
     if (table.wasChanged(later, result, row, [name])) return;
     const { value, incomplete } = full;
-    if (incomplete) app.notice = "This value cannot be read in full any more. Reload the table to edit it.";
-    else if (mixedLineEndings(value)) app.notice = "This value mixes line endings, and editing it here would change them. Use SQL instead.";
+    if (incomplete) warn(this.of.tab, "This value cannot be read in full any more. Reload the table to edit it.");
+    else if (mixedLineEndings(value)) warn(this.of.tab, "This value mixes line endings, and editing it here would change them. Use SQL instead.");
     else this.open = { value, all };
   }
 
@@ -83,7 +83,7 @@ export class Editing {
     const { moves } = selection;
     const { top, bottom } = selection.range;
     if (bottom - top >= 10_000) {
-      app.notice = "Change up to 10,000 rows at a time, or use SQL.";
+      warn(tab, "Change up to 10,000 rows at a time, or use SQL.");
       return;
     }
     const focus = this.view.focusLater();
@@ -116,6 +116,7 @@ export class Editing {
     } finally {
       later.end();
     }
+    settle(tab);
     if (selection.moves === moves) return this.stay(focus);
     // Who went on meanwhile stays there. New rows are gone at once, and those below them move up.
     selection.follow(top, by);

@@ -3,6 +3,7 @@ import { api, wordless, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater, remember } from "./clipboard";
 import { isPlainDate } from "./dates";
+import { noted, settle } from "./notice";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { sizeInCopy, toTsv } from "./text";
@@ -23,20 +24,23 @@ interface How {
 }
 
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
-export async function copy(grid: GridState, how: How = {}) {
+export const copy = (grid: GridState, how: How = {}) => noted(grid.of.tab, copyCells(grid, how));
+
+async function copyCells(grid: GridState, how: How) {
   const stop = new AbortController();
-  const { result } = grid.of;
+  const { tab, result } = grid.of;
   const chosen = grid.selection.places(how.rows).map((column) => result.columns[column]);
   // Postgres computes the values of generated columns again, but not these.
   const without = how.as === "insert" ? chosen.find((column) => column?.fill === "identity") : undefined;
   const made = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  const isNewest = await copyLater(grid.of.tab.waitFor(() => made, (why) => stop.abort(why)).then(({ text }) => text));
+  const isNewest = await copyLater(tab.waitFor(() => made, (why) => stop.abort(why)).then(({ text }) => text));
   if (!isNewest) return;
   const { text, cells } = await made;
   if (cells) remember(isNewest, text, cells);
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
+  settle(tab);
 }
 
 async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<{ text: string; cells?: (string | null)[][] }> {

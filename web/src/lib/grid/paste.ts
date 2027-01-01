@@ -1,6 +1,7 @@
 import { shortcutText } from "../shortcut";
 import { act, aim, canEdit, checkCount, number, some, type Aim, type Words, type Write } from "./action";
 import { cellsOf, MOST_PASTED, type Copied } from "./clipboard";
+import { noted } from "./notice";
 import type { GridState } from "./state.svelte";
 
 const PASTE: Words = { verb: "Paste", done: "pasted", more: "For more, import a file." };
@@ -9,7 +10,9 @@ const PASTE: Words = { verb: "Paste", done: "pasted", more: "For more, import a 
 type Place = Omit<Write, "lines">;
 
 /** Pastes what the clipboard holds. Browsers allow it only right after a click or a key, and not everywhere. */
-export async function pasteClipboard(grid: GridState) {
+export const pasteClipboard = (grid: GridState) => noted(grid.of.tab, pasteHeld(grid));
+
+async function pasteHeld(grid: GridState) {
   const at = aim(grid);
   let text: string;
   try {

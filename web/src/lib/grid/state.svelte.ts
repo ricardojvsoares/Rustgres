@@ -6,6 +6,7 @@ import { Columns } from "./columns.svelte";
 import { copy } from "./copy";
 import { Editing } from "./editing.svelte";
 import { duplicate, editAll, fillDown, setAll, setNull } from "./fill";
+import { noted } from "./notice";
 import { paste, pasteClipboard } from "./paste";
 import { Selection } from "./selection.svelte";
 import { sortBy } from "./sort";
@@ -47,7 +48,9 @@ export class GridState {
   }
 
   /** Puts a row at the top, loading it first when it is further than any so far. */
-  async goTo(row: number) {
+  goTo = (row: number) => noted(this.of.tab, this.goToRow(row));
+
+  private async goToRow(row: number) {
     const { tab, result } = this.of;
     const mayGo = await this.jump(async () => {
       if (!result.canPage || result.total !== undefined || row < result.known) return;
@@ -60,7 +63,9 @@ export class GridState {
     this.selection.move(target, this.selection.cursor.column, false);
   }
 
-  async goToEnd(column = this.selection.cursor.column) {
+  goToEnd = (column = this.selection.cursor.column) => noted(this.of.tab, this.goToLast(column));
+
+  private async goToLast(column: number) {
     const { tab, result } = this.of;
     const focus = this.view.focusLater();
     const mayGo = await this.jump(async () => {
@@ -88,7 +93,9 @@ export class GridState {
   }
 
   /** Shows the value at the cursor in full. The one that was asked for last counts. */
-  async viewValue() {
+  viewValue = () => noted(this.of.tab, this.openValue());
+
+  private async openValue() {
     const { row, column } = this.selection.cursor;
     const info = this.of.result.columns[column];
     if (!info || !this.cells.has(row)) return;
@@ -99,7 +106,7 @@ export class GridState {
 
   /** Begins an action, which waits for those that are not over yet. So the later one wins. */
   private act(begin: (before: Promise<void>) => Promise<void>): Promise<void> {
-    const work = begin(this.acted);
+    const work = noted(this.of.tab, begin(this.acted));
     this.acted = Promise.allSettled([this.acted, work]).then(() => {});
     return work;
   }
@@ -112,7 +119,7 @@ export class GridState {
   setNull = () => this.act((before) => setNull(this, before));
   deleteRows = () => this.act((before) => this.editing.deleteRows(before));
   duplicate = () => this.act((before) => duplicate(this, before));
-  editAll = () => editAll(this);
+  editAll = () => noted(this.of.tab, editAll(this));
 
   /** Closes the editor, and writes its value to all selected cells. */
   setAll(value: string | null, to: "stay" | "elsewhere"): Promise<void> {
