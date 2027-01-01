@@ -501,6 +501,19 @@ test.each<[string | null, object | null]>([
   expect(grid.editing.open).toEqual(open);
 });
 
+test.each(["stay", "cell"] as const)("a text that is too much for all cells stays in the editor: %s", async (to) => {
+  const text = "x".repeat(2_000_001);
+  select(0, 1, 1);
+  grid.editing.open = { value: "a\r\nb" };
+  const { moves } = grid.selection;
+  expect(await refused(grid.setAll(text, to))).toContain("Change up to 4 million characters at a time.");
+  expect(grid.editing.open).toEqual({ value: "a\r\nb", typed: text, all: true });
+  expect(grid.selection.moves).toBe(moves);
+  // The editor does not hold anybody who leaves the grid, and what they do there must not go into it.
+  expect(await refused(grid.setAll(text, "elsewhere"))).toContain("Change up to 4 million characters at a time.");
+  expect(grid.editing.open).toBeNull();
+});
+
 test.each<[string, () => void]>([
   ["the user went on elsewhere", () => vi.stubGlobal("document", { activeElement: {}, body: {} })],
   ["the cursor moved to another row", () => grid.selection.move(0, 1, false)],

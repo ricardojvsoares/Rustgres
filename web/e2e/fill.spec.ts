@@ -267,6 +267,15 @@ test("a refused value is still for all cells, and keeps its line endings", async
   await page.keyboard.press("Enter");
   await expect(alert(page)).toContainText("Change up to 4 million characters at a time.");
   await expect(all(page)).toBeFocused();
+  // Who presses another cell does not lose the text, and neither the cursor nor what is selected moves.
+  for (const press of [() => at(page, 0, 0).click(), () => page.getByRole("rowheader", { name: "1", exact: true }).click(), () => at(page, 0, 0).click({ button: "right" })]) {
+    await press();
+    await expect(all(page)).toBeFocused();
+    await expect(all(page)).toHaveValue(/last$/);
+    await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveCount(5);
+  }
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(review(page)).toHaveCount(0);
   await all(page).fill("first\nlast");
   // Leaving the editor writes what was typed, as from the first one.
   await at(page, 2, 0).click();

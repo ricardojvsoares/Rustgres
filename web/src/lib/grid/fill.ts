@@ -30,14 +30,21 @@ export async function fillDown(grid: GridState, before: Promise<void>) {
   });
 }
 
+/** Fails when these are too many cells, or the value is too much for all of them. */
+export function checkAll({ top, bottom, left, right }: GridState["selection"]["range"], value: string | null) {
+  const height = bottom - top + 1;
+  const width = right - left + 1;
+  checkCount(CHANGE, height, width);
+  checkSize(CHANGE, (value?.length ?? 0) * height * width);
+}
+
 /** Writes one value to all selected cells. */
 async function change(grid: GridState, value: string | null, before: Promise<void>, at: Aim) {
   const { top, bottom, left, right } = at.chosen;
   const height = bottom - top + 1;
   const width = right - left + 1;
   await act(grid, CHANGE, before, at, async (signal) => {
-    checkCount(CHANGE, height, width);
-    checkSize(CHANGE, (value?.length ?? 0) * height * width);
+    checkAll(at.chosen, value);
     await grid.cells.load(top, bottom, "Nothing was changed", signal);
     return { top, left, height, width, added: 0, lines: [Array(width).fill(value)] };
   });
@@ -49,9 +56,8 @@ export async function setNull(grid: GridState, before: Promise<void>) {
 
 /** Opens the editor for a value that goes into all selected cells. */
 export async function editAll({ of: { result, table }, selection, editing }: GridState) {
-  const { top, bottom, left, right } = selection.range;
   // Nobody should type first and then be told.
-  checkCount(CHANGE, bottom - top + 1, right - left + 1);
+  checkAll(selection.range, null);
   if (table!.state(result, selection.cursor.row) === "removed") {
     throw new Error("Nothing was changed, because the row with the cursor is marked as deleted.");
   }

@@ -7,6 +7,9 @@ import type { Selection } from "./selection.svelte";
 import { mixedLineEndings } from "./text";
 import type { Viewport } from "./viewport.svelte";
 
+/** Where the user goes from the editor: to a cell next to it, to another `cell` that was pressed, or out of the grid. */
+export type Leaving = "down" | "right" | "left" | "stay" | "cell" | "elsewhere";
+
 /** Every change to cells and rows. They are staged in the table, and reach the database after a review. */
 export class Editing {
   /** What the editor of the cell at the cursor starts with, while it is open, and whether it is for `all` selected cells. */
@@ -53,7 +56,7 @@ export class Editing {
   }
 
   /** Closes the editor. The grid gets the focus, unless something else has just got it. */
-  done(value: string | null | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere") {
+  done(value: string | null | undefined, to: Leaving) {
     const { cells, selection, view } = this;
     const { row, column } = selection.cursor;
     this.open = null;
@@ -61,7 +64,7 @@ export class Editing {
     if (to === "down" && row + 1 < cells.total && row >= cells.lead) selection.move(row + 1, column, false);
     if (to === "right") selection.move(row, column + 1, false);
     if (to === "left") selection.move(row, column - 1, false);
-    if (to !== "elsewhere") view.focus();
+    if (to !== "elsewhere" && to !== "cell") view.focus();
   }
 
   addRow() {

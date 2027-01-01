@@ -44,24 +44,32 @@
   /** Follows the version, because rows arrive after they are first drawn. */
   const rowState = (row: number) => (void result.version, table?.state(result, row));
 
+  /**
+   * Gives the grid the focus, before the cursor moves. Leaving the editor keeps its value. Returns whether it is
+   * closed: what is too much for all cells stays in there.
+   */
+  function leave(): boolean {
+    view.focus();
+    return !editing.open;
+  }
+
   function rightClick(event: MouseEvent, row: number, column: number) {
     if (row >= cells.total) return;
     event.preventDefault();
-    view.focus();
+    if (!leave()) return;
     if (!selection.has(row, column)) selection.move(row, column, false);
     cellMenu(grid, { x: event.clientX, y: event.clientY });
   }
 
   function pressRow(event: PointerEvent, row: number) {
     if (event.button !== 0 || row >= cells.total) return;
-    view.focus();
+    if (!leave()) return;
     selection.selectRow(row, event.shiftKey);
   }
 
   function press(event: PointerEvent, row: number, column: number) {
     if (event.button !== 0) return;
-    // Leaving the editor keeps its value, so do that before the cursor moves.
-    view.focus();
+    if (!leave()) return;
     selection.move(row, column, event.shiftKey);
   }
 
@@ -73,7 +81,7 @@
   }
 
   function keep(value: string | null | undefined, to: Parameters<typeof editing.done>[1], all: boolean) {
-    if (all && value !== undefined) report(grid.setAll(value, to === "elsewhere" ? to : "stay"));
+    if (all && value !== undefined) report(grid.setAll(value, to === "elsewhere" || to === "cell" ? to : "stay"));
     else editing.done(value, to);
   }
 

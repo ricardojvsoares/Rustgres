@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Leaving } from "../lib/grid/editing.svelte";
   import { some } from "../lib/grid/action";
   import { shortcutText } from "../lib/shortcut";
 
@@ -16,7 +17,7 @@
     width: number;
     height: number;
     /** `value` is `undefined` when nothing changed. For `all` cells it is also given when nobody touched it. */
-    done: (value: string | null | undefined, to: "down" | "right" | "left" | "stay" | "elsewhere", all: boolean) => void;
+    done: (value: string | null | undefined, to: Leaving, all: boolean) => void;
   }
   let { value, typed, all = false, count, left, top, width, height, done }: Props = $props();
 
@@ -39,12 +40,18 @@
     else area.setSelectionRange(text.length, text.length);
   });
 
-  function finish(keep: boolean, to: Parameters<Props["done"]>[1], everywhere = all) {
+  function finish(keep: boolean, to: Leaving, everywhere = all) {
     if (closed) return;
     closed = true;
     // An untouched NULL stays NULL. A text that was typed and erased is empty.
     const result = !touched ? value : value?.includes("\r\n") ? text.replace(/\r?\n/g, "\r\n") : text;
     done(keep && (everywhere || result !== value) ? result : undefined, to, everywhere);
+  }
+
+  function blurred({ relatedTarget }: FocusEvent) {
+    // The grid itself has got the focus when another cell was pressed.
+    const isCell = relatedTarget instanceof Node && relatedTarget.contains(area);
+    finish(touched, isCell ? "cell" : relatedTarget ? "elsewhere" : "stay");
   }
 
   function keys(event: KeyboardEvent) {
@@ -75,7 +82,7 @@
   style:padding-right={all ? `${wide - right + 8}px` : undefined}
   oninput={() => (touched = true)}
   onkeydown={keys}
-  onblur={(event) => finish(touched, event.relatedTarget ? "elsewhere" : "stay")}
+  onblur={blurred}
   onpointerdown={(event) => event.stopPropagation()}
 ></textarea>
 {#if all}

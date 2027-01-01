@@ -5,7 +5,7 @@ import { Cells, type Shown } from "./cells.svelte";
 import { Columns } from "./columns.svelte";
 import { copy } from "./copy";
 import { Editing } from "./editing.svelte";
-import { duplicate, editAll, fillDown, setAll, setNull } from "./fill";
+import { checkAll, duplicate, editAll, fillDown, setAll, setNull } from "./fill";
 import { noted } from "./notice";
 import { paste, pasteClipboard } from "./paste";
 import { Selection } from "./selection.svelte";
@@ -121,9 +121,20 @@ export class GridState {
   duplicate = () => this.act((before) => duplicate(this, before));
   editAll = () => noted(this.of.tab, editAll(this));
 
-  /** Closes the editor, and writes its value to all selected cells. */
-  setAll(value: string | null, to: "stay" | "elsewhere"): Promise<void> {
+  /**
+   * Closes the editor, and writes its value to all selected cells. What is too much stays in the editor, unless the
+   * user went out of the grid.
+   */
+  setAll(value: string | null, to: "stay" | "cell" | "elsewhere"): Promise<void> {
     const old = this.editing.open?.value ?? null;
+    if (value !== null && to !== "elsewhere") {
+      try {
+        checkAll(this.selection.range, value);
+      } catch (e) {
+        this.editing.open = { value: old, typed: value, all: true };
+        return noted(this.of.tab, Promise.reject(e));
+      }
+    }
     this.editing.done(undefined, to);
     return this.act((before) => setAll(this, value, old, to === "stay", before));
   }
