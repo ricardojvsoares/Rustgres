@@ -7,7 +7,7 @@ use common::{
     way::Way,
 };
 use rustgres::pg::{
-    edit::ApplyFail,
+    edit::{ApplyFail, EditSql},
     event::{FailKind, Tx},
     export::{Choices, Format},
     exports::Order,
@@ -539,7 +539,10 @@ async fn nothing_begins_on_a_session_that_has_ended() {
                 // Its transaction, if it had one, ends with it.
                 assert_eq!(out.one("tx")["state"], "auto");
             }
-            let fail = s.apply(&[delete.into()]).await.unwrap_err();
+            let fail = s
+                .apply(&EditSql { statements: vec![delete.into()], rewritten: None })
+                .await
+                .unwrap_err();
             let ApplyFail::Error { index: None, error } = fail else { panic!("{fail:?}") };
             let (parts, mut file) = mpsc::channel(4);
             s.export(download, parts).await;

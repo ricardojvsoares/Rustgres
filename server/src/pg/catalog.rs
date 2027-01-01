@@ -399,10 +399,14 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     /// In key order. Empty when there is no primary key.
     pub primary_key: Vec<String>,
-    /// The table itself and all that inherit from it, by their oids, as far as the user may name them. Their
-    /// rows can have the same key. Empty when no table does, and for partitions, whose keys are unique.
+    /// The tables that hold its rows, by their oids, as far as the user may name them: the table itself,
+    /// and its partitions or all that inherit from it. Empty when it holds all of them itself.
     #[serde(skip)]
-    pub heirs: BTreeMap<u32, Name>,
+    pub holders: BTreeMap<u32, Name>,
+    /// Whether two rows can have the same key, because a table that inherits has no key of its own.
+    /// Partitions share the key of their table.
+    #[serde(skip)]
+    pub twins: bool,
 }
 
 /// The schema and the name of a table.
@@ -434,7 +438,7 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
                      WHERE i.indrelid = c.oid AND i.indisprimary AND a.attrelid = c.oid
                        AND k.place <= i.indnkeyatts
                      ORDER BY k.place),
-               c.relkind = 'r' AND EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
+               EXISTS (SELECT FROM pg_catalog.pg_inherits WHERE inhparent = c.oid)
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')";
@@ -465,20 +469,22 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
         name: table.to_owned(),
         kind: kind_name(row.get(1)),
         primary_key: row.get(2),
-        heirs: if row.get(3) { heirs(client, oid).await? } else { BTreeMap::new() },
+        holders: if row.get(3) { holders(client, oid).await? } else { BTreeMap::new() },
+        twins: row.get(3) && row.get::<_, &str>(1) == "r",
         columns: columns.into_iter().map(meta).collect(),
     })
 }
 
-/// A table and all that inherit from it. Leaves out those in schemas that the user may not use.
-async fn heirs(client: &Client, oid: u32) -> Result<BTreeMap<u32, Name>, PgFail> {
+/// A table and all below it, which are its partitions or inherit from it. Leaves out those in schemas
+/// that the user may not use.
+async fn holders(client: &Client, oid: u32) -> Result<BTreeMap<u32, Name>, PgFail> {
     let sql = "
-        WITH RECURSIVE heir(id) AS (
+        WITH RECURSIVE holder(id) AS (
             SELECT $1
-            UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN heir ON i.inhparent = heir.id)
+            UNION SELECT i.inhrelid FROM pg_catalog.pg_inherits i JOIN holder ON i.inhparent = holder.id)
         SELECT c.oid, n.nspname::text, c.relname::text
-        FROM heir
-        JOIN pg_catalog.pg_class c ON c.oid = heir.id
+        FROM holder
+        JOIN pg_catalog.pg_class c ON c.oid = holder.id
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE pg_catalog.has_schema_privilege(n.oid, 'USAGE')";
     let rows = client.query_typed(sql, &[(&oid, Type::OID)]).await?;

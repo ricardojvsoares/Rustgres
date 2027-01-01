@@ -4,7 +4,7 @@
 
 use super::{
     connect::{ConnConfig, Connected, Line},
-    edit::ApplyFail,
+    edit::{ApplyFail, EditSql},
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
         TypeParts, char_position, holds_dates, unexplained,
@@ -1644,25 +1644,21 @@ impl Session {
     /// `cancel` can stop this until Postgres has saved.
     ///
     /// Must not be dropped before it ends, or its transaction stays open.
-    pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
+    pub async fn apply(&self, script: &EditSql) -> Result<(), ApplyFail> {
         let failed = |error| ApplyFail::error(None, error);
         let state = &mut *self.start().await.map_err(failed)?;
         self.ready(state).await.map_err(failed)?;
-        self.stop_when(pending(), self.write_and_save(state, statements)).await
+        self.stop_when(pending(), self.write_and_save(state, script)).await
     }
 
-    async fn write_and_save(
-        &self,
-        state: &mut State,
-        statements: &[String],
-    ) -> Result<(), ApplyFail> {
+    async fn write_and_save(&self, state: &mut State, script: &EditSql) -> Result<(), ApplyFail> {
         let failed = |error| ApplyFail::error(None, error);
         self.close_cursor(state).await.map_err(failed)?;
         if self.tx() != Tx::Auto {
             return Err(failed(rejected("Commit or roll back the open transaction first.")));
         }
         self.exec("BEGIN").await.map_err(|e| failed(self.fail(e)))?;
-        if let Err(fail) = self.write(statements).await {
+        if let Err(fail) = self.write(script).await {
             self.roll_back().await;
             return Err(fail);
         }
@@ -1678,9 +1674,9 @@ impl Session {
     }
 
     /// Writes everything, and returns when it may be saved.
-    async fn write(&self, statements: &[String]) -> Result<(), ApplyFail> {
+    async fn write(&self, script: &EditSql) -> Result<(), ApplyFail> {
         let go_on = async || self.still_wanted().await.map_err(|e| ApplyFail::error(None, e));
-        for (index, statement) in statements.iter().enumerate() {
+        for (index, statement) in script.statements.iter().enumerate() {
             go_on().await?;
             let result = self.client().await.simple_query(statement).await;
             let messages = result.map_err(|e| ApplyFail::error(Some(index), self.fail(e)))?;
@@ -1689,7 +1685,30 @@ impl Session {
                 return Err(ApplyFail::Conflict { index });
             }
         }
+        if let Some(query) = &script.rewritten {
+            go_on().await?;
+            let result = self.client().await.simple_query(query).await;
+            let messages = result.map_err(|e| ApplyFail::error(None, self.fail(e)))?;
+            let index = messages.iter().find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0)?.parse().ok(),
+                _ => None,
+            });
+            if let Some(index) = index {
+                return Err(ApplyFail::Conflict { index });
+            }
+        }
         go_on().await
+    }
+
+    /// Whether a query finds a row. Without an answer, also because it was stopped, it does not.
+    pub async fn finds(&self, query: &str) -> bool {
+        let Ok(mut state) = self.start().await else { return false };
+        if self.ready(&mut state).await.is_err() {
+            return false;
+        }
+        let work = async { self.client().await.simple_query(query).await };
+        let Ok(messages) = self.stop_when(pending(), work).await else { return false };
+        messages.iter().any(|message| matches!(message, SimpleQueryMessage::Row(_)))
     }
 
     /// Refuses everything that has not begun, stops what has, and closes the connection when that
