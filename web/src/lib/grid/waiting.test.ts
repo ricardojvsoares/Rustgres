@@ -411,6 +411,29 @@ test("a paste that is refused at once leaves no note behind", async () => {
   expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
 });
 
+test("an action whose turn comes while the rows are moved reads none of them, also when they move back", async () => {
+  const first = ACTIONS.paste.start().catch((e: Error) => e.message);
+  // With one more new row, the long value is where this one begins.
+  select(ROW + 1, B, ROW + 2);
+  const second = grid.fillDown().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.add();
+  const { fetch } = globalThis;
+  let read = () => {};
+  const held = new Promise<void>((done) => (read = done));
+  vi.stubGlobal("fetch", async (url: string) => {
+    await held;
+    return fetch(url);
+  });
+  arrive();
+  expect(await first).toBe(`Nothing was pasted, ${ROWS}`);
+  await soon();
+  table.undo(result, 2, A);
+  read();
+  expect(await second).toBe(`Nothing was filled, ${ROWS}`);
+  expect(table.changes.rows.size).toBe(0);
+});
+
 test("a copy that waits for a long value ends with its grid", async () => {
   select(ROW, A, ROW, B);
   const done = copy(grid).then(() => "done", (e: Error) => e.message);

@@ -76,9 +76,12 @@ export async function act(
   const table = at.table!;
   const later = at.later!;
   const nothing = `Nothing was ${words.done}, because`;
-  const check = () => {
+  const checkRows = () => {
     const why = at.moved();
     if (why) throw new Error(`${nothing} ${why}.`);
+  };
+  const check = () => {
+    checkRows();
     // The text that is typed there is staged by its place, which must not move.
     if (editing.open) throw new Error(`${nothing} a cell is being edited.`);
   };
@@ -86,6 +89,8 @@ export async function act(
   const ready = before
     .then(() => {
       stop.signal.throwIfAborted();
+      // Somebody can have moved them. If they are back later, others were read.
+      checkRows();
       return find(stop.signal);
     })
     .catch((e) => {
