@@ -894,7 +894,7 @@ async fn a_change_reaches_the_row_that_was_shown_or_none() {
 }
 
 /// Opens the table `t`, changes `b` of some rows after `meanwhile`, and tells how that ended: the code of
-/// the error and which change is at fault.
+/// the error and which change is at fault. Deletes the rows that have a minus before their name.
 async fn change_after(db: &TestDb, rows: &[&str], meanwhile: &str) -> Option<(String, Value)> {
     // The settings are read when a connection begins.
     let (app, id) = connected(db).await;
@@ -909,11 +909,13 @@ async fn change_after(db: &TestDb, rows: &[&str], meanwhile: &str) -> Option<(St
         .map(|name| place(name.as_str().unwrap()))
         .collect();
     let change = |name: &&str| {
-        let of = |row: &&&Value| row[place("a")] == **name;
+        let deleted = name.strip_prefix('-');
+        let of = |row: &&&Value| row[place("a")] == *deleted.unwrap_or(name);
         let rows = out.rows();
         let row = rows.iter().find(of).unwrap();
         let key: Vec<_> = key.iter().map(|place| &row[*place]).collect();
-        json!({ "type": "update", "key": key, "xmin": row[columns.len()], "set": { "b": "mine" } })
+        let kind = if deleted.is_some() { "delete" } else { "update" };
+        json!({ "type": kind, "key": key, "xmin": row[columns.len()], "set": { "b": "mine" } })
     };
     edits["changes"] = rows.iter().map(change).collect();
     let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
@@ -1002,6 +1004,12 @@ async fn only_the_table_that_holds_the_row_must_not_be_written_anew() {
                 let expected: &[&str] = if expected.is_none() { &["x", "y"] } else { &[] };
                 assert_eq!(reached, expected, "{rewritten}: {tables}");
             }
+        }
+
+        // Of several, the first change is told.
+        for changed in [["-low", "y"], ["-y", "low"]] {
+            let end = change_after(&db, &changed, "vacuum full low; vacuum full high").await;
+            assert_eq!(end, Some(("row_conflict".into(), json!(0))), "{changed:?}");
         }
 
         // Applying itself empties the table of an earlier change.
