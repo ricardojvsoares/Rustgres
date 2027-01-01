@@ -1179,12 +1179,11 @@ async fn rows_in_a_foreign_table_are_not_changed() {
                  create server far foreign data wrapper postgres_fdw
                      options (host '127.0.0.1', port '5432', dbname '{}');
                  create user mapping for current_user server far
-                     options (user 'postgres', password '{}');
+                     options (user 'postgres', password 'test');
                  create table there(id int, a text); insert into there values (2, 'far');
                  create table t(id int primary key, a text); insert into t values (1, 'near');
                  create foreign table f() inherits (t) server far options (table_name 'there')",
-                db.config.database,
-                db.password()
+                db.config.database
             ))
             .await
             .unwrap();
