@@ -247,6 +247,8 @@ async fn a_default_makes_values_only_when_it_gives_another_one_each_time() {
         "text default gen_random_uuid()::text",
         "int default (nextval('counter') * 10 + 1)",
         "int default -nextval('counter')",
+        "int default currval('counter') + nextval('counter')",
+        "int default own.currval('counter')",
         "text default 'nr ' || nextval('counter')",
         "text default upper(left(gen_random_uuid()::text, 8))",
         "text default case when true then random()::text end",
@@ -269,6 +271,9 @@ async fn a_default_makes_values_only_when_it_gives_another_one_each_time() {
         "timestamptz default now()",
         "timestamptz default current_timestamp + interval '1 day'",
         "text default current_user",
+        // Volatile as well, but they repeat what `nextval` gave before.
+        "int default currval('counter')",
+        "bigint default lastval() + 1",
         "int generated always as (1) stored",
         // A default of the column counts more than that of its domain.
         "counted default 7",
@@ -282,6 +287,8 @@ async fn a_default_makes_values_only_when_it_gives_another_one_each_time() {
              create function own_key() returns text language sql as 'select random()::text';
              create function apart(int, int) returns int language sql volatile as 'select $1';
              create operator <#> (leftarg = int, rightarg = int, function = apart);
+             create schema own;
+             create function own.currval(regclass) returns int language sql as 'select random()::int';
              create domain counted as int default nextval('counter');
              create domain below_counted as counted check (value > 0);
              create domain constant as text default 'eu';

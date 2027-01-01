@@ -589,6 +589,11 @@ test("only a key that nothing makes unique has to be changed", async () => {
   await grid.duplicate();
   expect(staged()[0]).toEqual([{ shop: "s", a: "x" }]);
   expect(app.remark).toBe("Of the key, shop is copied, and Postgres makes nr.");
+  // A function that somebody wrote can give the same each time, and nobody sees that before the key is another one.
+  show([["s", "1", "x"]], { columns: [column("shop", { made: true }), column("nr", { made: true }), columns[2]!], primaryKey: ["shop", "nr"] });
+  await grid.duplicate();
+  expect(staged()[0]).toEqual([{ a: "x" }]);
+  expect(app.remark).toBe("Of the key, Postgres makes shop and nr.");
   show([["s", "1", "x"]], { columns: [column("shop", { default: "'eu'" }), column("nr", { writable: false, made: true }), column("a")], primaryKey: ["shop", "nr", "a"] });
   await grid.duplicate();
   expect(staged()[0]).toEqual([{ shop: "s", a: "x" }]);

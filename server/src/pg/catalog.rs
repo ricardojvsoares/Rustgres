@@ -595,7 +595,10 @@ pub(super) async fn columns(client: &Client, relation: u32) -> Result<Vec<Column
                    SELECT FROM pg_catalog.regexp_matches(
                        coalesce(d.adbin, t.typdefaultbin)::pg_catalog.text, ':(?:op)?funcid ([0-9]+)', 'g') AS f(id)
                    JOIN pg_catalog.pg_proc p ON p.oid = f.id[1]::pg_catalog.oid
-                   WHERE p.provolatile = 'v')
+                   WHERE p.provolatile = 'v'
+                     -- They repeat what nextval gave before.
+                     AND NOT (p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+                              AND p.proname IN ('currval', 'lastval')))
         FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum

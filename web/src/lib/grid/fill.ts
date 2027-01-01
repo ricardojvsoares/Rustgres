@@ -111,8 +111,10 @@ export async function duplicate(grid: GridState, before: Promise<void>) {
     const remarks: string[] = [];
     if (removed) remarks.push(`${number(removed)} ${removed === 1 ? "row is marked as deleted and was" : "rows are marked as deleted and were"} not duplicated.`);
     const names = (of: typeof keys, word: string) => of.map(({ name }) => name).join(` ${word} `);
-    if (copied.length && made.length) {
-      remarks.push(`Of the key, ${names(copied, "and")} ${copied.length === 1 ? "is" : "are"} copied, and Postgres makes ${names(made, "and")}.`);
+    if (made.length && keys.length > 1) {
+      // Also when Postgres makes all of them: a function of the user's own can give the same value each time.
+      const others = copied.length ? `${names(copied, "and")} ${copied.length === 1 ? "is" : "are"} copied, and ` : "";
+      remarks.push(`Of the key, ${others}Postgres makes ${names(made, "and")}.`);
     } else if (copied.length) {
       remarks.push(`Change ${names(copied, "or")} in the new ${height === 1 ? "row" : "rows"} before you apply, because two rows cannot have the same key.`);
     }
