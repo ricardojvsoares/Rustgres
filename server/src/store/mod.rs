@@ -9,7 +9,7 @@ mod saved;
 mod upgrade;
 
 use crate::secret::{Secret, reveal};
-pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Stored};
+pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SshSecrets, SslMode, Stored};
 pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -253,10 +253,17 @@ mod tests {
             getrandom::fill(&mut bytes).unwrap();
             Some(Secret::from(u64::from_be_bytes(bytes).to_string()))
         };
+        let by_password = || SshSecrets { password: text(), ..SshSecrets::default() };
+        let by_key = || SshSecrets { private_key: text(), ..SshSecrets::default() };
+        let of = |ssh| Secrets { ssh, ..Secrets::default() };
+        let none = SshSecrets::default;
         let kinds = [
             (SshLogin::Password, Secrets { password: text(), ..Secrets::default() }),
-            (SshLogin::Password, Secrets { ssh_password: text(), ..Secrets::default() }),
-            (SshLogin::Key, Secrets { private_key: text(), ..Secrets::default() }),
+            (SshLogin::Password, of(vec![by_password()])),
+            (SshLogin::Key, of(vec![by_key()])),
+            // Those of the jump host.
+            (SshLogin::Password, of(vec![none(), by_password()])),
+            (SshLogin::Key, of(vec![none(), by_key()])),
         ];
         for (login, secrets) in kinds {
             let dir = tempfile::tempdir().unwrap();
@@ -271,7 +278,19 @@ mod tests {
         }
     }
 
+    /// With a login, it goes through a jump host too.
     fn connection(id: &str, login: Option<SshLogin>) -> SavedConnection {
+        let server = |login, through| SavedSsh {
+            host: "bastion".into(),
+            port: 22,
+            user: "ana".into(),
+            login,
+            approved: Some(host_key::read(HOST_KEY).unwrap()),
+            has_password: false,
+            has_private_key: false,
+            has_passphrase: false,
+            through,
+        };
         SavedConnection {
             id: id.into(),
             name: id.into(),
@@ -285,16 +304,7 @@ mod tests {
             color: None,
             default_schema: None,
             has_password: false,
-            ssh: login.map(|login| SavedSsh {
-                host: "bastion".into(),
-                port: 22,
-                user: "ana".into(),
-                login,
-                approved: Some(host_key::read(HOST_KEY).unwrap()),
-                has_password: false,
-                has_private_key: false,
-                has_passphrase: false,
-            }),
+            ssh: login.map(|login| server(login, Some(Box::new(server(login, None))))),
         }
     }
 }

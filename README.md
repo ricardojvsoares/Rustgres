@@ -115,6 +115,12 @@ Without `permitlisten`, whoever has the key could also listen on ports of the SS
 server. It cannot be turned off, but on Linux only root may listen on port 1. So
 use a login that is not root. The line needs OpenSSH 7.8 or later.
 
+**An SSH server that only another one can reach:** press **Add a jump host** and
+enter the server that Rustgres calls first. There can be two. Each has its own login,
+and Rustgres asks about the key of each. The host and port of a server are always as
+seen from the one before it. A jump host needs the same line in `authorized_keys`,
+with the next SSH server in `permitopen` instead of the database.
+
 Rustgres supports Postgres 15 to 19. Each tab keeps its own connection, so
 poolers in transaction mode, such as PgBouncer with `pool_mode = transaction`,
 do not work.

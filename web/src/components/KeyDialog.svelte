@@ -1,6 +1,6 @@
 <script lang="ts">
   import { closing } from "../lib/dialog";
-  import type { KeyQuestion } from "../lib/ssh";
+  import { serverName, type KeyQuestion } from "../lib/ssh";
 
   let { question, answer }: { question: KeyQuestion; answer: (yes: boolean) => void } = $props();
   let dialog: HTMLDialogElement;
@@ -57,10 +57,10 @@
 
 <dialog bind:this={dialog} aria-labelledby="key-title" aria-describedby="key-text key-prints" {...events}>
   {#if question.previous}
-    <h2 id="key-title">The key of the SSH server has changed</h2>
+    <h2 id="key-title">The key of {serverName(question.jump)} has changed</h2>
     <p id="key-text">
       {server} shows another key than the one you confirmed. The server may have been set up again, but
-      somebody else may be answering in its place to get your login. No login was sent. Do not use the new
+      somebody else may be answering in its place to get your login. No login was sent to it. Do not use the new
       key before you know why it changed.
     </p>
     <dl id="key-prints">
@@ -70,9 +70,9 @@
       <dd>{question.kind} {question.fingerprint}</dd>
     </dl>
   {:else}
-    <h2 id="key-title">Is this the right SSH server?</h2>
+    <h2 id="key-title">{question.jump ? `Is this the right key for ${serverName(question.jump)}?` : "Is this the right SSH server?"}</h2>
     <p id="key-text">
-      Nobody has confirmed the key of {server} yet. No login was sent. Trust the key only if it is the one
+      Nobody has confirmed the key of {server} yet. No login was sent to it. Trust the key only if it is the one
       of your server.
     </p>
     <dl id="key-prints">

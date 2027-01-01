@@ -79,6 +79,8 @@ export interface SavedSsh {
   hasPassphrase: boolean;
   hasPassword: boolean;
   approved: ServerKey | null;
+  /** The jump host before it. */
+  through: SavedSsh | null;
 }
 
 /** The key of an SSH server, as people compare it. */

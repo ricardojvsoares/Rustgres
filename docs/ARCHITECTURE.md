@@ -76,9 +76,18 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.
-- The fields for an SSH server are downloaded when they are wanted. The rules
+- A jump host is the `through` of the server behind it, in the tunnel, in the store
+  and in the request. So a server always comes with the whole way to it.
+  `Tunnel::open` goes along the way, and each SSH connection runs in a channel of the
+  one before. Everybody else still sees one tunnel. A failure names its server.
+- The same address can be another machine behind another server. So secrets and
+  confirmed keys count only while the whole way to their server is the same:
+  `is_same_login` and `is_same_place` in `store/connections.rs`.
+  For the same reason, `ConnConfig::target` holds the whole way. Changes that were
+  reviewed are not applied when another jump host leads elsewhere.
+- The fields for the SSH servers are downloaded when they are wanted. The rules
   behind them are in `lib/ssh.ts`. A key that was confirmed in the form is kept
-  with the host and port that showed it, and sent only for those.
+  with the way to the server that showed it, and sent only for that.
 - `KeyDialog.svelte` asks about a key. It stands outside of the form on the page, where
   Enter would save the connection. A key can be accepted only by a box and a button,
   because the question can come while somebody types.
@@ -113,8 +122,11 @@ statement as well, because people read it.
 `CLUSTER`, `VACUUM FULL` and everything else that writes a table anew can put another
 row into the same place, and give the table another file. The file is not in the
 statements. It is compared after them and before `COMMIT`, when they have locked the
-tables that hold the rows, so nobody can write those anew in between. Rows in a
-foreign table have no file and no `xmin`, so they cannot be changed.
+tables that they have written, so nobody can write those anew in between. Two tables
+can also exchange their names while a statement waits for one of them. So the names in
+the statements must still lead to the tables that were read, which is looked up in the
+same query. Rows in a foreign table have no file and no `xmin`, so they cannot be
+changed.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and
@@ -150,7 +162,8 @@ all of it. A preview goes the same way and always ends like that.
 `store/upgrade.rs` brings older files up to date in one transaction.
 `store/crypto.rs` encrypts saved passwords, private keys and the device cookie.
 Each text can only be decrypted for the purpose it was encrypted for: the secrets
-of an SSH server for its connection, host, port, user and kind.
+of an SSH server for its connection, kind, host, port and user, and for those of
+every jump host before it.
 A connection is read and changed as a whole, with its SSH server and its secrets.
 What a change depends on is checked within the transaction that writes it.
 
