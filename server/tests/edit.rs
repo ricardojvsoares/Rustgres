@@ -9,7 +9,7 @@ use rustgres::{
     pg::{
         catalog::{self, TableMeta},
         connect::ConnConfig,
-        edit::{ApplyFail, Change, Sort, digest, edit_sql, not_editable, select_sql},
+        edit::{ApplyFail, Change, EditSql, Sort, digest, edit_sql, not_editable, select_sql},
         event::Tx,
         session::Session,
         tunnel::{Login, SharedTunnel, SshServer},
@@ -34,8 +34,9 @@ fn update(key: &str, version: &str, set: Value) -> Value {
 
 /// The version of a row, as the page gets it.
 async fn version(db: &TestDb, table: &str, id: i32) -> String {
-    let sql =
-        format!("select xmin::text || ' ' || tableoid || ' ' || ctid from {table} where id = {id}");
+    let sql = format!(
+        "select xmin::text || ' ' || tableoid || ' ' || ctid || ' ' || pg_relation_filenode(tableoid) from {table} where id = {id}"
+    );
     db.client().await.query_one(&sql, &[]).await.unwrap().get(0)
 }
 
@@ -128,8 +129,8 @@ async fn sql_is_exact() {
             .await
             .unwrap();
         let meta = meta(&db, "t").await;
-        let seen = format!("123 {} (0,5)", meta.oid);
-        let sql = |change: Value| edit_sql(&meta, &changes(json!([change]))).map(|mut s| s.remove(0));
+        let seen = format!("123 {} (0,5) 9", meta.oid);
+        let sql = |change: Value| edit_sql(&meta, &changes(json!([change]))).map(|mut s| s.statements.remove(0));
         assert_eq!(
             sql(update("7", &seen, json!({ "na\"me": "O'Brien" }))).unwrap(),
             r#"UPDATE "public"."t" SET "na""me" = 'O''Brien' WHERE "id" = '7' AND ctid = '(0,5)' AND xmin = '123'"#
@@ -452,7 +453,7 @@ async fn a_statement_names_the_table_of_a_row_where_there_are_several() {
         let of = versions(&s, &table).await;
         let sql = |table: &TableMeta, version: &str| {
             edit_sql(table, &changes(json!([update("1", version, json!({ "b": "x" }))])))
-                .map(|mut sql| sql.remove(0))
+                .map(|mut script| script.statements.remove(0))
         };
         let xmin = values(&db, "select xmin::text from t where id = 2").await.remove(0);
         let row = |name: &str| format!("(select ctid::text from t where a = '{name}')");
@@ -479,7 +480,7 @@ async fn a_statement_names_the_table_of_a_row_where_there_are_several() {
         table.holders.remove(&oid.parse().unwrap()).unwrap();
         let numbered = sql(&table, &of("last")).unwrap();
         assert!(numbered.contains(&format!("AND tableoid = '{oid}' AND")), "{numbered}");
-        s.apply(&[numbered]).await.unwrap();
+        s.apply(&EditSql { statements: vec![numbered], rewritten: None }).await.unwrap();
         assert_eq!(values(&db, "select a from t where b = 'x'").await, ["last"]);
 
         // A table on its own has one place only, and so has a partition.
@@ -492,27 +493,27 @@ async fn a_statement_names_the_table_of_a_row_where_there_are_several() {
             .unwrap();
         let read = |name: &str, order: &str| {
             format!(
-                r#"SELECT "id", "a", "b", xmin::text || ' ' || tableoid || ' ' || ctid AS xmin FROM "public"."{name}" ORDER BY {order}"#
+                r#"SELECT "id", "a", "b", xmin::text || ' ' || tableoid || ' ' || ctid || ' ' || coalesce(pg_catalog.pg_relation_filenode(tableoid), 0) AS xmin FROM "public"."{name}" ORDER BY {order}"#
             )
         };
         let [single, parts, part] =
             [meta(&db, "single").await, meta(&db, "parts").await, meta(&db, "part").await];
         for table in [&single, &part] {
             assert_eq!(select_sql(table, true, None, None).unwrap(), read(&table.name, r#""id""#));
-            let sql = sql(table, &format!("7 {} (0,1)", table.oid)).unwrap();
+            let sql = sql(table, &format!("7 {} (0,1) 9", table.oid)).unwrap();
             assert!(sql.ends_with(r#"WHERE "id" = '1' AND ctid = '(0,1)' AND xmin = '7'"#), "{sql}");
         }
         assert_eq!(select_sql(&parts, true, None, None).unwrap(), read("parts", r#""id""#));
-        let seen = format!("7 {} (0,1)", part.oid);
+        let seen = format!("7 {} (0,1) 9", part.oid);
         let whole = r#"WHERE "id" = '1' AND tableoid = '"public"."part"'::regclass AND ctid = '(0,1)' AND xmin = '7'"#;
         assert!(sql(&parts, &seen).unwrap().ends_with(whole));
 
         // The rows were read before another table inherited from this one.
-        let seen = format!("7 {} (0,1)", single.oid);
+        let seen = format!("7 {} (0,1) 9", single.oid);
         client.batch_execute("create table later() inherits (single)").await.unwrap();
         let sql = sql(&meta(&db, "single").await, &seen).unwrap();
         assert!(sql.contains(r#"AND tableoid = '"public"."single"'::regclass AND"#), "{sql}");
-        for old in ["7", "7 1", "", "7 x (0,1)"] {
+        for old in ["7", "7 1", "", "7 1 (0,1)", "7 x (0,1) 9", "7 1 (0,1) x"] {
             let edits = changes(json!([update("1", old, json!({ "b": "x" }))]));
             assert!(edit_sql(&single, &edits).unwrap_err().contains("Reload the page"), "{old}");
         }
@@ -628,7 +629,7 @@ async fn a_row_that_was_moved_is_not_taken_for_the_one_in_its_place() {
             .batch_execute("create index back on t(id desc); cluster t using back")
             .await
             .unwrap();
-        let [xmin, _, ctid] = row.split(' ').collect::<Vec<_>>()[..] else { panic!("{row}") };
+        let [xmin, _, ctid, _] = row.split(' ').collect::<Vec<_>>()[..] else { panic!("{row}") };
         let there = format!("select id::text from t where xmin = '{xmin}' and ctid = '{ctid}'");
         assert_eq!(values(&db, &there).await, ["3"]);
         for change in [
@@ -888,6 +889,270 @@ async fn a_change_reaches_the_row_that_was_shown_or_none() {
         assert!(wrong.is_empty(), "{} rows: {:#?}", wrong.len(), wrong.iter().step_by(12).collect::<Vec<_>>());
         // Newer versions read an abbreviation in the time zone of the session first.
         assert_eq!(misread, if db.version == 15 { [1, 41, 41, 0] } else { [1, 0, 0, 0] });
+    })
+    .await;
+}
+
+/// Opens the table `t`, changes `b` of some rows after `meanwhile`, and tells how that ended: the code of
+/// the error and which change is at fault.
+async fn change_after(db: &TestDb, rows: &[&str], meanwhile: &str) -> Option<(String, Value)> {
+    // The settings are read when a connection begins.
+    let (app, id) = connected(db).await;
+    let mut edits = json!({ "connectionId": id, "schema": "public", "table": "t" });
+    let out = app.post("/api/tabs/t/table", edits.clone()).await.ok().lines().ok();
+    let columns = out.0[0]["meta"]["columns"].as_array().unwrap();
+    let place = |name: &str| columns.iter().position(|column| column["name"] == name).unwrap();
+    let key: Vec<usize> = out.0[0]["meta"]["primaryKey"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| place(name.as_str().unwrap()))
+        .collect();
+    let change = |name: &&str| {
+        let of = |row: &&&Value| row[place("a")] == **name;
+        let rows = out.rows();
+        let row = rows.iter().find(of).unwrap();
+        let key: Vec<_> = key.iter().map(|place| &row[*place]).collect();
+        json!({ "type": "update", "key": key, "xmin": row[columns.len()], "set": { "b": "mine" } })
+    };
+    edits["changes"] = rows.iter().map(change).collect();
+    let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+    edits["digest"] = review["digest"].clone();
+    for statement in meanwhile.split("; ").filter(|statement| !statement.is_empty()) {
+        db.client().await.batch_execute(statement).await.unwrap();
+    }
+    let applied = app.post("/api/tabs/t/edits/apply", edits).await;
+    if applied.status == 204 {
+        return None;
+    }
+    let answer = applied.json();
+    Some((answer["error"]["code"].as_str().unwrap().to_owned(), answer["index"].clone()))
+}
+
+/// Both keys look the same, and the rows were written together.
+const LOOK_ALIKE: &str = "create table t(k float8 primary key, a text, b text);
+    insert into t values (0.1, 'gone'), (0.30000000000000004, 'second'), (0.3, 'first')";
+
+async fn round_floats(db: &TestDb) {
+    let sql = format!("alter database \"{}\" set extra_float_digits = 0", db.config.database);
+    db.client().await.batch_execute(&sql).await.unwrap();
+}
+
+/// A row that looks the same can get the place of the one that was read.
+#[tokio::test]
+async fn a_table_that_was_written_anew_refuses_changes() {
+    both(|db| async move {
+        round_floats(&db).await;
+        let client = db.client().await;
+        for meanwhile in [
+            "delete from t where a = 'gone'; vacuum full t",
+            "create index back on t(k desc); cluster t using back",
+            "delete from t where a = 'gone'; alter table t alter b type varchar(9)",
+            "delete from t where a = 'gone'; alter table t set unlogged",
+            "truncate t; insert into t values (0.1, 'gone'), (0.3, 'first')",
+            // The row was there, and is gone. Nothing may be said about another one in its place.
+            "delete from t where a <> 'first'; vacuum full t",
+            "delete from t where a <> 'second'; vacuum full t",
+        ] {
+            for row in ["first", "second"] {
+                client.batch_execute("drop table if exists t").await.unwrap();
+                client.batch_execute(LOOK_ALIKE).await.unwrap();
+                let end = change_after(&db, &[row], meanwhile).await;
+                assert_eq!(end, Some(("row_conflict".into(), json!(0))), "{row}: {meanwhile}");
+                let reached = values(&db, "select a from t where b is not null").await;
+                assert_eq!(reached, [""; 0], "{row}: {meanwhile}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The row may be in another table, and only that one counts.
+#[tokio::test]
+async fn only_the_table_that_holds_the_row_must_not_be_written_anew() {
+    both(|db| async move {
+        let client = db.client().await;
+        for (tables, other) in [
+            (
+                "create table t(id int primary key, a text, b text) partition by range (id);
+                 create table low partition of t for values from (0) to (10);
+                 create table high partition of t for values from (10) to (20)",
+                "low",
+            ),
+            (
+                "create table t(id int primary key, a text, b text); create table high() inherits (t);
+                 create table low() inherits (t)",
+                "low",
+            ),
+        ] {
+            for (rewritten, expected) in
+                [(other, None), ("high", Some(("row_conflict".to_owned(), json!(1))))]
+            {
+                client.batch_execute("drop table if exists t cascade").await.unwrap();
+                client.batch_execute(tables).await.unwrap();
+                let rows = "insert into high values (11, 'x'), (12, 'y'), (13, 'z')";
+                client.batch_execute(rows).await.unwrap();
+                client.batch_execute("insert into low values (1, 'low'), (2, 'low too')").await.unwrap();
+                // The rows keep their places, so each statement finds its row.
+                let changed: &[&str] =
+                    if rewritten == "low" { &["y", "x"] } else { &["low", "y", "x"] };
+                let end = change_after(&db, changed, &format!("vacuum full {rewritten}")).await;
+                assert_eq!(end, expected, "{rewritten}: {tables}");
+                let reached = values(&db, "select a from t where b = 'mine' order by id").await;
+                let expected: &[&str] = if expected.is_none() { &["x", "y"] } else { &[] };
+                assert_eq!(reached, expected, "{rewritten}: {tables}");
+            }
+        }
+
+        // Applying itself empties the table of an earlier change.
+        client.batch_execute("drop table t cascade").await.unwrap();
+        client
+            .batch_execute(
+                "create table t(id int primary key, a text, b text) partition by range (id);
+                 create table low partition of t for values from (0) to (10);
+                 create table high partition of t for values from (10) to (20);
+                 insert into t values (1, 'x'), (11, 'y');
+                 create function empty() returns trigger language plpgsql as
+                 $$ begin truncate low; return new; end $$;
+                 create trigger e before update on high for each row execute function empty()",
+            )
+            .await
+            .unwrap();
+        let end = change_after(&db, &["x", "y"], "").await;
+        assert_eq!(end, Some(("row_conflict".into(), json!(0))));
+        assert_eq!(values(&db, "select a from t where b is null order by id").await, ["x", "y"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_role_that_may_change_one_column_can_apply() {
+    both(|mut db| async move {
+        let admin = db.clone();
+        let role = format!("narrow_{}", common::word());
+        let client = admin.client().await;
+        client
+            .batch_execute(&format!(
+                "create role {role} login password 'test';
+                 create table t(id int primary key, a text, b text); insert into t values (1, 'x');
+                 grant select, update (b) on t to {role}"
+            ))
+            .await
+            .unwrap();
+        db.config.user = role.clone();
+        db.config.password = Some("test".into());
+        let (app, id) = connected(&db).await;
+        let change = update("1", &version(&admin, "t", 1).await, json!({ "b": "mine" }));
+        let mut edits =
+            json!({ "connectionId": id, "schema": "public", "table": "t", "changes": [change] });
+        let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await.ok().json();
+        edits["digest"] = review["digest"].clone();
+        app.post("/api/tabs/t/edits/apply", edits).await.ok();
+        assert_eq!(values(&admin, "select b from t").await, ["mine"]);
+        client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+    })
+    .await;
+}
+
+/// Nothing tells whether such a row is still the same: it has no `xmin`, and its table is elsewhere.
+#[tokio::test]
+async fn rows_in_a_foreign_table_are_not_changed() {
+    both(|db| async move {
+        let client = db.client().await;
+        client
+            .batch_execute(&format!(
+                "create extension postgres_fdw;
+                 create server far foreign data wrapper postgres_fdw
+                     options (host '127.0.0.1', port '5432', dbname '{}');
+                 create user mapping for current_user server far
+                     options (user 'postgres', password '{}');
+                 create table there(id int, a text); insert into there values (2, 'far');
+                 create table t(id int primary key, a text); insert into t values (1, 'near');
+                 create foreign table f() inherits (t) server far options (table_name 'there')",
+                db.config.database,
+                db.password()
+            ))
+            .await
+            .unwrap();
+        let (app, id) = connected(&db).await;
+        let mut edits = json!({ "connectionId": id, "schema": "public", "table": "t" });
+        let out = app.post("/api/tabs/t/table", edits.clone()).await.ok().lines().ok();
+        for row in out.rows() {
+            let change =
+                update(row[0].as_str().unwrap(), row[2].as_str().unwrap(), json!({ "a": "mine" }));
+            edits["changes"] = json!([change]);
+            let review = app.post("/api/tabs/t/edits/preview", edits.clone()).await;
+            if row[1] == "near" {
+                review.ok();
+                continue;
+            }
+            let error = review.json()["error"]["message"].clone();
+            assert!(error.as_str().unwrap().contains("in a foreign table"), "{error}");
+        }
+    })
+    .await;
+}
+
+/// What is shown is not always what a cast to text gives: `t` for a bool, and blanks after a `char(5)`.
+const OTHER_KEYS: [(&str, &str); 18] = [
+    ("int", "1"),
+    ("text", "x  "),
+    ("bool", "true"),
+    ("char(5)", "ab"),
+    ("inet", "1.2.3.4"),
+    ("\"char\"", "c"),
+    ("name", "n"),
+    ("bytea", "\\x01"),
+    ("money", "1.5"),
+    ("varchar", "v"),
+    ("uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+    ("bit(3)", "101"),
+    ("interval", "1 day"),
+    ("float8[]", "{0.30000000000000004}"),
+    ("numrange", "[1,2)"),
+    ("jsonb", "{\"a\": 1}"),
+    ("oid", "7"),
+    ("date", "2026-01-02"),
+];
+
+#[tokio::test]
+async fn a_misread_key_is_told_from_a_change_by_others() {
+    both(|db| async move {
+        round_floats(&db).await;
+        let client = db.client().await;
+        for (kind, value) in OTHER_KEYS {
+            client
+                .batch_execute(&format!(
+                    "drop table if exists t; create table t(o {kind}, k float8, a text, b text, primary key (o, k));
+                     insert into t values ('{value}', 0.30000000000000004, 'second')"
+                ))
+                .await
+                .unwrap();
+            let end = change_after(&db, &["second"], "").await;
+            assert_eq!(end, Some(("key_misread".into(), json!(0))), "{kind}");
+        }
+
+        // The first change is fine, and only the second one is refused.
+        for (meanwhile, code) in [
+            ("", "key_misread"),
+            ("update t set b = 'theirs' where a = 'second'", "row_conflict"),
+            ("delete from t where a = 'second'", "row_conflict"),
+            (
+                "delete from t where a = 'second'; insert into t values (0.30000000000000004, 'second')",
+                "row_conflict",
+            ),
+        ] {
+            client.batch_execute("drop table t").await.unwrap();
+            client.batch_execute(LOOK_ALIKE).await.unwrap();
+            let end = change_after(&db, &["first", "second"], meanwhile).await;
+            assert_eq!(end, Some((code.into(), json!(1))), "{meanwhile}");
+            assert_eq!(values(&db, "select a from t where b = 'mine'").await, [""; 0]);
+        }
+
+        let s = db.session().await;
+        for (query, found) in [("select 1", true), ("select 1 where false", false), ("select 1 / 0", false)] {
+            assert_eq!(s.finds(query).await, found, "{query}");
+        }
     })
     .await;
 }

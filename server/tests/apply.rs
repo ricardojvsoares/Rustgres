@@ -9,7 +9,7 @@ use common::{
 };
 use rustgres::pg::{
     catalog,
-    edit::{ApplyFail, Change, edit_sql},
+    edit::{ApplyFail, Change, EditSql, edit_sql},
     event::{FailKind, PgFail, Tx},
     session::Session,
 };
@@ -130,7 +130,7 @@ const REFUSED_CHECK: &str = "
         for each row execute function refuse()";
 
 /// Statements that write into these rows, in this order.
-async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
+async fn updates(db: &TestDb, ids: &[i32]) -> EditSql {
     let client = catalog::open(&db.config).await.unwrap();
     let meta = catalog::table_meta(&client, "public", "t").await.unwrap();
     edit_sql(&meta, &serde_json::from_value::<Vec<Change>>(changes(db, ids).await).unwrap())
@@ -138,7 +138,7 @@ async fn updates(db: &TestDb, ids: &[i32]) -> Vec<String> {
 }
 
 async fn changes(db: &TestDb, ids: &[i32]) -> Value {
-    let rows = "select xmin::text || ' ' || tableoid || ' ' || ctid from t where id = $1";
+    let rows = "select xmin::text || ' ' || tableoid || ' ' || ctid || ' ' || pg_relation_filenode(tableoid) from t where id = $1";
     let client = db.client().await;
     let mut changes = Vec::new();
     for id in ids {
@@ -157,9 +157,9 @@ async fn written(client: &Client) -> i64 {
 
 type Applying = JoinHandle<Result<(), ApplyFail>>;
 
-fn apply(session: &Arc<Session>, statements: Vec<String>) -> Applying {
+fn apply(session: &Arc<Session>, script: EditSql) -> Applying {
     let session = session.clone();
-    tokio::spawn(async move { session.apply(&statements).await })
+    tokio::spawn(async move { session.apply(&script).await })
 }
 
 /// Makes changes to one row wait until the client commits.
@@ -541,7 +541,7 @@ async fn a_copy_of_the_database_takes_changes_after_another_review() {
         db.client().await.batch_execute(ROWS).await.unwrap();
         let statements = updates(&db, &[1]).await;
         let copy = db.duplicate().await;
-        assert_eq!(updates(&copy, &[1]).await, statements);
+        assert_eq!(updates(&copy, &[1]).await.statements, statements.statements);
         let app = App::new().login().await;
         let id = app.post("/api/connections", form(&db)).await.ok().json()["id"].clone();
         let mut edits =

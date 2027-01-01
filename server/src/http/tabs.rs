@@ -8,7 +8,7 @@ use crate::{
     pg::{
         catalog::{self, TableMeta},
         connect::ConnConfig,
-        edit::{self, ApplyFail, Change, Sort},
+        edit::{self, ApplyFail, Change, EditSql, Sort},
         event::{Cell, ColumnInfo, End, Event, FailKind, PgFail, Styles, Tx},
         export::{Choices, Encoder, Format, Target},
         exports::{Download, Exported, NotBegun, Order, Part, ended},
@@ -239,13 +239,13 @@ pub struct Edits {
 }
 
 impl Edits {
-    async fn statements(&self, app: &AppState) -> Result<(ConnConfig, TableMeta, Vec<String>)> {
+    async fn script(&self, app: &AppState) -> Result<(ConnConfig, TableMeta, EditSql)> {
         let (config, meta, reason) = self.table.meta(app).await?;
         if let Some(reason) = reason {
             return Err(ApiError::invalid(reason));
         }
-        let sql = edit::edit_sql(&meta, &self.changes).map_err(ApiError::invalid)?;
-        Ok((config, meta, sql))
+        let script = edit::edit_sql(&meta, &self.changes).map_err(ApiError::invalid)?;
+        Ok((config, meta, script))
     }
 }
 
@@ -253,9 +253,9 @@ pub async fn preview_edits(
     State(app): State<AppState>,
     Json(edits): Json<Edits>,
 ) -> Result<Json<Value>> {
-    let (config, _, sql) = edits.statements(&app).await?;
-    let digest = digests(&config, &sql).concat();
-    Ok(Json(json!({ "digest": digest, "sql": sql, "place": config.place() })))
+    let (config, _, script) = edits.script(&app).await?;
+    let digest = digests(&config, &script.statements).concat();
+    Ok(Json(json!({ "digest": digest, "sql": script.statements, "place": config.place() })))
 }
 
 /// Of the database, and of the statements.
@@ -269,8 +269,8 @@ pub async fn apply_edits(
     Json(edits): Json<Edits>,
 ) -> Result<Response> {
     let asked = app.sessions.ask();
-    let (config, meta, sql) = edits.statements(&app).await?;
-    let [target, statements] = digests(&config, &sql);
+    let (config, meta, script) = edits.script(&app).await?;
+    let [target, statements] = digests(&config, &script.statements);
     let conflict = |code, message: String| Err(ApiError::new(StatusCode::CONFLICT, code, message));
     // New rows would be written there as well.
     if edits.digest.len() == target.len() + statements.len() && !edits.digest.starts_with(&target) {
@@ -287,7 +287,7 @@ pub async fn apply_edits(
     }
     let session = open(&app, asked, &id, &edits.table.connection_id, &config, true).await?;
     let applied = to_the_end(async move {
-        let result = session.apply(&sql).await;
+        let result = session.apply(&script).await;
         let Err(ApplyFail::Conflict { index }) = result else { return (result, false) };
         let misread = match edit::misread(&meta, &edits.changes[index]) {
             Some(query) => session.finds(&query).await,
