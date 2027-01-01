@@ -103,6 +103,68 @@ test("every value is filled down as it is", async ({ workspace: page, backend })
   expect(await backend.sql("select none, long is null from kinds where id = 4")).toEqual([["x", "t"]]);
 });
 
+test("values that the page holds only in part are filled and duplicated whole", async ({ workspace: page, backend }) => {
+  const asked: unknown[] = [];
+  page.on("request", (request) => void (request.url().endsWith("/cells") && asked.push(request.postDataJSON())));
+  // A page brings values whole until it has 1 MB. The first column uses that up.
+  await open(page, backend, `create table parts(id serial primary key, pad text, a text, b bytea);
+    insert into parts(pad, a, b) values (repeat('x', 1040000), repeat('é\r\n', 30000) || 'end', decode(repeat('00ff', 30000) || '07', 'hex')), (null, null, null), (null, null, null)`, "parts");
+  await select(page, [0, 2], [1, 3]);
+  await page.keyboard.press("Control+d");
+  await expect(said(page)).toHaveText("2 cells filled.");
+  expect(asked).toEqual([{ cells: [{ row: 0, columns: [2, 3] }] }]);
+  await select(page, [0, 2]);
+  await command(page, "Duplicate rows");
+  await expect(said(page)).toHaveText("1 row duplicated.");
+  await apply(page);
+  const same = "count(*), count(distinct a), min(length(a)), max(right(a, 3)), count(distinct b), min(length(b)), max(length(pad))";
+  expect(await backend.sql(`select ${same} from parts where a is not null`)).toEqual([["3", "1", "90003", "end", "1", "60001", "1040000"]]);
+});
+
+test("an input method keeps its keys, and on a Mac Cmd+Enter writes to all cells", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await select(page, [0, 1], [2, 1]);
+  await page.keyboard.press("F2");
+  await page.keyboard.press("Control+a");
+  const method = await page.context().newCDPSession(page);
+  await method.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+  // These choose among what the input method offers.
+  for (const key of ["Enter", "Tab", "Escape"]) {
+    for (const ctrlKey of [false, true]) {
+      const isTaken = await one(page).evaluate((area, init) => !area.dispatchEvent(new KeyboardEvent("keydown", { ...init, isComposing: true, bubbles: true, cancelable: true })), { key, ctrlKey });
+      expect(isTaken).toBe(false);
+      await expect(one(page)).toBeFocused();
+    }
+  }
+  await expect(review(page)).toHaveCount(0);
+  await method.send("Input.insertText", { text: "日" });
+  await page.keyboard.press("Meta+Enter");
+  await expect(said(page)).toHaveText("3 cells changed.");
+  await expect(cell(page, "日")).toHaveCount(3);
+});
+
+test("marking text with the mouse leaves the editor for all cells as it is", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await select(page, [0, 1], [2, 1]);
+  await command(page, "Set all selected cells");
+  const from = (await all(page).boundingBox())!;
+  const below = (await at(page, 4, 2).boundingBox())!;
+  // Nothing is marked any more. What is marked would be dragged away as a whole.
+  await page.mouse.click(from.x + 30, from.y + from.height / 2);
+  await expect.poll(() => all(page).evaluate((area: HTMLTextAreaElement) => area.selectionEnd - area.selectionStart)).toBe(0);
+  await page.mouse.down();
+  await page.mouse.move(below.x + 10, below.y + 10, { steps: 8 });
+  await page.mouse.up();
+  await expect(all(page)).toBeFocused();
+  await expect(page.getByText("3 cells", { exact: true })).toBeVisible();
+  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveCount(3);
+  await all(page).fill("typed");
+  await page.keyboard.press("Enter");
+  await expect(said(page)).toHaveText("3 cells changed.");
+  await apply(page);
+  expect(await people(backend)).toEqual([["typed", "mail 1"], ["typed", "mail 2"], ["typed", "mail 3"], ["name 4", "mail 4"], ["name 5", "mail 5"]]);
+});
+
 test("Ctrl+Enter writes what is typed to all selected cells, and Enter to one", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await select(page, [0, 1], [2, 2]);
@@ -188,11 +250,49 @@ test("a value that is too much for all cells stays in the editor", async ({ work
   await one(page).fill(long);
   await page.keyboard.press("Control+Enter");
   await expect(alert(page)).toContainText("Change up to 4 million characters at a time. These are 4,000,005. For more, use SQL.");
-  await expect(one(page)).toHaveValue(long);
-  await expect(one(page)).toBeFocused();
+  // It was meant for all cells, and still is.
+  await expect(all(page)).toHaveValue(long);
+  await expect(all(page)).toBeFocused();
   await expect(review(page)).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(review(page)).toHaveCount(0);
+});
+
+test("a refused value is still for all cells, and keeps its line endings", async ({ workspace: page, backend }) => {
+  await open(page, backend, "create table notes(id int primary key, note text); insert into notes select g, E'one\\r\\ntwo' from generate_series(1, 5) g", "notes");
+  await select(page, [0, 1], [4, 1]);
+  await at(page, 0, 1).click({ button: "right" });
+  await menuItem(page, "Set all selected cells…").click();
+  await all(page).fill(`${"x".repeat(800_001)}\nlast`);
+  await page.keyboard.press("Enter");
+  await expect(alert(page)).toContainText("Change up to 4 million characters at a time.");
+  await expect(all(page)).toBeFocused();
+  await all(page).fill("first\nlast");
+  // Leaving the editor writes what was typed, as from the first one.
+  await at(page, 2, 0).click();
+  await expect(said(page)).toHaveText("5 cells changed.");
+  // The old refusal would look as if it were about this.
+  await expect(alert(page)).toHaveCount(0);
+  await apply(page);
+  expect(await backend.sql("select distinct note from notes")).toEqual([["first\r\nlast"]]);
+});
+
+test("the editor for all cells says how many they are", async ({ workspace: page, backend }) => {
+  await open(page, backend);
+  await select(page, [0, 1], [2, 2]);
+  await page.keyboard.press("F2");
+  await expect(one(page)).toHaveAccessibleDescription(/^Enter keeps the value/);
+  await page.keyboard.press("Escape");
+  await command(page, "Set all selected cells");
+  await expect(all(page)).toHaveAccessibleDescription(/^Enter sets all 6 selected cells/);
+  await expect(page.getByText("6 cells", { exact: true })).toBeVisible();
+  // It lies beside the text, and not over it.
+  await all(page).fill("a value that is longer than its column is wide");
+  const [count, text] = [await page.getByText("6 cells", { exact: true }).boundingBox(), await all(page).evaluate((area) => {
+    const { right } = area.getBoundingClientRect();
+    return right - parseFloat(getComputedStyle(area).paddingRight);
+  })];
+  expect(count!.x).toBeGreaterThanOrEqual(text);
 });
 
 test("the commands act on the selection", async ({ workspace: page, backend }) => {
