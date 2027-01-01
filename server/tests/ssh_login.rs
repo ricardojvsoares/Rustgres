@@ -162,7 +162,7 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
         for login in [right_password(), key()] {
             let odd = Odd { methods: vec![Password, PublicKey], ..Odd::default() }.start().await;
             let server = SshServer { approved: approved.clone(), ..odd.server(login) };
-            let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
+            let TunnelFail::UnknownKey { key, message, .. } = fail(&server).await else {
                 panic!("not an unknown key");
             };
             assert_eq!(key.key_data(), made_key(9).public_key().key_data());
@@ -185,7 +185,7 @@ async fn a_key_of_another_kind_is_a_changed_key() {
     let odd = odd.start().await;
     let approved = Some(public_key("host-a-ed25519.pub"));
     let server = SshServer { approved, ..odd.server(right_password()) };
-    let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
+    let TunnelFail::UnknownKey { key, message, .. } = fail(&server).await else {
         panic!("not an unknown key");
     };
     assert_eq!(key.key_data(), public_key("ecdsa256-openssh.plain.pub").key_data());

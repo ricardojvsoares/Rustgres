@@ -8,7 +8,7 @@ use rustgres::{
     pg::tunnel::host_key,
     store::{
         EditorTab, HistoryFilter, HistoryStatus, NewHistory, NewSavedQuery, SaveTab,
-        SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Store, StoreError,
+        SavedConnection, SavedSsh, Secrets, SshLogin, SshSecrets, SslMode, Store, StoreError,
     },
 };
 use std::path::Path;
@@ -46,6 +46,7 @@ fn tunnelled(id: &str, login: SshLogin) -> SavedConnection {
         has_password: false,
         has_private_key: false,
         has_passphrase: false,
+        through: None,
     };
     SavedConnection { ssh: Some(ssh), ..connection(id) }
 }
@@ -56,11 +57,12 @@ fn just(password: &str) -> Secrets {
 }
 
 fn key(private_key: &str, passphrase: Option<&str>) -> Secrets {
-    Secrets {
+    let ssh = SshSecrets {
+        password: None,
         private_key: Some(private_key.into()),
         passphrase: passphrase.map(Into::into),
-        ..Secrets::default()
-    }
+    };
+    Secrets { password: None, ssh: vec![ssh] }
 }
 
 fn tab(id: &str, sql: &str, revision: i64) -> EditorTab {
@@ -103,7 +105,9 @@ fn password(store: &Store, id: &str) -> Result<Option<String>, StoreError> {
 /// The secrets of the SSH server that would be used now: password, private key and passphrase.
 fn ssh_secrets(store: &Store, id: &str) -> Result<[Option<String>; 3], StoreError> {
     let stored = store.connection(id)?.expect("it is not saved");
-    let secrets = [stored.ssh_password()?, stored.private_key()?, stored.passphrase()?];
+    let Some(server) = &stored.settings.ssh else { return Ok([None, None, None]) };
+    let secrets =
+        [stored.ssh_password(server)?, stored.private_key(server)?, stored.passphrase(server)?];
     Ok(secrets.map(|secret| secret.map(|secret| secret.expose().clone())))
 }
 
@@ -243,6 +247,7 @@ fn an_ssh_server_round_trips_and_its_secrets_are_not_on_disk_in_clear() {
                 "kind": "ED25519",
                 "fingerprint": "SHA256:gpKMtHtloNvXkoRe/gRs8MpoPIkVz98u4Pv4R6awwx8",
             },
+            "through": null,
         })
     );
 
@@ -268,8 +273,10 @@ fn secrets_of_the_ssh_server_are_kept_replaced_and_removed() {
         store.save_connection(&tunnelled("a", login), secrets).unwrap();
         ssh_secrets(&store, "a").unwrap()
     };
-    let only =
-        |passphrase: &str| Secrets { passphrase: Some(passphrase.into()), ..Secrets::default() };
+    let only = |passphrase: &str| {
+        let ssh = SshSecrets { passphrase: Some(passphrase.into()), ..SshSecrets::default() };
+        Secrets { ssh: vec![ssh], ..Secrets::default() }
+    };
     assert_eq!(save(SshLogin::Key, &key("k", Some("p"))), some(["", "k", "p"]));
     assert_eq!(save(SshLogin::Key, &nothing), some(["", "k", "p"]));
     assert_eq!(save(SshLogin::Key, &only("q")), some(["", "k", "q"]));
@@ -279,7 +286,8 @@ fn secrets_of_the_ssh_server_are_kept_replaced_and_removed() {
     assert_eq!(save(SshLogin::Key, &key("l", None)), some(["", "l", ""]));
 
     // Only what the chosen way to log in needs is saved, whatever comes with it.
-    let all = Secrets { ssh_password: Some("w".into()), ..key("k", Some("p")) };
+    let mut all = key("k", Some("p"));
+    all.ssh[0].password = Some("w".into());
     assert_eq!(save(SshLogin::Password, &all), some(["w", "", ""]));
     assert_eq!(has(&store.list_connections().unwrap()[0]), [true, false, false]);
     assert_eq!(save(SshLogin::Password, &nothing), some(["w", "", ""]));
@@ -330,6 +338,158 @@ fn a_secret_of_an_ssh_server_is_bound_to_its_place() {
         let store = Store::open(dir.path(), KEY).unwrap();
         assert!(matches!(ssh_secrets(&store, "a"), Err(StoreError::WrongKey)), "{change}");
         assert_eq!(password(&store, "a").unwrap().as_deref(), Some("db"));
+    }
+}
+
+/// The way along these hosts, the first one that is called first.
+fn along(hosts: &[&str]) -> SavedConnection {
+    let server = |host: &&str| {
+        let ssh = tunnelled("a", SshLogin::Key).ssh.unwrap();
+        SavedSsh { host: (*host).into(), ..ssh }
+    };
+    let join = |before, server| SavedSsh { through: Some(Box::new(before)), ..server };
+    SavedConnection { ssh: hosts.iter().map(server).reduce(join), ..connection("a") }
+}
+
+/// A private key for each server on this way, which says whose it is.
+fn keys(hosts: &[&str]) -> Secrets {
+    let one = |host: &&str| key(&format!("key-of-{host}"), Some(host)).ssh.remove(0);
+    Secrets { password: Some("db".into()), ssh: hosts.iter().rev().map(one).collect() }
+}
+
+/// The private keys that would be used now, in the order in which the servers are called.
+fn used(store: &Store) -> Result<Vec<Option<String>>, StoreError> {
+    let stored = store.connection("a")?.expect("it is not saved");
+    let servers = stored.settings.ssh.iter().flat_map(SavedSsh::back);
+    let keys = servers.map(|server| {
+        let (key, passphrase) = (stored.private_key(server)?, stored.passphrase(server)?);
+        assert_eq!(key.is_some(), passphrase.is_some());
+        Ok(key.map(|key| key.expose().clone()))
+    });
+    let mut keys = keys.collect::<Result<Vec<_>, StoreError>>()?;
+    keys.reverse();
+    Ok(keys)
+}
+
+#[test]
+fn jump_hosts_round_trip_in_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let way = ["first", "second", "last"];
+    let mut saved = along(&way);
+    saved.ssh.as_mut().unwrap().through.as_mut().unwrap().user = "eva".into();
+    store.save_connection(&saved, &keys(&way)).unwrap();
+    let all = way.map(|host| Some(format!("key-of-{host}")));
+    assert_eq!(used(&store).unwrap(), all);
+
+    let list = store.list_connections().unwrap();
+    let servers: Vec<_> = list[0].ssh.as_ref().unwrap().back().collect();
+    let shown =
+        servers.iter().map(|ssh| (ssh.host.as_str(), ssh.user.as_str())).collect::<Vec<_>>();
+    assert_eq!(shown, [("last", "ana"), ("second", "eva"), ("first", "ana")]);
+    assert!(servers.iter().all(|ssh| ssh.has_private_key && ssh.has_passphrase));
+    assert!(servers.iter().all(|ssh| ssh.approved.is_some()));
+    let json = serde_json::to_value(&list).unwrap();
+    assert_eq!(json[0]["ssh"]["through"]["through"]["host"], "first");
+    assert!(contains(dir.path(), "second"), "the scan must see stored data");
+    assert!(!contains(dir.path(), "key-of-"));
+
+    // Nothing stays of those that are no longer on the way.
+    store.save_connection(&along(&way[..1]), &Secrets::default()).unwrap();
+    assert_eq!(count(store, dir.path(), "ssh_servers"), 1);
+    let store = Store::open(dir.path(), KEY).unwrap();
+    store.save_connection(&along(&way), &keys(&way)).unwrap();
+    store.delete_connection("a").unwrap();
+    assert_eq!(count(store, dir.path(), "ssh_servers"), 0);
+}
+
+/// The same address can be another machine when it is reached through another server.
+#[test]
+fn a_secret_stays_only_while_the_whole_way_to_its_server_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let way = ["a", "b", "c"];
+    // The new way, and how many of its servers keep what was entered for them.
+    let ways: [(&[&str], usize); 13] = [
+        (&["a", "b", "c"], 3),
+        (&["a", "b", "x"], 2),
+        (&["a", "b"], 2),
+        (&["a", "x", "c"], 1),
+        (&["a", "c", "b"], 1),
+        (&["a", "c"], 1),
+        (&["a"], 1),
+        (&["x", "b", "c"], 0),
+        (&["b", "a", "c"], 0),
+        (&["c", "b", "a"], 0),
+        (&["b", "c"], 0),
+        (&["b"], 0),
+        (&["c"], 0),
+    ];
+    for (new, kept) in ways {
+        store.save_connection(&along(&way), &keys(&way)).unwrap();
+        store.save_connection(&along(new), &Secrets::default()).unwrap();
+        let expected: Vec<_> =
+            (0..new.len()).map(|n| (n < kept).then(|| format!("key-of-{}", way[n]))).collect();
+        assert_eq!(used(&store).unwrap(), expected, "{new:?}");
+        assert_eq!(password(&store, "a").unwrap().as_deref(), Some("db"));
+    }
+    let changes: [fn(&mut SavedSsh); 3] =
+        [|ssh| ssh.host = "x".into(), |ssh| ssh.port = 23, |ssh| ssh.user = "eva".into()];
+    for change in changes {
+        for changed in 0..way.len() {
+            store.save_connection(&along(&way), &keys(&way)).unwrap();
+            let mut new = along(&way);
+            let mut server = new.ssh.as_mut().unwrap();
+            for _ in changed + 1..way.len() {
+                server = server.through.as_mut().unwrap();
+            }
+            change(server);
+            store.save_connection(&new, &Secrets::default()).unwrap();
+            let kept = used(&store).unwrap().iter().map(Option::is_some).collect::<Vec<_>>();
+            let expected: Vec<_> = (0..way.len()).map(|n| n < changed).collect();
+            assert_eq!(kept, expected, "server {changed}");
+        }
+    }
+}
+
+/// As when somebody can write to the file, but does not know the encryption key.
+#[test]
+fn a_secret_of_a_jump_host_is_bound_to_its_place_on_the_way() {
+    let take = |from: u8, to: u8| {
+        format!(
+            "UPDATE ssh_servers SET private_key =
+             (SELECT private_key FROM ssh_servers WHERE position = {from}) WHERE position = {to}"
+        )
+    };
+    let mut changes = vec![
+        // The order of the first two.
+        "UPDATE ssh_servers SET position = 5 WHERE position = 1;
+         UPDATE ssh_servers SET position = 1 WHERE position = 2;
+         UPDATE ssh_servers SET position = 2 WHERE position = 5"
+            .into(),
+        // One less.
+        "DELETE FROM ssh_servers WHERE position = 2".into(),
+        "UPDATE ssh_servers SET host = 'x' WHERE position = 2".into(),
+        "UPDATE ssh_servers SET port = 23 WHERE position = 2".into(),
+        "UPDATE ssh_servers SET user = 'eva' WHERE position = 2".into(),
+    ];
+    for from in 0..3 {
+        changes.extend((0..3).filter(|to| *to != from).map(|to| take(from, to)));
+    }
+    // All at the same address, as seen from the one before, so that only the place tells them apart.
+    for (way, changes) in [(["a", "b", "c"], &changes[..]), (["localhost"; 3], &changes[1..])] {
+        for change in changes {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path(), KEY).unwrap();
+            store.save_connection(&along(&way), &keys(&way)).unwrap();
+            assert_eq!(used(&store).unwrap().len(), 3);
+            drop(store);
+            let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
+            db.execute_batch(change).unwrap();
+            drop(db);
+            let store = Store::open(dir.path(), KEY).unwrap();
+            assert!(matches!(used(&store), Err(StoreError::WrongKey)), "{change}");
+        }
     }
 }
 

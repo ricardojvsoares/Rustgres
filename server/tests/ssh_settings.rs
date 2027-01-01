@@ -7,7 +7,11 @@ use common::{
     app::{App, Response},
     ssh::{made_file, made_public},
 };
-use rustgres::{pg::tunnel::key::read, secret::Secret, store::Store};
+use rustgres::{
+    pg::tunnel::key::read,
+    secret::Secret,
+    store::{SavedSsh, Store},
+};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -40,17 +44,25 @@ impl Saved {
         self.app.get("/api/connections").await.ok().json()
     }
 
-    /// The saved secrets of the only connection: the database's password, then the SSH password,
-    /// the private key and its passphrase. Only one can use the file, so the app starts anew.
-    async fn secrets(&mut self) -> [Option<String>; 4] {
+    /// The saved secrets of the only connection: the database's password, then for each SSH server
+    /// its password, the private key and its passphrase. Only one can use the file, so the app
+    /// starts anew.
+    async fn secrets(&mut self) -> Vec<Option<String>> {
         let nowhere = tempfile::tempdir().unwrap();
         self.app = open(nowhere.path()).await;
         let store = Store::open(self.dir.path(), None).unwrap();
         let id = store.list_connections().unwrap()[0].id.clone();
         let stored = store.connection(&id).unwrap().unwrap();
-        let secrets =
-            [stored.password(), stored.ssh_password(), stored.private_key(), stored.passphrase()];
-        let secrets = secrets.map(|secret| secret.unwrap().map(|secret| secret.expose().clone()));
+        let mut secrets = vec![stored.password()];
+        for server in stored.settings.ssh.iter().flat_map(SavedSsh::back) {
+            secrets.extend([
+                stored.ssh_password(server),
+                stored.private_key(server),
+                stored.passphrase(server),
+            ]);
+        }
+        let clear = |secret: Option<Secret>| secret.map(|secret| secret.expose().clone());
+        let secrets = secrets.into_iter().map(|secret| clear(secret.unwrap())).collect();
         drop(store);
         self.app = open(self.dir.path()).await;
         secrets
@@ -99,8 +111,8 @@ fn unchanged(mut form: Value) -> Value {
     form
 }
 
-fn some(texts: [&str; 4]) -> [Option<String>; 4] {
-    texts.map(|text| (!text.is_empty()).then(|| text.into()))
+fn some<const N: usize>(texts: [&str; N]) -> Vec<Option<String>> {
+    texts.map(|text| (!text.is_empty()).then(|| text.into())).into()
 }
 
 /// The message of a refused request. Nothing in the answer may be a secret.
@@ -108,7 +120,7 @@ fn some(texts: [&str; 4]) -> [Option<String>; 4] {
 fn refused(answer: &Response) -> String {
     let text = String::from_utf8_lossy(&answer.body);
     // The page tests the connection when it gets the second one.
-    let code = if text.contains(TEST_FIRST) { "test_first" } else { "invalid" };
+    let code = if text.contains("Test the connection first") { "test_first" } else { "invalid" };
     assert_eq!((answer.status.as_u16(), &answer.json()["error"]["code"]), (400, &json!(code)));
     for secret in ["db-secret", "ssh-secret", "open-it", "PRIVATE KEY"] {
         assert!(!text.contains(secret), "the answer has a secret");
@@ -122,7 +134,7 @@ async fn an_ssh_server_is_saved_and_its_secrets_do_not_come_back() {
     let answer = saved.create(&form()).await;
     let expected = json!({
         "host": "bastion", "port": 22, "user": "ana", "login": "key", "hasPassword": false,
-        "hasPrivateKey": true, "hasPassphrase": true,
+        "hasPrivateKey": true, "hasPassphrase": true, "through": null,
         "approved": answer["ssh"]["approved"],
     });
     assert_eq!(answer["ssh"], expected);
@@ -199,7 +211,7 @@ async fn a_tunnel_is_removed_and_added_only_with_the_password() {
     assert_eq!(saved.list().await[0]["ssh"]["host"], "bastion");
     direct["password"] = json!("again");
     assert_eq!(saved.update(&id, &direct).await.ok().json()["ssh"], json!(null));
-    assert_eq!(saved.secrets().await, some(["again", "", "", ""]));
+    assert_eq!(saved.secrets().await, some(["again"]));
 
     let mut back = form();
     back["password"] = json!(null);
@@ -401,8 +413,8 @@ async fn two_changes_at_once_do_not_mix_a_key_and_a_passphrase() {
         passphrase["ssh"]["passphrase"] = json!("open-it");
         let (first, _) = tokio::join!(saved.update(&id, &key), saved.update(&id, &passphrase));
         first.ok();
-        let [_, _, key, passphrase] = saved.secrets().await;
-        let (key, passphrase) = (Secret::from(key.unwrap()), passphrase.map(Secret::from));
+        let mut secrets = saved.secrets().await.into_iter().skip(2).map(|it| it.map(Secret::from));
+        let (key, passphrase) = (secrets.next().unwrap().unwrap(), secrets.next().unwrap());
         assert!(read(&key, passphrase.as_ref()).is_ok(), "they do not belong together");
     }
 }
@@ -415,4 +427,227 @@ async fn an_address_and_the_fixed_connection_have_no_ssh_server() {
     let parsed = app.post("/api/connections/parse-url", json!({ "url": url })).await.ok().json();
     // Without the field, the form keeps what it has.
     assert!(parsed.get("ssh").is_none(), "{parsed}");
+}
+
+/// The same behind two jump hosts, each with its own user, way to log in and secrets.
+fn far() -> Value {
+    let mut form = form();
+    let first = json!({
+        "host": "outside", "port": 22, "user": "one", "login": "password",
+        "password": "first-secret", "approvedKey": made_public(7),
+    });
+    let second = json!({
+        "host": "inside", "port": 2222, "user": "two", "login": "key",
+        "privateKey": made_file(2, Some("second-secret")), "passphrase": "second-secret",
+        "approvedKey": made_public(8), "through": first,
+    });
+    form["ssh"]["through"] = second;
+    form
+}
+
+/// Its way without any secret or key, which keeps the saved ones.
+fn far_unchanged() -> Value {
+    let mut form = unchanged(far());
+    let mut server = &mut form["ssh"]["through"];
+    while server.is_object() {
+        for field in ["password", "privateKey", "passphrase", "approvedKey"] {
+            server[field] = json!(null);
+        }
+        server = &mut server["through"];
+    }
+    form
+}
+
+const FIRST: &str = "/ssh/through/through";
+const SECOND: &str = "/ssh/through";
+const LAST: &str = "/ssh";
+
+fn set(form: &mut Value, server: &str, field: &str, value: Value) {
+    form.pointer_mut(server).unwrap()[field] = value;
+}
+
+#[tokio::test]
+async fn jump_hosts_are_saved_with_their_own_secrets() {
+    let mut saved = Saved::new().await;
+    let answer = saved.create(&far()).await;
+    for secret in ["db-secret", "open-it", "first-secret", "second-secret", "PRIVATE KEY"] {
+        assert!(!answer.to_string().contains(secret), "the answer has a secret");
+    }
+    let shown = |server: &str| {
+        let server = answer.pointer(server).unwrap();
+        ["host", "user", "login", "hasPassword", "hasPrivateKey", "hasPassphrase"]
+            .map(|field| server[field].to_string())
+            .join(" ")
+    };
+    assert_eq!(shown(FIRST), r#""outside" "one" "password" true false false"#);
+    assert_eq!(shown(SECOND), r#""inside" "two" "key" false true true"#);
+    assert_eq!(shown(LAST), r#""bastion" "ana" "key" false true true"#);
+    assert_eq!(answer.pointer(FIRST).unwrap()["through"], json!(null));
+    let keys =
+        [LAST, SECOND, FIRST].map(|server| answer.pointer(server).unwrap()["approved"].clone());
+    assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys.iter().all(Value::is_object));
+
+    let (last, second) = (made_file(1, Some("open-it")), made_file(2, Some("second-secret")));
+    let all = some([
+        "db-secret",
+        "",
+        &last,
+        "open-it",
+        "",
+        &second,
+        "second-secret",
+        "first-secret",
+        "",
+        "",
+    ]);
+    assert!(saved.secrets().await == all, "other secrets were saved");
+    // It comes back without them, and they stay.
+    saved.update(&answer["id"], &far_unchanged()).await.ok();
+    assert!(saved.secrets().await == all, "the secrets have changed");
+    let list = saved.list().await;
+    assert_eq!(list[0], answer);
+}
+
+#[tokio::test]
+async fn what_is_wrong_with_a_jump_host_names_it() {
+    let saved = Saved::new().await;
+    let cases = [
+        (FIRST, "host", json!(" "), "Enter the host of jump host 1."),
+        (SECOND, "user", json!(""), "Enter the user of jump host 2."),
+        (FIRST, "port", json!(0), "Enter a port of jump host 1 from 1 to 65535."),
+        (LAST, "host", json!(""), "Enter the host of the SSH server."),
+        (FIRST, "password", json!(null), "Enter the password of jump host 1."),
+        (SECOND, "privateKey", json!(""), "Enter the private key of jump host 2."),
+        (LAST, "privateKey", json!(null), "Enter the private key."),
+        (SECOND, "passphrase", json!(null), "Jump host 2: The private key needs its passphrase."),
+        (LAST, "passphrase", json!("wrong"), WRONG_PASSPHRASE),
+        (
+            FIRST,
+            "approvedKey",
+            json!(null),
+            "Test the connection first, and confirm the key of jump host 1.",
+        ),
+        (LAST, "approvedKey", json!(null), TEST_FIRST),
+    ];
+    for (server, field, value, message) in cases {
+        let mut form = far();
+        set(&mut form, server, field, value);
+        assert_eq!(refused(&saved.app.post("/api/connections", form).await), message);
+    }
+    let mut form = far();
+    let one_more = form.pointer(FIRST).unwrap().clone();
+    set(&mut form, FIRST, "through", one_more);
+    let answer = saved.app.post("/api/connections", form).await;
+    assert_eq!(refused(&answer), "There can be two jump hosts at most.");
+    assert_eq!(saved.list().await, json!([]));
+}
+
+/// What has to be entered again, and what is then missing.
+async fn asked(saved: &Saved, id: &Value, form: &Value) -> Value {
+    let answer = saved.update(id, form).await;
+    refused(&answer);
+    answer.json()["enterAgain"].clone()
+}
+
+#[tokio::test]
+async fn a_changed_way_asks_for_every_secret_behind_the_change() {
+    let mut saved = Saved::new().await;
+    let id = saved.create(&far()).await["id"].clone();
+    let before = saved.secrets().await;
+    for field in [("host", json!("other")), ("port", json!(23)), ("user", json!("eva"))] {
+        for (server, expected) in [
+            (FIRST, json!(["password", "jump1", "jump2", "ssh"])),
+            (SECOND, json!(["password", "jump2", "ssh"])),
+            (LAST, json!(["password", "ssh"])),
+        ] {
+            let mut form = far_unchanged();
+            set(&mut form, server, field.0, field.1.clone());
+            assert_eq!(asked(&saved, &id, &form).await, expected, "{server} {field:?}");
+        }
+    }
+    // The two jump hosts change places.
+    let mut form = far_unchanged();
+    let [mut first, mut second] =
+        [FIRST, SECOND].map(|server| form.pointer(server).unwrap().clone());
+    second["through"] = json!(null);
+    first["through"] = second;
+    form["ssh"]["through"] = first;
+    // The first one logs in with a key now, but the one that was there before had none.
+    assert_eq!(asked(&saved, &id, &form).await, json!(["password", "ssh"]));
+    // One less.
+    let mut form = far_unchanged();
+    let first = form.pointer(FIRST).unwrap().clone();
+    form["ssh"]["through"] = first;
+    assert_eq!(asked(&saved, &id, &form).await, json!(["password", "ssh"]));
+    // None.
+    let mut form = far_unchanged();
+    form["ssh"]["through"] = json!(null);
+    assert_eq!(asked(&saved, &id, &form).await, json!(["password", "ssh"]));
+    assert!(saved.secrets().await == before, "a refused change has changed something");
+
+    // The first one becomes the SSH server. What was entered for it still goes to it.
+    let mut form = far_unchanged();
+    form["password"] = json!("db-secret");
+    form["ssh"] = form.pointer(FIRST).unwrap().clone();
+    let answer = saved.update(&id, &form).await.ok().json();
+    assert_eq!(answer["ssh"]["host"], "outside");
+    assert!(answer["ssh"]["approved"].is_object());
+    assert!(saved.secrets().await == some(["db-secret", "first-secret", "", ""]));
+}
+
+/// The secrets are there, but nobody has confirmed who answers at the end of the new way.
+#[tokio::test]
+async fn a_confirmed_key_counts_only_on_the_same_way() {
+    let saved = Saved::new().await;
+    let id = saved.create(&far()).await["id"].clone();
+    let forget = |form: &mut Value, server: &str| set(form, server, "approvedKey", json!(null));
+    for (changed, unknown) in
+        [(FIRST, "jump host 1"), (SECOND, "jump host 2"), (LAST, "the SSH server")]
+    {
+        for (field, value) in [("host", json!("other")), ("port", json!(23))] {
+            let mut form = far();
+            [FIRST, SECOND, LAST].iter().for_each(|server| forget(&mut form, server));
+            set(&mut form, changed, field, value);
+            let message = format!("Test the connection first, and confirm the key of {unknown}.");
+            assert_eq!(refused(&saved.update(&id, &form).await), message);
+        }
+        // It says who the servers are, not who logs in.
+        let mut form = far();
+        [FIRST, SECOND, LAST].iter().for_each(|server| forget(&mut form, server));
+        set(&mut form, changed, "user", json!("eva"));
+        saved.update(&id, &form).await.ok();
+        saved.update(&id, &far()).await.ok();
+    }
+    // Behind a changed one, the others have to be confirmed as well.
+    let mut form = far();
+    forget(&mut form, LAST);
+    set(&mut form, FIRST, "host", json!("other"));
+    assert_eq!(refused(&saved.update(&id, &form).await), TEST_FIRST);
+}
+
+/// Each key is opened with its own passphrase, whichever of them is new.
+#[tokio::test]
+async fn the_key_of_each_server_is_replaced_by_itself() {
+    let mut saved = Saved::new().await;
+    let id = saved.create(&far()).await["id"].clone();
+    let mut form = far_unchanged();
+    set(&mut form, SECOND, "privateKey", json!(made_file(3, Some("third"))));
+    let answer = saved.update(&id, &form).await;
+    assert_eq!(refused(&answer), "Jump host 2: The private key needs its passphrase.");
+    set(&mut form, SECOND, "passphrase", json!("third"));
+    saved.update(&id, &form).await.ok();
+    let (last, second) = (made_file(1, Some("open-it")), made_file(3, Some("third")));
+    let all =
+        some(["db-secret", "", &last, "open-it", "", &second, "third", "first-secret", "", ""]);
+    assert!(saved.secrets().await == all, "other secrets were saved");
+
+    // The SSH server's own, which is the first by position.
+    let mut form = far_unchanged();
+    set(&mut form, LAST, "privateKey", json!(made_file(4, Some("fourth"))));
+    set(&mut form, LAST, "passphrase", json!("fourth"));
+    saved.update(&id, &form).await.ok();
+    let last = made_file(4, Some("fourth"));
+    let all =
+        some(["db-secret", "", &last, "fourth", "", &second, "third", "first-secret", "", ""]);
+    assert!(saved.secrets().await == all, "other secrets were saved");
 }

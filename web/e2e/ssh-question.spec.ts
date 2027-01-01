@@ -246,6 +246,21 @@ test("Test and Save say that the fields of the SSH server are missing", async ({
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
+test("what is missing is shown once the fields have arrived", async ({ page, backend }) => {
+  await login(page);
+  await fillDatabase(page, backend);
+  const { open, opened } = gate();
+  await page.route("**/assets/*", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await tunnel(page).check();
+  await button(page, "Test").click();
+  await expect(page.getByRole("alert")).toContainText("are not loaded yet");
+  open();
+  await expect(sshHost(page)).toHaveAccessibleDescription(/^Enter the host of the SSH server\./);
+});
+
 test("a saved connection can be renamed although the fields are missing", async ({ page, backend }) => {
   const [key, hostA] = await made(backend, KEY, HOST_A);
   await connectThrough(backend, { privateKey: key, approvedKey: hostA });

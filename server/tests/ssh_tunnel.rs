@@ -5,16 +5,17 @@ mod common;
 
 use common::{
     TestDb,
-    app::{Hold, running, until},
+    app::{App, Hold, form, running, until},
     both, both_with_tls, collect,
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
     ssh::{
         Line, Network, Odd, Reaction, Running, file, key, password, public_key, right_password,
-        ssh, through,
+        ssh, through, way,
     },
     word,
 };
+use http_body_util::BodyExt;
 use russh::MethodKind;
 use rustgres::{
     pg::{
@@ -26,12 +27,13 @@ use rustgres::{
         import::ImportFail,
         registry::{Limits, Registry},
         session::{Options, Parts, Session},
-        tunnel::{SharedTunnel, SshServer, Tunnel},
+        tunnel::{SharedTunnel, SshServer, Tunnel, host_key},
     },
     store::SslMode::*,
 };
 use serde_json::json;
 use std::{
+    iter,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -69,6 +71,206 @@ async fn a_statement_runs_behind_the_ssh_server() {
         }
     })
     .await;
+}
+
+/// The usual server, then the one that only takes passwords, then the one with other keys. The last
+/// two are called from the server before them.
+fn far(first: SshServer) -> SshServer {
+    let near = |port, login| SshServer { host: "localhost".into(), ..ssh(port, login) };
+    let approved = Some(public_key("host-b-ed25519.pub"));
+    way([first, near(23, right_password()), SshServer { approved, ..near(26, key()) }])
+}
+
+#[tokio::test]
+async fn all_works_behind_two_jump_hosts() {
+    both_with_tls(|db| async move {
+        let mut db = through(&db, far(ssh(22, key())));
+        db.config.ca_cert = Some(file("pg/ca.crt"));
+        for mode in [Disable, VerifyFull] {
+            db.config.ssl_mode = mode;
+            let session = db.session().await;
+            // Far more than fits into a channel at once.
+            let text = "select n, repeat('x', 200) from generate_series(1, 100000) n";
+            let count = format!("select count(*), sum(length(repeat)) from ({text}) t(n, repeat)");
+            assert_eq!(*run(&session, &count).await.ok().rows()[0], json!(["100000", "20000000"]));
+            let connected = db.config.connect().await.unwrap();
+            assert_eq!(connected.client.query(text, &[]).await.unwrap().len(), 100_000);
+            assert_eq!(stop(&db, &session).await, "The statement was cancelled.", "{mode:?}");
+            assert_eq!(run(&session, "select 1").await.ok().rows()[0][0], "1");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_jump_host_that_leads_nowhere_is_named() {
+    both(|db| async move {
+        // It takes the login, but no connections to others.
+        let behind = SshServer { host: "localhost".into(), ..ssh(22, key()) };
+        let fail = refused(&through(&db, way([ssh(25, key()), behind]))).await;
+        assert_eq!(
+            fail.message,
+            "Jump host 1: The SSH server does not allow connections to localhost:22."
+        );
+        // Nothing listens there.
+        let behind = SshServer { host: "localhost".into(), ..ssh(1, key()) };
+        let fail = refused(&through(&db, way([ssh(22, key()), behind]))).await;
+        assert!(
+            fail.message.starts_with("Jump host 1: The SSH server could not reach localhost:1:")
+        );
+        // Only the second one does not know this login.
+        let behind = SshServer { host: "localhost".into(), ..ssh(23, password(&word())) };
+        let last = SshServer { host: "localhost".into(), ..ssh(22, key()) };
+        let fail = refused(&through(&db, way([ssh(22, key()), behind, last]))).await;
+        assert!(fail.message.starts_with("Jump host 2: "), "{}", fail.message);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_lost_jump_host_is_named_and_dialled_again() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let far = through(&db, far(line.server()));
+        let tabs = Registry::new(Limits::default());
+        let session = tabs.get_or_open("one", "shop", &far.config).await.unwrap();
+        let (output, ()) = tokio::join!(run(&session, "select pg_sleep(60)"), async {
+            until(&db.client().await, &running("FETCH 10 ")).await;
+            line.set(Network::Cut);
+        });
+        assert_eq!(output.one("failed")["error"]["kind"], "connection");
+        assert_eq!(reason(&output), format!("Jump host 1: {}", line.lost()));
+        line.until_closed().await;
+        line.set(Network::Works);
+        let session = tabs.get_or_open("one", "shop", &far.config).await.unwrap();
+        assert_eq!(run(&session, "select 1").await.ok().rows()[0][0], "1");
+        assert_eq!(line.made(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn files_come_and_go_whole_behind_two_jump_hosts() {
+    both(|db| async move {
+        let far = through(&db, far(ssh(22, key())));
+        let session = far.session().await;
+        run(&session, "create table t(a int primary key, b text)").await.ok();
+        let row = |n: u32| format!("{n},{}\r\n", "é".repeat(n as usize % 100 + 1));
+        let sent: String = iter::once("a,b\r\n".into()).chain((0..200_000).map(row)).collect();
+        let import = begin(&far, same("csv", "t", &["a", "b"])).await.unwrap();
+        // Of several parts, which may end within a letter.
+        let parts = sent.as_bytes().chunks(5_000_001);
+        let count = parts.len() as u64;
+        assert!(count > 3);
+        for (number, part) in (0..).zip(parts) {
+            import.part(number, part).await.unwrap();
+        }
+        assert_eq!(import.finish(count).await.unwrap(), outcome(200_000));
+
+        let (file, end) = export(&session, "select a, b from t order by a").await;
+        assert_eq!(end, Exported { rows: 200_000, error: None });
+        assert!(file == sent, "another file came back");
+    })
+    .await;
+}
+
+/// Before the end nothing was written. While Postgres saves the rows, nobody can know.
+#[tokio::test]
+async fn an_import_behind_a_lost_jump_host_is_undone_or_unknown() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(SLOW).await.unwrap();
+        client.batch_execute("create table many(a text)").await.unwrap();
+        let line = Line::new().await;
+        let far = through(&db, far(line.server()));
+        let lost = format!("Jump host 1: {}", line.lost());
+
+        let import = begin(&far, same("csv", "many", &["a"])).await.unwrap();
+        let (message, ()) = tokio::join!(send_until_it_fails(&import), async {
+            sleep(Duration::from_millis(500)).await;
+            line.set(Network::Cut);
+        });
+        assert_eq!(message, lost);
+        assert!(import.cancel().await, "nothing was written");
+        until(&client, NO_CONNECTION).await;
+        let count = client.query_one("select count(*) from many", &[]).await.unwrap();
+        assert_eq!(count.get::<_, i64>(0), 0);
+        line.until_closed().await;
+        line.set(Network::Works);
+
+        let import = begin(&far, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        let (finished, ()) = tokio::join!(import.finish(1), async {
+            until(&client, &running("COMMIT")).await;
+            line.set(Network::Cut);
+        });
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        assert!(fail.message.contains("they may be in the table or not"), "{}", fail.message);
+        assert!(fail.message.ends_with(&format!("({lost})")), "{}", fail.message);
+        assert!(!import.cancel().await, "it may not be called undone");
+    })
+    .await;
+}
+
+/// The browser has a part of the file by then, and must not take it for whole.
+#[tokio::test]
+async fn an_export_behind_a_lost_jump_host_breaks_off() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let app = App::new().login().await;
+        let server = |host: &str, port: u16, public: &str, through| {
+            let by_password = port == 23;
+            json!({
+                "host": host, "port": port, "user": "ana",
+                "login": if by_password { "password" } else { "key" },
+                "password": by_password.then(|| file("password")),
+                "privateKey": (!by_password).then(|| file("ed25519-openssh.plain")),
+                "approvedKey": host_key::write(&public_key(public)), "through": through,
+            })
+        };
+        let first = server("127.0.0.1", line.port, "host-a-ed25519.pub", json!(null));
+        let second = server("localhost", 23, "host-a-ed25519.pub", first);
+        let mut form = form(&db);
+        form["ssh"] = server("localhost", 26, "host-b-ed25519.pub", second);
+        let id = app.post("/api/connections", form).await.ok().json()["id"].clone();
+        let sql = "select repeat('x', 1000) from generate_series(1, 200000)";
+        let body = json!({ "connectionId": id, "script": sql });
+        let output = app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+        let result = output.one("columns")["resultId"].clone();
+        let exports = format!("/api/tabs/t/results/{result}/exports");
+        let key = app.post(&exports, json!({ "format": "csv", "name": "x" })).await.ok().json();
+        let export = format!("/api/tabs/t/exports/{}", key["key"].as_str().unwrap());
+
+        let response = app.start("GET", &format!("{export}/file"), None, &[]).await;
+        assert_eq!(response.status(), 200);
+        let mut file = response.into_body();
+        assert!(file.frame().await.unwrap().is_ok());
+        line.set(Network::Cut);
+        assert!(file.collect().await.is_err(), "the file looks whole");
+        let end = app.get(&export).await.ok().json();
+        assert_eq!(end["error"], format!("Jump host 1: {}", line.lost()));
+        assert!(end["rows"].as_u64().unwrap() < 200_000);
+    })
+    .await;
+}
+
+/// Runs a query and writes all of its rows to a file.
+async fn export(session: &Arc<Session>, sql: &str) -> (String, Exported) {
+    let result = run(session, sql).await.ok().one("columns")["resultId"].as_u64().unwrap();
+    let (out, mut parts): (Parts, _) = mpsc::channel(4);
+    let read = async {
+        let mut file = Vec::new();
+        while let Some(part) = parts.recv().await {
+            file.extend(part);
+        }
+        String::from_utf8(file).unwrap()
+    };
+    let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+    let order = Order { result_id: result, name: "t".into(), choices, part: None };
+    let key = session.prepare_export(order).await.unwrap();
+    let download = session.begin_export(&key).unwrap();
+    let (file, ()) = tokio::join!(read, session.export(download, out));
+    (file, session.export_end(&key).unwrap().unwrap())
 }
 
 /// They come from what Postgres reports by itself, and every export goes by them.
@@ -207,24 +409,9 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
         import.part(0, format!("a\n{rows}").as_bytes()).await.unwrap();
         assert_eq!(import.finish(1).await.unwrap(), outcome(200_000));
 
-        let output = run(&session, "select a from t order by a").await.ok();
-        let result = output.one("columns")["resultId"].as_u64().unwrap();
-        let (out, mut parts): (Parts, _) = mpsc::channel(4);
-        let read = async {
-            let mut file = Vec::new();
-            while let Some(part) = parts.recv().await {
-                file.extend(part);
-            }
-            String::from_utf8(file).unwrap()
-        };
-        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-        let order = Order { result_id: result, name: "t".into(), choices, part: None };
-        let key = session.prepare_export(order).await.unwrap();
-        let download = session.begin_export(&key).unwrap();
-        let (file, ()) = tokio::join!(read, session.export(download, out));
+        let (file, end) = export(&session, "select a from t order by a").await;
         assert_eq!(file.lines().count(), 200_001);
-        let end = session.export_end(&key).unwrap();
-        assert_eq!(end, Some(Exported { rows: 200_000, error: None }));
+        assert_eq!(end, Exported { rows: 200_000, error: None });
 
         let client = catalog::open(&db.config).await.unwrap();
         let objects = catalog::objects(&client, "public").await.unwrap();

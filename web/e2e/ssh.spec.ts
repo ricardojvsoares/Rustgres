@@ -46,7 +46,7 @@ test("a new connection through SSH asks about the server's key once, and then wo
   await expect(cell(page, "42")).toBeVisible();
   expect((await saved(backend)).ssh).toEqual({
     host: HOST, port: 22, user: USER, login: "key", hasPrivateKey: true, hasPassphrase: false, hasPassword: false,
-    approved: { kind: "ED25519", fingerprint: fingerprint(hostKey!) },
+    approved: { kind: "ED25519", fingerprint: fingerprint(hostKey!) }, through: null,
   });
 
   // From now on the page only knows that there is a key.
@@ -147,13 +147,38 @@ test("a key confirmed for one address does not count for the next one", async ({
   await expect(question(page)).toContainText(fingerprint(hostB!));
   await accept(page);
   await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
-  // Back at the first one, only the last answer counts, and it was about another address.
+  // Back at the first one, its own key counts, which was confirmed too.
   await sshPort(page).fill("22");
   await expect(page.getByText(fingerprint(hostB!))).toHaveCount(0);
   await button(page, "Test").click();
-  await expect(question(page)).toContainText(fingerprint(hostA!));
-  await no(page).click();
-  expect(sent.map((key) => !!key)).toEqual([false, true, false]);
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  await expect(page.getByText(fingerprint(hostA!))).toBeVisible();
+  const inFile = (file: string) => file.split(" ").slice(0, 2).join(" ").trim();
+  expect(sent).toEqual([null, inFile(hostB!), inFile(hostA!)]);
+});
+
+test("when a key changes again in the same form, the last answer counts", async ({ page, backend }) => {
+  await login(page);
+  await fillDatabase(page, backend);
+  await fillServer(page);
+  await privateKey(page).fill("not opened here");
+  const sent: (string | null)[] = [];
+  await page.route("**/connections/test", async (route) => {
+    const { host, port, approvedKey } = route.request().postDataJSON().ssh;
+    sent.push(approvedKey);
+    const next = [null, "first"].indexOf(approvedKey);
+    if (next < 0) return route.fulfill({ json: { version: "19" } });
+    const key = ["first", "second"][next]!;
+    const sshKey = { host, port, jump: null, kind: "ED25519", fingerprint: `SHA256:${key}`, key, previous: null };
+    await route.fulfill({ status: 409, json: { error: { code: "ssh_key_unknown", message: "Another key." }, sshKey } });
+  });
+  await button(page, "Test").click();
+  await expect(question(page)).toContainText("SHA256:first");
+  await accept(page);
+  await expect(question(page)).toContainText("SHA256:second");
+  await accept(page);
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  expect(sent).toEqual([null, "first", "second"]);
 });
 
 test("a changed key stops everything, and only the form can replace it", async ({ page, backend }) => {
