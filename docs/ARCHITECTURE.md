@@ -113,8 +113,11 @@ statement as well, because people read it.
 `CLUSTER`, `VACUUM FULL` and everything else that writes a table anew can put another
 row into the same place, and give the table another file. The file is not in the
 statements. It is compared after them and before `COMMIT`, when they have locked the
-tables that hold the rows, so nobody can write those anew in between. Rows in a
-foreign table have no file and no `xmin`, so they cannot be changed.
+tables that they have written, so nobody can write those anew in between. Two tables
+can also exchange their names while a statement waits for one of them. So the names in
+the statements must still lead to the tables that were read, which is looked up in the
+same query. Rows in a foreign table have no file and no `xmin`, so they cannot be
+changed.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and

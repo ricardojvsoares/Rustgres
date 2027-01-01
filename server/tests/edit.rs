@@ -1157,6 +1157,18 @@ async fn a_misread_key_is_told_from_a_change_by_others() {
             assert_eq!(values(&db, "select a from t where b = 'mine'").await, [""; 0]);
         }
 
+        // The misread row gets the place of the one that was read, and that one has been moved.
+        client
+            .batch_execute(
+                "drop table t; create table t(k float8 primary key, a text, b text);
+                 insert into t values (0.3, 'first'), (0.30000000000000004, 'second')",
+            )
+            .await
+            .unwrap();
+        let meanwhile = "create index back on t(k desc); cluster t using back";
+        let end = change_after(&db, &["first"], meanwhile).await;
+        assert_eq!(end, Some(("row_conflict".into(), json!(0))));
+
         let s = db.session().await;
         for (query, found) in [("select 1", true), ("select 1 where false", false), ("select 1 / 0", false)] {
             assert_eq!(s.finds(query).await, found, "{query}");

@@ -238,6 +238,76 @@ async fn a_stop_between_two_statements_counts() {
     .await;
 }
 
+/// Two tables can exchange their names while a change waits for one of them. The name then leads to the
+/// other, and its row can look the same when one transaction has filled both.
+#[tokio::test]
+async fn a_table_that_got_the_name_of_another_is_not_written() {
+    both(|db| async move {
+        let client = db.client().await;
+        let heirs = "create table t(id int primary key, a text);
+            create table one() inherits (t); create table two() inherits (t)";
+        for (tables, [read, other]) in [
+            ("create table t(id int primary key, a text); create table u(like t including all)", ["t", "u"]),
+            (heirs, ["one", "two"]),
+        ] {
+            for exchanged in [true, false] {
+                let (s, holder) = (db.session().await, db.client().await);
+                client.batch_execute("drop table if exists t cascade; drop table if exists u").await.unwrap();
+                let filled = format!("insert into {read} values (1, 'old'); insert into {other} values (1, 'old')");
+                client.batch_execute(&format!("{tables}; begin; {filled}; commit")).await.unwrap();
+                let version = format!(
+                    "select xmin::text || ' ' || tableoid || ' ' || ctid || ' ' || pg_relation_filenode(tableoid) from only {read}"
+                );
+                let version: String = client.query_one(&version, &[]).await.unwrap().get(0);
+                let change = json!([{ "type": "update", "key": ["1"], "xmin": version, "set": { "a": "new" } }]);
+                let catalog = catalog::open(&db.config).await.unwrap();
+                let meta = catalog::table_meta(&catalog, "public", "t").await.unwrap();
+                let script = edit_sql(&meta, &serde_json::from_value::<Vec<Change>>(change).unwrap()).unwrap();
+
+                let exchange = format!(
+                    "alter table {read} rename to x; alter table {other} rename to {read}; alter table x rename to {other}"
+                );
+                holder.batch_execute("begin; lock table t").await.unwrap();
+                if exchanged {
+                    holder.batch_execute(&exchange).await.unwrap();
+                }
+                let applying = apply(&s, script);
+                let waits = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                    AND wait_event_type = 'Lock' AND query LIKE 'UPDATE%')";
+                until(&client, waits).await;
+                holder.batch_execute("commit").await.unwrap();
+                let ended = timeout(SOON, applying).await.unwrap().unwrap();
+                let conflict = matches!(ended, Err(ApplyFail::Conflict { index: 0 }));
+                assert_eq!((conflict, ended.is_ok()), (exchanged, !exchanged), "{read}: {ended:?}");
+                let all = format!("select a from only {read} union all select a from only {other}");
+                let rows = client.query(&all, &[]).await.unwrap();
+                let rows: Vec<&str> = rows.iter().map(|row| row.get(0)).collect();
+                assert_eq!(rows, [if exchanged { "old" } else { "new" }, "old"], "{read}");
+            }
+        }
+    })
+    .await;
+}
+
+/// Postgres would answer `COMMIT` as if all was well, although it rolls back then.
+#[tokio::test]
+async fn a_comparison_that_fails_is_told() {
+    both(|db| async move {
+        let (client, s) = (db.client().await, db.session().await);
+        client.batch_execute(ROWS).await.unwrap();
+        let mut script = updates(&db, &[1]).await;
+        script.rewritten = Some("select 1 / 0".into());
+        match s.apply(&script).await {
+            Err(ApplyFail::Error { index: None, error }) => {
+                assert_eq!(error.sqlstate.as_deref(), Some("22012"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_undone(&db, &s).await;
+    })
+    .await;
+}
+
 /// It is the last statement before `COMMIT`.
 #[tokio::test]
 async fn a_stop_while_the_tables_are_compared_counts() {

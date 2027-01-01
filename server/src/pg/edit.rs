@@ -92,11 +92,12 @@ pub(super) fn find<'a>(meta: &'a TableMeta, name: &str) -> Result<&'a ColumnMeta
 pub struct EditSql {
     /// One for each change, as they are reviewed.
     pub statements: Vec<String>,
-    /// Gives the number of the first change to a row whose table was written anew since it was read.
+    /// Gives the number of the first change to a row whose table was written anew since it was read, or
+    /// whose table has lost its name to another.
     ///
-    /// It must run after the statements and in their transaction. Each has locked the table that holds its
-    /// row by then, and nobody can write that anew before the transaction ends. Locking it before would need
-    /// more rights than changing a column does.
+    /// It must run after the statements and in their transaction. Each has locked the table that it has
+    /// written by then, and nobody can write that anew or rename it before the transaction ends. Locking it
+    /// before would need more rights than changing a column does.
     pub rewritten: Option<String>,
 }
 
@@ -106,10 +107,10 @@ pub fn edit_sql(meta: &TableMeta, changes: &[Change]) -> Result<EditSql, String>
     }
     let statements =
         changes.iter().map(|change| statement(meta, change)).collect::<Result<_, _>>()?;
-    Ok(EditSql { statements, rewritten: rewritten(changes)? })
+    Ok(EditSql { statements, rewritten: rewritten(meta, changes)? })
 }
 
-fn rewritten(changes: &[Change]) -> Result<Option<String>, String> {
+fn rewritten(meta: &TableMeta, changes: &[Change]) -> Result<Option<String>, String> {
     let mut files = BTreeMap::new();
     for (index, change) in changes.iter().enumerate() {
         if let Change::Update { xmin, .. } | Change::Delete { xmin, .. } = change {
@@ -119,13 +120,20 @@ fn rewritten(changes: &[Change]) -> Result<Option<String>, String> {
     }
     let files: Vec<String> = files
         .iter()
-        .map(|((table, file), index)| format!("({index}, '{table}'::oid, '{file}'::oid)"))
+        .map(|((table, file), index)| {
+            let name = holder(meta, *table).map_or("NULL".into(), |name| literal(&name));
+            format!("({index}, '{table}'::oid, '{file}'::oid, {name})")
+        })
         .collect();
     Ok((!files.is_empty()).then(|| {
         format!(
-            "SELECT index FROM (VALUES {}) AS read(index, tableoid, file) WHERE {FILE} <> file \
+            "SELECT index FROM (VALUES {}) AS read(index, tableoid, file, name) WHERE {FILE} <> file \
+             OR pg_catalog.to_regclass({}) IS DISTINCT FROM '{}'::oid \
+             OR (name IS NOT NULL AND pg_catalog.to_regclass(name) IS DISTINCT FROM tableoid) \
              ORDER BY index LIMIT 1",
-            files.join(", ")
+            files.join(", "),
+            literal(&target(meta)),
+            meta.oid
         )
     }))
 }
@@ -212,16 +220,18 @@ impl Version<'_> {
     /// Matches the row only while it is unchanged, and where it was. The file is not in it, because people
     /// read this: see `EditSql::rewritten`.
     fn condition(&self, meta: &TableMeta) -> String {
-        let table = match meta.holders.get(&self.table) {
-            Some((schema, name)) => {
-                let name = format!("{}.{}", quote(schema), quote(name));
-                format!("tableoid = {}::regclass AND ", literal(&name))
-            }
+        let table = match holder(meta, self.table) {
+            Some(name) => format!("tableoid = {}::regclass AND ", literal(&name)),
             None if self.table == meta.oid => String::new(),
             None => format!("tableoid = '{}' AND ", self.table),
         };
         format!("{table}ctid = {} AND xmin = {}", literal(self.ctid), literal(self.xmin))
     }
+}
+
+/// The name of a table that holds rows of this one, where a statement has to say which.
+fn holder(meta: &TableMeta, table: u32) -> Option<String> {
+    meta.holders.get(&table).map(|(schema, name)| format!("{}.{}", quote(schema), quote(name)))
 }
 
 /// Matches the key as it was shown.
