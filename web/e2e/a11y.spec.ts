@@ -20,6 +20,7 @@ async function check(page: Page, screen: string) {
 
 for (const theme of ["dark", "light"] as const) {
   test(`no serious accessibility problems in the ${theme} theme`, async ({ page, backend }) => {
+    test.setTimeout(60_000);
     await page.emulateMedia({ colorScheme: theme });
     await page.goto("/");
     await expect(page.getByLabel("Password")).toBeVisible();
@@ -59,12 +60,40 @@ for (const theme of ["dark", "light"] as const) {
     await page.getByRole("button", { name: "Review 3 changes" }).click();
     await expect(page.getByRole("region", { name: "Review" })).toBeVisible();
     await check(page, "review");
+    await page.route("**/edits/apply", (route) => route.fulfill({ status: 504 }), { times: 1 });
+    await page.getByRole("button", { name: "Apply" }).click();
+    await expect(page.getByRole("button", { name: "Reload rows" })).toBeFocused();
+    await check(page, "review of changes that may be saved");
+    await page.getByRole("button", { name: "Back to rows" }).click();
+    await expect(page.getByText("may be in the table already")).toBeVisible();
+    await check(page, "changes that may be saved");
     await page.getByRole("tab", { name: "Details" }).click();
     await expect(page.getByText("CREATE TABLE")).toBeVisible();
     await check(page, "details");
     await page.keyboard.press("Control+k");
     await expect(page.getByRole("listbox")).toBeVisible();
     await check(page, "palette");
+  });
+
+  test(`a review of many changes has none in the ${theme} theme`, async ({ page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await backend.sql("create table many(note text, id int primary key); insert into many select 'note ' || g, g from generate_series(1, 202) g");
+    await backend.connect();
+    await login(page);
+    await treeItem(page, "many").click();
+    await page.getByRole("gridcell", { name: "note 1", exact: true }).click();
+    await page.keyboard.press("Control+End");
+    await expect(page.getByRole("gridcell", { name: "note 202", exact: true })).toBeVisible();
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Control+Shift+Home");
+    await button(page, "Set NULL").click();
+    await expect(page.getByRole("button", { name: "Review 202 changes" })).toBeVisible();
+    await page.getByRole("gridcell", { name: "NULL", exact: true }).first().dblclick();
+    await page.getByLabel("Edit value").fill("x".repeat(21_000));
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: "Review 202 changes" }).click();
+    await expect(page.getByRole("button", { name: /^Show all/ })).toBeVisible();
+    await check(page, "review in parts");
   });
 
   test(`the other screens have none either in the ${theme} theme`, async ({ page, backend }) => {

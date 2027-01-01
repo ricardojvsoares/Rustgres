@@ -755,6 +755,26 @@ async fn doubt_costs_an_open_result_too() {
     both(|db| doubt_after(db, script, ", and its open result with it")).await;
 }
 
+/// They would run into the request that is still on its way.
+#[tokio::test]
+async fn no_changes_are_applied_in_doubt() {
+    both(|db| async move {
+        let between = Between::new(db, SslMode::Disable).await;
+        let registry = Registry::new(Limits::default());
+        let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
+        run(&s, "create table goods(a int)").await.ok();
+        between.stop_late(&s, ENDS).await.1.await.unwrap().unwrap_err();
+
+        // That nothing was saved is known, also when the connection is gone.
+        let fail = applying(&s, &["insert into goods values (1)"]).await.unwrap().unwrap_err();
+        assert_eq!((fail.0, fail.1), (None, FailKind::Connection));
+        assert!(fail.2.starts_with("Postgres did not confirm that it got the request"), "{fail:?}");
+        let count = between.db.client().await.query_one("select count(*) from goods", &[]).await;
+        assert_eq!(count.unwrap().get::<_, i64>(0), 0);
+    })
+    .await;
+}
+
 /// Nobody waits for the server, whatever the tab was doing.
 #[tokio::test]
 async fn closing_a_tab_does_not_wait_for_a_late_request() {
@@ -1129,16 +1149,16 @@ async fn a_plan_that_is_stopped_early_is_not_made() {
 
 const COUNTED: &str = "create table t(a int, b int); insert into t values (1, 0), (2, 0)";
 
-fn applying(
-    session: &Arc<Session>,
-    statements: &[&str],
-) -> JoinHandle<Result<(), (usize, FailKind, String)>> {
+/// Which statement failed, if it was one, and what the user reads.
+type Told = (Option<usize>, FailKind, String);
+
+fn applying(session: &Arc<Session>, statements: &[&str]) -> JoinHandle<Result<(), Told>> {
     let session = session.clone();
     let statements: Vec<String> = statements.iter().map(|&s| s.to_owned()).collect();
     tokio::spawn(async move {
         session.apply(&statements).await.map_err(|fail| match fail {
             ApplyFail::Error { index, error } => (index, error.kind, error.message),
-            ApplyFail::Conflict { index } => panic!("a conflict at {index}"),
+            other => panic!("{other:?}"),
         })
     })
 }
@@ -1174,8 +1194,8 @@ async fn changes_that_are_stopped_between_two_statements_are_not_applied() {
             between.let_go();
             stopped.await.unwrap().unwrap();
             let fail = applying.await.unwrap().expect_err("it was applied after the stop");
-            let message = "The changes were cancelled, and nothing was applied.";
-            assert_eq!((fail.1, fail.2.as_str()), (FailKind::Cancelled, message));
+            let told = (None, FailKind::Cancelled, "Stopped. Nothing was applied.".to_owned());
+            assert_eq!(fail, told);
             assert_eq!(applied(&client).await, 0);
             assert_eq!(s.tx(), Tx::Auto);
             run(&s, "update t set b = 0").await.ok();

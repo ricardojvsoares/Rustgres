@@ -1641,48 +1641,55 @@ impl Session {
     }
 
     /// Applies statements that must each affect exactly one row. If any does not, none applies.
+    /// `cancel` can stop this until Postgres has saved.
     ///
     /// Must not be dropped before it ends, or its transaction stays open.
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
-        let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
-        let state = &mut *self.start().await.map_err(error(0))?;
-        self.ready(state).await.map_err(error(0))?;
-        self.close_cursor(state).await.map_err(error(0))?;
-        if self.tx() != Tx::Auto {
-            let message = "Commit or roll back the open transaction first.";
-            return Err(error(0)(rejected(message)));
-        }
-        self.exec("BEGIN").await.map_err(|e| error(0)(self.fail(e)))?;
-        // Asks again to stop, because a request between two statements has no effect.
-        let applied = self.stop_when(pending(), self.apply_all(statements)).await;
-        if applied.is_err() {
-            self.roll_back().await;
-        }
-        applied
+        let failed = |error| ApplyFail::error(None, error);
+        let state = &mut *self.start().await.map_err(failed)?;
+        self.ready(state).await.map_err(failed)?;
+        self.stop_when(pending(), self.write_and_save(state, statements)).await
     }
 
-    /// Applies the statements and commits. Sends nothing more once the user has cancelled.
-    async fn apply_all(&self, statements: &[String]) -> Result<(), ApplyFail> {
-        let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
-        let client = async |index| {
-            let client = self.client().await;
-            if self.is_cancelled() {
-                let message = "The changes were cancelled, and nothing was applied.";
-                return Err(error(index)(PgFail::new(FailKind::Cancelled, message)));
-            }
-            Ok(client)
-        };
+    async fn write_and_save(
+        &self,
+        state: &mut State,
+        statements: &[String],
+    ) -> Result<(), ApplyFail> {
+        let failed = |error| ApplyFail::error(None, error);
+        self.close_cursor(state).await.map_err(failed)?;
+        if self.tx() != Tx::Auto {
+            return Err(failed(rejected("Commit or roll back the open transaction first.")));
+        }
+        self.exec("BEGIN").await.map_err(|e| failed(self.fail(e)))?;
+        if let Err(fail) = self.write(statements).await {
+            self.roll_back().await;
+            return Err(fail);
+        }
+        // Deferred constraints are checked here. Only the answer tells how this ended, and not
+        // whether anybody wished to stop it.
+        let Err(e) = self.exec("COMMIT").await else { return Ok(()) };
+        let error = self.fail(e);
+        if error.kind == FailKind::Connection {
+            return Err(ApplyFail::Unknown { error: Box::new(error) });
+        }
+        self.roll_back().await;
+        Err(failed(error))
+    }
+
+    /// Writes everything, and returns when it may be saved.
+    async fn write(&self, statements: &[String]) -> Result<(), ApplyFail> {
+        let go_on = async || self.still_wanted().await.map_err(|e| ApplyFail::error(None, e));
         for (index, statement) in statements.iter().enumerate() {
-            let sent = client(index).await?.simple_query(statement).await;
-            let messages = sent.map_err(|e| error(index)(self.fail(e)))?;
-            if !messages.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))) {
+            go_on().await?;
+            let result = self.client().await.simple_query(statement).await;
+            let messages = result.map_err(|e| ApplyFail::error(Some(index), self.fail(e)))?;
+            let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
+            if !messages.iter().any(one) {
                 return Err(ApplyFail::Conflict { index });
             }
         }
-        // Deferred constraints are checked here.
-        let last = statements.len().saturating_sub(1);
-        let committed = client(last).await?.batch_execute("COMMIT").await;
-        committed.map_err(|e| error(last)(self.fail(e)))
+        go_on().await
     }
 
     /// Refuses everything that has not begun, stops what has, and closes the connection when that

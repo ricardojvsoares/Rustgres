@@ -174,7 +174,7 @@ test("a change that waits for its rows ends quietly when the rows are left", asy
   await expect(grid(page)).toHaveCount(0);
   rows.release();
   await page.getByRole("tab", { name: "Data" }).click();
-  await expect(review(page)).toHaveText("Review 3000 changes");
+  await expect(review(page)).toHaveText("Review 3,000 changes");
   await expect(alert(page)).toHaveCount(0);
   expect(errors).toEqual([]);
 });

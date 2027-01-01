@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { app, ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { prepare } from "./export";
 import { Cells } from "./grid/cells.svelte";
 import { copy } from "./grid/copy";
 import type { GridState } from "./grid/state.svelte";
+import { leaving } from "./leaving.svelte";
 import { Result } from "./result.svelte";
 import { Tab } from "./tab.svelte";
 
@@ -12,7 +14,7 @@ vi.hoisted(() => Object.assign(globalThis, { addEventListener() {}, localStorage
 vi.mock("./layout.svelte", () => ({ layout: { results: true }, setLayout() {} }));
 vi.mock("./grid/clipboard", () => ({ copyLater: async (text: Promise<string>) => !!(await text) }));
 vi.mock("./history.svelte", () => ({ history: { changed() {} } }));
-vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null, connectionId: null }, ask: vi.fn(), report: vi.fn() }));
+vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null, connectionId: null }, ask: vi.fn(async () => true), report: vi.fn() }));
 
 /** What was asked of the server, and how to answer the latest of each. */
 let sent: string[];
@@ -27,6 +29,7 @@ beforeEach(() => {
   sent = [];
   answer = {};
   bodies = [];
+  vi.mocked(ask).mockClear();
   tab = new Tab({ id: "t", connectionId: "c", title: "t", sql: "", revision: 0, object: { oid: 1, kind: "table", schema: "public", name: "t" } as CatalogObject });
   result = new Result("select 1", tab);
   Object.assign(result, { resultId: 7, columns: [{ name: "a", typeName: "text" }] });
@@ -40,9 +43,9 @@ beforeEach(() => {
     if (what === "table") bodies.push(JSON.parse(body!));
     return new Promise((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason));
-      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}', apply: "" }[what];
+      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}' }[what];
       answer[what] = async () => {
-        resolve(new Response(text ?? '{"type":"tx","state":"auto"}\n'));
+        resolve(what === "apply" ? new Response(null, { status: 204 }) : new Response(text ?? '{"type":"tx","state":"auto"}\n'));
         await vi.advanceTimersByTimeAsync(50);
       };
     });
@@ -147,8 +150,11 @@ for (const [name, begin] of Object.entries(works)) {
     // Also without the answer to the first stop.
     expect(ended).toHaveBeenCalled();
     const said = [ended.mock.calls[0]![0]?.message, tab.failure?.text, result.problem, tab.table!.failed?.message];
-    expect(said).toContain(name === "cells" ? "Nothing was copied, because it was stopped." : "Cancelled before this statement ran.");
+    const own: Record<string, string> = { cells: "Nothing was copied, because it was stopped.", apply: "Stopped. Nothing was applied." };
+    expect(said).toContain(own[name] ?? "Cancelled before this statement ran.");
     expect([tab.running, tab.stopping, tab.canStop]).toEqual([false, false, false]);
+    // Of changes that were never sent, everybody knows the end.
+    expect(tab.table!.unsure).toBeNull();
     await answer.cancel!();
     await Promise.all([stop, next, again]);
     await later(1000);
@@ -267,15 +273,18 @@ test("applied changes do not bring back the rows of an older filter", async () =
   await later(50);
   const reloaded = table.reload({ filter: "one" });
   await later(50);
+  // They were saved before the stop that the reload asked for.
   await answer.apply!();
-  // The load of the reload has begun. The one after the changes takes its place.
-  await answer.table!();
   await answer.cancel!();
-  await later(500);
-  expect(loads()).toEqual([["one", null], ["one", null]]);
+  for (let i = 0; i < 3 && loads().at(-1)?.[0] !== "one"; i++) {
+    await answer.table!();
+    await answer.cancel!();
+    await later(500);
+  }
+  expect(loads().at(-1)).toEqual(["one", null]);
   await answer.table!();
   await Promise.all([applied, reloaded]);
-  expect(table.filter).toBe("one");
+  expect([table.saved, table.filter, tab.failure]).toEqual([true, "one", null]);
 });
 
 test("a reload also stops what begins while it waits", async () => {
@@ -296,6 +305,161 @@ test("a reload also stops what begins while it waits", async () => {
   await answer.table!();
   await Promise.all([applied, counted, reloaded]);
   expect([table.filter, tab.failure]).toEqual(["one", null]);
+});
+
+/** A reload that waits for the answer to a stop, while a count was stopped by it. */
+async function waitingReload() {
+  const counted = result.count(tab);
+  await later(SHOWN);
+  const reloaded = tab.table!.reload({ filter: "one" });
+  await later(50);
+  await answer.count!();
+  await counted;
+  // Not the promise itself, or whoever waits for this would wait for the reload.
+  return { reloaded };
+}
+
+test("a reload that waits asks before it drops what was changed meanwhile", async () => {
+  const table = tab.table!;
+  const { reloaded } = await waitingReload();
+  table.add();
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await answer.cancel!();
+  await reloaded;
+  expect(ask).toHaveBeenCalledOnce();
+  expect([table.count, table.filter, loads()]).toEqual([1, "", []]);
+
+  vi.mocked(ask).mockResolvedValueOnce(true);
+  const again = table.reload({ filter: "two" });
+  await later(50);
+  await answer.table!();
+  await again;
+  // It was asked before anything waited, so once is enough.
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect([table.count, table.filter]).toEqual([0, "two"]);
+});
+
+test("a reload that waits asks before it stops what is being applied by then", async () => {
+  const table = tab.table!;
+  const { reloaded } = await waitingReload();
+  table.add();
+  const applied = table.apply();
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await answer.cancel!();
+  await reloaded;
+  expect(vi.mocked(ask).mock.calls[0]![0]).toMatchObject({ title: "Stop applying 1 change?" });
+  await answer.apply!();
+  await answer.table!();
+  await applied;
+  expect([table.saved, sent.filter((what) => what === "cancel")]).toEqual([true, ["cancel"]]);
+});
+
+test("changes that are being applied are shown as stopping", async () => {
+  const table = tab.table!;
+  void table.apply();
+  await later(50);
+  expect([tab.canStop, tab.stopping]).toEqual([true, false]);
+  void tab.cancel();
+  await later(50);
+  expect([sent, tab.stopping]).toEqual([["apply", "cancel"], true]);
+  await answer.apply!();
+  expect(tab.stopping).toBe(false);
+  expect(app.notice).toBe("The changes to t were applied before they could be stopped.");
+});
+
+test("a reload that waits also asks when what it may drop is being applied by then", async () => {
+  const table = tab.table!;
+  table.add();
+  const { reloaded } = await waitingReload();
+  const applied = table.apply();
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await answer.cancel!();
+  await reloaded;
+  expect(ask).toHaveBeenCalledTimes(2);
+  await answer.apply!();
+  await answer.table!();
+  await applied;
+  expect([table.saved, sent.filter((what) => what === "cancel")]).toEqual([true, ["cancel"]]);
+});
+
+test("a reload that waits asks nothing about a tab that is closed", async () => {
+  const table = tab.table!;
+  const { reloaded } = await waitingReload();
+  table.add();
+  await tab.leave();
+  await answer.cancel!();
+  await reloaded;
+  expect(ask).not.toHaveBeenCalled();
+  expect(loads()).toEqual([]);
+});
+
+test("changes that are saved after their tab was closed load nothing, and are forgotten", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  const left = tab.leave();
+  await answer.apply!();
+  await Promise.all([left, applied]);
+  await later(1000);
+  expect([table.saved, table.count, loads(), tab.failure]).toEqual([true, 0, [], null]);
+});
+
+test.each(["closed", "stopped for a logout"])("changes that were not sent yet never are when their tab is %s", async (how) => {
+  const table = tab.table!;
+  const counted = result.count(tab);
+  await later(SHOWN);
+  const stop = tab.cancel();
+  await later(50);
+  await answer.count!();
+  await counted;
+  table.add();
+  const applied = table.apply();
+  // It ends at once, and not only after five seconds.
+  const left = how === "closed" ? tab.leave() : tab.stopApplying();
+  await later(50);
+  await left;
+  await applied;
+  expect([table.isOpen, table.failed?.message, table.count]).toEqual([false, "Stopped. Nothing was applied.", 1]);
+  await answer.cancel!();
+  await stop;
+  await later(1000);
+  expect(sent).toEqual(["count", "cancel"]);
+});
+
+test("what begins after applying was stopped for a logout waits for the answer", async () => {
+  const table = tab.table!;
+  const applied = table.apply();
+  await later(50);
+  void tab.stopApplying();
+  await later(50);
+  // The logout has failed, and the user goes on.
+  table.giveUp();
+  await applied;
+  void table.apply();
+  await later(1000);
+  expect(sent).toEqual(["apply", "cancel"]);
+  await answer.cancel!();
+  await later(50);
+  expect(sent).toEqual(["apply", "cancel", "apply"]);
+});
+
+test("nothing is applied when its connection has begun to go away while it waited", async () => {
+  const counted = result.count(tab);
+  await later(SHOWN);
+  const stop = tab.cancel();
+  await later(50);
+  await answer.count!();
+  await counted;
+  const applied = tab.table!.apply();
+  let end = () => {};
+  const gone = leaving.during(() => new Promise<void>((done) => (end = done)));
+  await answer.cancel!();
+  await Promise.all([stop, applied]);
+  expect(sent).toEqual(["count", "cancel"]);
+  expect(tab.table!.failed?.message).toBe("Nothing can be applied now, because you are being logged out.");
+  end();
+  await gone;
 });
 
 test("applied changes do not stop an export", async () => {

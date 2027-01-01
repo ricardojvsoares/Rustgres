@@ -234,9 +234,9 @@ pub struct Edits {
     #[serde(flatten)]
     table: Table,
     changes: Vec<Change>,
-    /// The statements the user has seen. Only needed to apply them.
+    /// Stands for the statements that the user has seen, and for where they go. Only needed to apply them.
     #[serde(default)]
-    sql: Vec<String>,
+    digest: String,
 }
 
 impl Edits {
@@ -253,8 +253,14 @@ pub async fn preview_edits(
     State(app): State<AppState>,
     Json(edits): Json<Edits>,
 ) -> Result<Json<Value>> {
-    let (_, sql) = edits.statements(&app).await?;
-    Ok(Json(json!({ "sql": sql })))
+    let (config, sql) = edits.statements(&app).await?;
+    let digest = digests(&config, &sql).concat();
+    Ok(Json(json!({ "digest": digest, "sql": sql, "place": config.place() })))
+}
+
+/// Of the database, and of the statements.
+fn digests(config: &ConnConfig, sql: &[String]) -> [String; 2] {
+    [edit::digest(&config.target()), edit::digest(sql)]
 }
 
 pub async fn apply_edits(
@@ -264,18 +270,33 @@ pub async fn apply_edits(
 ) -> Result<Response> {
     let asked = app.sessions.ask();
     let (config, sql) = edits.statements(&app).await?;
-    if sql != edits.sql {
+    let [target, statements] = digests(&config, &sql);
+    let conflict = |code, message: String| Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    // New rows would be written there as well.
+    if edits.digest.len() == target.len() + statements.len() && !edits.digest.starts_with(&target) {
+        let message = format!(
+            "Nothing was applied, because this connection now leads elsewhere than when you reviewed \
+             the changes: to {}. Reload the rows first.",
+            config.place()
+        );
+        return conflict("target_changed", message);
+    }
+    if edits.digest != target + &statements {
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
-        return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
+        return conflict("sql_changed", message.to_owned());
     }
     let session = open(&app, asked, &id, &edits.table.connection_id, &config, true).await?;
-    let (index, error) = match to_the_end(async move { session.apply(&sql).await }).await? {
+    let applied = to_the_end(async move { session.apply(&sql).await }).await;
+    let unknown = |error| ApiError { code: "apply_unknown", ..error };
+    // It is an error of its own only when the work broke off, and nobody knows where.
+    let (index, error) = match applied.map_err(unknown)? {
         Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
+        Err(ApplyFail::Unknown { error }) => (None, unknown((*error).into())),
         Err(ApplyFail::Conflict { index }) => {
             let message = "Nothing was applied. This row was changed or deleted after you read it, \
                            or a rule or trigger skipped it.";
-            (index, ApiError::new(StatusCode::CONFLICT, "row_conflict", message))
+            (Some(index), ApiError::new(StatusCode::CONFLICT, "row_conflict", message))
         }
     };
     let status = error.status;

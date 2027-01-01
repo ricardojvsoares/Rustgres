@@ -1,3 +1,4 @@
+import { nextAct } from "./acts";
 import { api, ApiFail, errorText, request, wordless, type Cell } from "./api";
 import { app, ask } from "./app.svelte";
 import { load } from "./load";
@@ -236,14 +237,6 @@ function cutOff(rows: Cell[][]): string | undefined {
   if (!short) return undefined;
   const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
   return `${values} loaded only in part, and would be cut off in the file.`;
-}
-
-/** Aborted as soon as the user presses a key or clicks. A key that is still held is not a new one. */
-function nextAct(): AbortSignal {
-  const act = new AbortController();
-  const went = (event: Event) => (event as KeyboardEvent).repeat || act.abort();
-  for (const type of ["keydown", "pointerdown"]) addEventListener(type, went, { capture: true, signal: act.signal });
-  return act.signal;
 }
 
 /** Adds to a message that is still there, because that can be about another file. */

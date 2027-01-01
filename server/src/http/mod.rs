@@ -17,6 +17,8 @@ use axum::{
 };
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Changes that could be reviewed can be applied. That request has the digest as well.
+const APPLY_BODY_LIMIT: usize = BODY_LIMIT + 1024;
 /// For requests from people who have not logged in.
 const LOGIN_BODY_LIMIT: usize = 16 * 1024;
 
@@ -59,7 +61,10 @@ pub fn router(state: AppState) -> Router {
         .route("/tabs/{id}/explain", post(tabs::explain))
         .route("/tabs/{id}/table", post(tabs::table))
         .route("/tabs/{id}/edits/preview", post(tabs::preview_edits))
-        .route("/tabs/{id}/edits/apply", post(tabs::apply_edits))
+        .route(
+            "/tabs/{id}/edits/apply",
+            post(tabs::apply_edits).layer(DefaultBodyLimit::max(APPLY_BODY_LIMIT)),
+        )
         .route("/tabs/{id}/connect", post(tabs::connect))
         .route("/tabs/{id}/cancel", post(tabs::cancel))
         .route("/tabs/{id}/disconnect", post(tabs::disconnect))

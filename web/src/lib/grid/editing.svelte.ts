@@ -63,6 +63,8 @@ export class Editing {
       return;
     }
     await this.cells.load(top, bottom, "Nothing was changed");
+    // It would not show the change, which would be lost when the others are applied.
+    if (this.of.table!.review) throw new Error("Nothing was changed, because the review was opened meanwhile.");
     return { top, bottom, left, right };
   }
 

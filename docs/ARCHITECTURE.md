@@ -95,9 +95,13 @@ copies them.
 that starts a transaction of its own must always end it, also when the browser
 is gone.
 
-**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, the user
-reviews it, and the same SQL comes back. If it differs, nothing runs. All of it
-is one transaction, and each statement must affect exactly one row.
+**Editing.** The browser sends changes, `pg/edit.rs` writes the SQL, and the user
+reviews it. To apply it, the browser sends the changes again with a digest of
+that SQL and of where it goes. If the server now writes other statements, or the
+connection leads to another database, nothing runs. All of it is one transaction,
+and each statement must affect exactly one row. It can be stopped until Postgres
+has saved. When the connection is lost during `COMMIT`, nobody knows the end. The
+page says so until the rows are read again.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and
@@ -206,6 +210,12 @@ can know whether the rows were saved, it says so. `ImportState` belongs to the t
 so an import goes on while another tab is shown. The rest of the page knows only
 the interface `Importing`, and downloads the screen when it is opened.
 `lib/files.ts` decides what happens to a file that is dropped on the page.
+
+**Leaving.** Logging out, deleting a connection and closing a tab first stop what is
+being applied or imported, and wait up to five seconds for it. `lib/farewell.ts` then
+says how the changes ended, because no review is left that could. While a logout or a
+deletion goes on, `lib/leaving.svelte.ts` lets nothing new begin on those connections.
+Anything else that writes and can outlast its tab has to ask it too.
 
 **A new kind of tab** needs an entry in the `View` type in `lib/tab.svelte.ts` and
 in `openView` in `lib/tabs.svelte.ts`, a lazy import in `VIEWS` in

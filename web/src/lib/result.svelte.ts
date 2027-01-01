@@ -23,6 +23,8 @@ export interface GridTools {
   deleteRows: () => void;
   setNull: () => void;
   undo: () => void;
+  /** Whether a cell is being edited. Its text is not staged yet. */
+  isEditing: () => boolean;
   copy: () => void;
   view: () => void;
   sort: (descending: boolean) => void;
