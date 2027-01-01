@@ -366,6 +366,12 @@ other sites.
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that
   you opened.
+- **A change reaches only the row that you saw.** Rustgres finds it by its key, its
+  place in the table and the transaction that wrote it. So a change is refused when
+  somebody else changed the row, or when `CLUSTER` or `VACUUM FULL` has moved it. It
+  is also refused when Postgres reads the key as another value than the one it was
+  written from. That can happen when `extra_float_digits` is below 1, or
+  `DateStyle` is not `ISO`.
 - **Replacing the rows of a table can change other tables**, when their foreign
   keys delete or clear the rows that refer to it. Rustgres names those tables
   before you confirm.

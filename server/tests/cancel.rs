@@ -12,7 +12,7 @@ use common::{
 use rustgres::{
     pg::{
         connect::ConnConfig,
-        edit::ApplyFail,
+        edit::{ApplyFail, EditSql},
         event::{Event, FailKind, PgFail, Tx},
         export::{Choices, Format},
         exports::{Order, Part},
@@ -775,6 +775,20 @@ async fn no_changes_are_applied_in_doubt() {
     .await;
 }
 
+/// It is asked after a change was refused, and is no exception. Its statement could be stopped instead
+/// of the one that the request was for.
+#[tokio::test]
+async fn a_question_about_a_row_is_not_asked_in_doubt() {
+    both(|db| async move {
+        let between = Between::new(db, SslMode::Disable).await;
+        let s = between.session().await;
+        between.stop_late(&s, ENDS).await.1.await.unwrap().unwrap_err();
+        assert!(!s.finds("select 1").await);
+        assert!(s.is_lost());
+    })
+    .await;
+}
+
 /// Nobody waits for the server, whatever the tab was doing.
 #[tokio::test]
 async fn closing_a_tab_does_not_wait_for_a_late_request() {
@@ -1154,9 +1168,10 @@ type Told = (Option<usize>, FailKind, String);
 
 fn applying(session: &Arc<Session>, statements: &[&str]) -> JoinHandle<Result<(), Told>> {
     let session = session.clone();
-    let statements: Vec<String> = statements.iter().map(|&s| s.to_owned()).collect();
+    let statements = statements.iter().map(|&s| s.to_owned()).collect();
+    let script = EditSql { statements, rewritten: None };
     tokio::spawn(async move {
-        session.apply(&statements).await.map_err(|fail| match fail {
+        session.apply(&script).await.map_err(|fail| match fail {
             ApplyFail::Error { index, error } => (index, error.kind, error.message),
             other => panic!("{other:?}"),
         })
@@ -1219,6 +1234,22 @@ async fn changes_are_asked_to_stop_again() {
         let fail = timeout(LATE, applying).await.expect("it must be stopped").unwrap();
         assert_eq!(fail.unwrap_err().1, FailKind::Cancelled);
         assert_eq!(applied(&client).await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_question_about_a_row_is_asked_to_stop_again() {
+    both(|db| async move {
+        let client = db.client().await;
+        let between = Between::new(db, SslMode::Prefer).await;
+        let s = between.session().await;
+        let asked = s.clone();
+        let asked = tokio::spawn(async move { asked.finds("select pg_sleep(60)").await });
+        until(&client, &sleeping(1)).await;
+        between.be_silent(1);
+        let _ = s.cancel().await;
+        assert!(!timeout(LATE, asked).await.expect("it must be stopped").unwrap());
     })
     .await;
 }

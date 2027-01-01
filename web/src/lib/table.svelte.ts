@@ -222,8 +222,8 @@ export class Table {
   }
 
   /**
-   * A row that Postgres has, or `null` while it is not loaded. The key alone does not tell rows apart, because
-   * those of tables that inherit from this one can have the same. Then `xmin` also says where the row is.
+   * A row that Postgres has, or `null` while it is not loaded. The key alone does not tell rows apart: two can look
+   * the same, and those of tables that inherit from this one can have the same. So `xmin` also says where the row is.
    */
   private stored(result: Result, row: number): (StoredRow & { id: string }) | null {
     const cells = result.row(row - this.inserts.length);
