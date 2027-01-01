@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { ApiFail, type PgFail } from "../api";
 import { Unreadable, type Part } from "./decode";
 import { Transfer, type End, type Now, type Outcome } from "./transfer";
@@ -121,12 +121,17 @@ test("a file without rows is finished too", async () => {
   expect(server.log).toEqual(["finish"]);
 });
 
+afterEach(() => void vi.useRealTimers());
+
 test("a lost request or answer neither loses rows nor sends them twice", async () => {
+  // These are many short waits, and a real one can take much longer than it should.
+  vi.useFakeTimers();
   for (const fates of [["lost"], ["unanswered"], ["lost", "unanswered"], ["unanswered", "lost"], ["lost", "lost", "unanswered"], [200], [524, 500]] as Fate[][]) {
     for (const which of ["part 0", "part 1", "part 2"]) {
       const server = new Server();
       server.fates = { [which]: [...fates] };
       const { end, told } = start(server);
+      await vi.runAllTimersAsync();
       expect(saved(await end), `${which}: ${fates}`).toEqual([3, false]);
       expect(server.parts).toEqual(["a", "b", "c"]);
       expect(told.some((now) => now.waiting)).toBe(true);

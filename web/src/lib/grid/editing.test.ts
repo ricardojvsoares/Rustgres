@@ -226,11 +226,23 @@ test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are written at o
   const names = Array.from({ length: columns }, (_, i) => `c${i}`);
   table.meta = { ...table.meta!, primaryKey: ["c0"], columns: names.map((name) => ({ name, writable: true })) as never };
   result.finish(Array.from({ length: rows }, (_, i) => [String(i), ...names.slice(1).map(() => "x"), "7"]), "all", rows, 1, true);
-  const line = Object.fromEntries(names.slice(1).map((name) => [name, "y"]));
-  const began = performance.now();
+  // Seconds would say more about the computer. Once each cell was an operation of its own, which copied all others.
+  let reads = 0;
+  const line = new Proxy(Object.fromEntries(names.slice(1).map((name) => [name, "y"])), {
+    get: (of, name) => (reads++, Reflect.get(of, name) as unknown),
+  });
+  const { set } = Map.prototype;
+  let puts = 0;
+  Map.prototype.set = function (key, value) {
+    puts++;
+    return set.call(this, key, value) as typeof this;
+  };
   table.write(result, 0, Array.from({ length: rows }, () => line));
-  expect(performance.now() - began).toBeLessThan(2000);
+  Map.prototype.set = set;
   expect(table.count).toBe(rows);
+  expect(reads).toBe(rows * (columns - 1));
+  // A few for each row and column, and not all rows for each of them.
+  expect(puts).toBeLessThan(10 * (rows + columns));
 });
 
 test("a column can have the name of what every object has", () => {
