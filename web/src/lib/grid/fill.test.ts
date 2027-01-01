@@ -10,7 +10,7 @@ import { GridState } from "./state.svelte";
 vi.mock("../app.svelte", () => ({ app: { notice: null, remark: null }, ask: vi.fn(), report: vi.fn() }));
 vi.mock("../preferences.svelte", () => ({ preferences: { nullText: "NULL" } }));
 
-const column = (name: string, more = {}) => ({ name, typeName: "text", nullable: true, default: null, writable: true, ...more });
+const column = (name: string, more = {}) => ({ name, typeName: "text", nullable: true, default: null, writable: true, made: false, ...more });
 /** `id` cannot be NULL, and Postgres computes `g`. */
 const COLUMNS = [column("id", { nullable: false }), column("a"), column("b"), column("g", { writable: false })];
 const row = (id: number | string) => [String(id), `a${id}`, `b${id}`, "g"];
@@ -437,9 +437,11 @@ test("new rows are duplicated too, and what has no value yet has none again", as
 test("a key that Postgres can count or make is left to it", async () => {
   const key = (more: object) => [column("id", { nullable: false, ...more }), column("a", { default: "'x'" })];
   for (const [more, values, remark] of [
-    [{ default: "gen_random_uuid()" }, { a: null }, null],
-    // An identity has no default. The rows say that something fills it.
-    [{ fill: "sequence" }, { a: null }, null],
+    [{ default: "gen_random_uuid()", made: true }, { a: null }, null],
+    // An identity has no default.
+    [{ made: true }, { a: null }, null],
+    // It would be another key, and nobody would know.
+    [{ default: "'eu'" }, { id: "1", a: null }, "Change id in the new row before you apply, because two rows cannot have the same key."],
     [{ writable: false }, { a: null }, "Duplicated without id, because Postgres sets this column itself."],
   ] as const) {
     show([["1", null]], { columns: key(more) });
@@ -456,10 +458,14 @@ test("only a key that nothing makes unique has to be changed", async () => {
   await grid.duplicate();
   expect(staged()[0]).toEqual([{ shop: "s", nr: "1", a: "x" }]);
   expect(app.remark).toBe("Change shop or nr in the new row before you apply, because two rows cannot have the same key.");
-  show([["s", "1", "x"]], { columns: [columns[0]!, column("nr", { default: "nextval('n')" }), columns[2]!], primaryKey: ["shop", "nr"] });
+  show([["s", "1", "x"]], { columns: [columns[0]!, column("nr", { made: true }), columns[2]!], primaryKey: ["shop", "nr"] });
   await grid.duplicate();
   expect(staged()[0]).toEqual([{ shop: "s", a: "x" }]);
-  expect(app.remark).toBeNull();
+  expect(app.remark).toBe("Of the key, shop is copied, and Postgres makes nr.");
+  show([["s", "1", "x"]], { columns: [column("shop", { default: "'eu'" }), column("nr", { writable: false, made: true }), column("a")], primaryKey: ["shop", "nr", "a"] });
+  await grid.duplicate();
+  expect(staged()[0]).toEqual([{ shop: "s", a: "x" }]);
+  expect(app.remark).toBe("Duplicated without nr, because Postgres sets this column itself. Of the key, shop and a are copied, and Postgres makes nr.");
 });
 
 test("rows that are to be deleted are not duplicated", async () => {
@@ -474,7 +480,7 @@ test("rows that are to be deleted are not duplicated", async () => {
 });
 
 test("only the long values that a new row needs are read", async () => {
-  const columns = [column("id", { default: "x()" }), column("a"), column("b"), column("g", { writable: false })];
+  const columns = [column("id", { default: "x()", made: true }), column("a"), column("b"), column("g", { writable: false })];
   show([["1", "a", "b", "g"], [long(9000), long(9000), "b", long(9000)], ["3", long(9000), "b", "g"], ["4", "a", long(9000), "g"]], { columns });
   // It was the second row's id that is long, so it has no key to be told by. Deleting the third one is enough here.
   table.remove(result, 2, 2);

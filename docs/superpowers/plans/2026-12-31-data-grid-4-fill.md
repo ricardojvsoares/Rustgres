@@ -4,7 +4,7 @@
 
 **Goal:** Step 4 of the [data grid design](../specs/2026-12-24-data-grid-design.md): copy the top row of a selection down, write one value to all selected cells, and add rows with the values of others.
 
-**Architecture:** Only the page changes. Step 3 brought everything these actions need: limits, loading what is missing, "Stop", the checks after a wait, and `Table.write`, which stages any number of cells as one operation. That part of `grid/paste.ts` moves to `grid/action.ts`, and pasting becomes one of its users. "Set NULL" becomes another, because the design wants the same rules for it.
+**Architecture:** Almost only the page changes. Step 3 brought everything these actions need: limits, loading what is missing, "Stop", the checks after a wait, and `Table.write`, which stages any number of cells as one operation. That part of `grid/paste.ts` moves to `grid/action.ts`, and pasting becomes one of its users. "Set NULL" becomes another, because the design wants the same rules for it.
 
 **Branch:** `feature/data-grid-4-fill`, from `feature/data-grid-3b-paste`. Released only together with step 5, because undo still knows single cells and rows.
 
@@ -12,7 +12,7 @@
 
 - Everything is staged with one `Table.write`, or nothing is. Then step 5 can take it back as one step.
 - Nothing is guessed. What is left out is said, once for all reasons.
-- No new dependency, no new button in the toolbar, no change to the server.
+- No new dependency, no new button in the toolbar. The server only tells which columns Postgres makes anew.
 - The first page load stays under 300 KB. The grid is not in it.
 
 ## Decisions: what each action does
@@ -38,12 +38,21 @@
 | NULL into a NOT NULL column | New row: "default". Stored row: NULL is staged, and Postgres refuses it | As before it | Cannot be in a stored row |
 | A cell of a new row that has no value yet | New rows below get none either. Stored rows cannot: they keep theirs, and a message names the column | | The new row has none either |
 | NULL in a column with a default | NULL | NULL | NULL, and not the default |
-| A primary key | Copied like any value. Postgres refuses it if it is there twice | As before it | Left to Postgres when the column has a default or counts up. Else copied. When no key column was left to Postgres, a message says which must be changed |
+| A primary key | Copied like any value. Postgres refuses it if it is there twice | As before it | Left to Postgres when it makes another value each time. Else copied. A message says which must be changed, or, when Postgres makes only a part of the key, which were copied |
 | Values that are here only in part | Read in full, up to 500 | None | Read in full, up to 500 |
 | The result is closed, and such a value is among them | Nothing happens | | Nothing happens |
 | Only one row is selected | The message says what to select. The menu entry is disabled | One cell or more | |
 | The value that the database has | No change is staged. A long value cannot be compared, so it is one | As before it | |
 | The user goes on while it waits | See the table in the plan of step 3, under "What happens while an action waits" | The same | The same |
+
+**Which key columns Postgres makes.** An identity, and a column whose default calls a volatile function, such as `nextval`, `gen_random_uuid` or `random`. So says the catalog of Postgres, and the server asks for it together with the columns. The functions can be anywhere in the default, also in a cast or behind an operator, and the default can be that of a domain. A key with any other default is copied, or the new row would silently get another one: with `primary key (region text default 'eu', nr int)`, the copy of `('us', 5)` was saved as `('eu', 5)`. `now()` and `CURRENT_DATE` do not count, because they give the same value to all rows of a transaction.
+
+Not seen are:
+
+- A function that somebody wrote is volatile unless it says otherwise. If it gives the same value each time, the key is left to it all the same. The message about a part of the key names the column. If the function is the whole key, Postgres refuses the second row.
+- A function that calls itself stable or immutable although it makes new values. Its key is copied, and the message says that it must be changed.
+- A trigger that sets the key. The same message appears, and the trigger still has the last word.
+- A key column that is computed from others has no message of its own. Postgres refuses the row when nothing else makes the key another one.
 
 **A value that was typed is not lost.** If "Set all" fails, because of a limit, "Stop" or a lost connection, the message says so and the editor opens again with the text. It does not when the user went on elsewhere, or when the rows moved: then it would stand in another cell. Nor when the user has written to that cell since, because `Enter` would undo that.
 

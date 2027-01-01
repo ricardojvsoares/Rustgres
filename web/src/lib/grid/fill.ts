@@ -92,10 +92,10 @@ export async function duplicate(grid: GridState, before: Promise<void>) {
     if (!rows.length) {
       throw new Error(`Nothing was duplicated, because ${removed === 1 ? "this row is" : "all of these rows are"} marked as deleted.`);
     }
-    /** Whether Postgres gives this key column a value of its own. An identity has no default, but the rows say so. */
-    const isMade = (i: number) => !columns[i]!.writable || columns[i]!.default !== null || !!at.result.columns[i]!.fill;
-    const keys = columns.map((_, i) => i).filter((i) => primaryKey.includes(columns[i]!.name));
-    const places = range(0, width).filter((i) => columns[i]!.writable && !(keys.includes(i) && isMade(i)));
+    const keys = primaryKey.map((name) => columns.find((column) => column.name === name)!);
+    // Any other default would silently give another key than the one that was copied.
+    const [made, copied] = [keys.filter((key) => key.made), keys.filter((key) => !key.made && key.writable)];
+    const places = range(0, width).filter((i) => columns[i]!.writable && !made.includes(columns[i]!));
     const values = await valuesOf(grid, DUPLICATE, rows, places, 1, signal);
     checkSource(grid, DUPLICATE, at, range(top, bottom + 1), places);
     const lines = values.map((row) => {
@@ -107,9 +107,11 @@ export async function duplicate(grid: GridState, before: Promise<void>) {
     const height = rows.length;
     const remarks: string[] = [];
     if (removed) remarks.push(`${number(removed)} ${removed === 1 ? "row is marked as deleted and was" : "rows are marked as deleted and were"} not duplicated.`);
-    if (!keys.some(isMade)) {
-      const names = primaryKey.join(" or ");
-      remarks.push(`Change ${names} in the new ${height === 1 ? "row" : "rows"} before you apply, because two rows cannot have the same key.`);
+    const names = (of: typeof keys, word: string) => of.map(({ name }) => name).join(` ${word} `);
+    if (copied.length && made.length) {
+      remarks.push(`Of the key, ${names(copied, "and")} ${copied.length === 1 ? "is" : "are"} copied, and Postgres makes ${names(made, "and")}.`);
+    } else if (copied.length) {
+      remarks.push(`Change ${names(copied, "or")} in the new ${height === 1 ? "row" : "rows"} before you apply, because two rows cannot have the same key.`);
     }
     const said = `${number(height)} ${height === 1 ? "row" : "rows"} duplicated.`;
     return { top: cells.lead, left: 0, height, width, added: height, lines, remarks, said, select: true };

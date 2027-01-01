@@ -206,6 +206,7 @@ export interface TableMeta {
   schema: string;
   name: string;
   kind: string;
-  columns: { name: string; typeName: string; nullable: boolean; default: string | null; writable: boolean }[];
+  /** `made` when Postgres makes another value for each row that has none. */
+  columns: { name: string; typeName: string; nullable: boolean; default: string | null; writable: boolean; made: boolean }[];
   primaryKey: string[];
 }

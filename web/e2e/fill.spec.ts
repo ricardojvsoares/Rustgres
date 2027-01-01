@@ -261,6 +261,27 @@ test("a key that was copied has to be changed first", async ({ workspace: page, 
   expect(await backend.sql("select * from prices order by nr")).toEqual([["a", "1", "1.50"], ["a", "2", "1.50"]]);
 });
 
+test("a part of a key is left to Postgres only when it makes another value each time", async ({ workspace: page, backend }) => {
+  await open(page, backend, `create table offices(region text default 'eu', day date default current_date, nr int, name text, primary key (region, day, nr));
+    insert into offices values ('us', '2020-01-01', 5, 'of us')`, "offices");
+  await at(page, 0, 3).click();
+  await command(page, "Duplicate rows");
+  await expect(remark(page)).toContainText("Change region or day or nr in the new row before you apply");
+  await at(page, 0, 2).dblclick();
+  await one(page).fill("6");
+  await page.keyboard.press("Enter");
+  await apply(page);
+  expect(await backend.sql("select * from offices order by nr")).toEqual([["us", "2020-01-01", "5", "of us"], ["us", "2020-01-01", "6", "of us"]]);
+
+  await open(page, backend, `create sequence counter start 100; create domain counted as int default nextval('counter');
+    create table parts(region text default 'eu', nr counted, name text, primary key (region, nr)); insert into parts values ('us', 5, 'of us')`, "parts");
+  await at(page, 0, 2).click();
+  await command(page, "Duplicate rows");
+  await expect(remark(page)).toContainText("Of the key, region is copied, and Postgres makes nr.");
+  await apply(page);
+  expect(await backend.sql("select * from parts order by nr")).toEqual([["us", "5", "of us"], ["us", "100", "of us"]]);
+});
+
 test("the whole menu can be reached in a small window", async ({ workspace: page, backend }) => {
   await open(page, backend);
   await page.setViewportSize({ width: 800, height: 420 });

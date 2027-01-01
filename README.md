@@ -159,7 +159,8 @@ pasted, and Rustgres says how much is left.
 
 `Ctrl+D` copies the first selected row to those below it. `Ctrl+Enter` writes what
 you typed to all selected cells. **Duplicate rows** in the menu of a cell adds new
-rows with the same values, and leaves the key to Postgres if it makes one.
+rows with the same values. Only a key that Postgres makes anew each time, such as a
+number that counts up, is left to it. Rustgres says when you have to change the key.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/edit-dark.png">

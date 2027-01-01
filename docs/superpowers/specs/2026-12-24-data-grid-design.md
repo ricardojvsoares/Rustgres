@@ -96,8 +96,10 @@ number with too many decimals.
 | Duplicate rows | Menu, `Ctrl+K` | Adds new rows with the same values, hidden columns included |
 
 These, and "Set NULL", treat read-only columns and deleted rows as pasting does.
-A duplicate leaves key columns with a default or identity to Postgres. Other key
-columns are copied, and must be changed before applying.
+A duplicate leaves those key columns to Postgres for which it makes another value
+each time: an identity, or a default that calls a function such as `nextval`. Other
+key columns are copied. A message names them, and says when they must be changed
+before applying.
 
 ## Limits
 
