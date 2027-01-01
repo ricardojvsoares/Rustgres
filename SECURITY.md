@@ -26,6 +26,8 @@ Only the latest release gets security fixes.
 - The passwords, private keys and passphrases of SSH servers are encrypted and
   never sent to the browser. They are only used for the host, port and user they
   were saved for, and only after the server has shown the key that you confirmed.
+  Behind a jump host, they are also only used while the whole way there is the
+  same.
 - Data in your tables cannot run as code in the page.
 
 Reports that break one of these are the most valuable.
@@ -41,7 +43,7 @@ to deal with them:
 - Anyone who is logged in can use a saved SSH login to try to reach any host and
   port behind that SSH server, without knowing its key or password. The database
   password does not go along. Only the SSH server can limit this, with
-  `permitopen`.
+  `permitopen`. The same is true of each jump host.
 - The passphrase of a private key is stored beside it. Whoever has the data and
   the encryption key can use both.
 - The generated encryption key is stored beside the data, unless you supply

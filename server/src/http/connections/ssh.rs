@@ -7,11 +7,12 @@ use crate::{
         tunnel::{self, Login, SshServer, TunnelFail, host_key},
     },
     secret::Secret,
-    store::{SavedSsh, Secrets, SshLogin},
+    store::{SavedConnection, SavedSsh, Secrets, SshLogin, SshSecrets},
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
+use std::iter;
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -29,10 +30,16 @@ pub struct SshForm {
     private_key: Option<Secret>,
     #[serde(default)]
     passphrase: Option<Secret>,
-    /// The whole key of the server. `None` means the saved one, if the address is the same.
+    /// The whole key of the server. `None` means the saved one, if the way to it is the same.
     #[serde(default)]
     approved_key: Option<String>,
+    /// The jump host before it.
+    #[serde(default)]
+    through: Option<Box<SshForm>>,
 }
+
+/// More are not needed, and each one takes its time.
+const JUMPS: usize = 2;
 
 /// Tells a field that is `null` from one that is missing, which `default` then makes `None`.
 pub fn present<'de, D: Deserializer<'de>>(
@@ -43,85 +50,167 @@ pub fn present<'de, D: Deserializer<'de>>(
 
 impl SshForm {
     pub fn check(&mut self) -> Result<()> {
-        for (label, value) in [("host", &mut self.host), ("user", &mut self.user)] {
-            *value = value.trim().to_owned();
-            if value.is_empty() {
-                return Err(ApiError::invalid(format!("Enter the {label} of the SSH server.")));
-            }
+        let servers = iter::successors(Some(&*self), |server| server.through.as_deref()).count();
+        if servers > JUMPS + 1 {
+            return Err(ApiError::invalid("There can be two jump hosts at most."));
         }
-        if self.port == 0 {
-            return Err(ApiError::invalid("Enter a port of the SSH server from 1 to 65535."));
-        }
+        self.check_way(true)?;
         Ok(())
     }
 
-    /// The new settings, and only those secrets that the chosen way to log in needs.
-    pub fn apply(&self, saved: Option<&SavedSsh>) -> Result<(SavedSsh, Secrets)> {
-        let approved = match &self.approved_key {
-            Some(key) => Some(host_key::read(key).map_err(ApiError::invalid)?),
-            None => saved
-                .filter(|saved| (&saved.host, saved.port) == (&self.host, self.port))
-                .and_then(|saved| saved.approved.clone()),
+    /// Returns how many servers there are up to this one.
+    fn check_way(&mut self, is_last: bool) -> Result<usize> {
+        let number = match &mut self.through {
+            Some(before) => before.check_way(false)? + 1,
+            None => 1,
         };
-        let ssh = SavedSsh {
+        let name = named((!is_last).then_some(number));
+        for (label, value) in [("host", &mut self.host), ("user", &mut self.user)] {
+            *value = value.trim().to_owned();
+            if value.is_empty() {
+                return Err(ApiError::invalid(format!("Enter the {label} of {name}.")));
+            }
+        }
+        if self.port == 0 {
+            return Err(ApiError::invalid(format!("Enter a port of {name} from 1 to 65535.")));
+        }
+        Ok(number)
+    }
+
+    /// The new settings, and by position only those secrets that the chosen ways to log in need.
+    pub fn apply(&self, saved: Option<&SavedSsh>) -> Result<(SavedSsh, Vec<SshSecrets>)> {
+        let (through, before) = match &self.through {
+            Some(server) => {
+                let (server, secrets) = server.apply(saved)?;
+                (Some(Box::new(server)), secrets)
+            }
+            None => (None, Vec::new()),
+        };
+        let mut ssh = SavedSsh {
             host: self.host.clone(),
             port: self.port,
             user: self.user.clone(),
             login: self.login,
-            approved,
+            approved: None,
             has_password: false,
             has_private_key: false,
             has_passphrase: false,
+            through,
+        };
+        ssh.approved = match &self.approved_key {
+            Some(key) => Some(host_key::read(key).map_err(ApiError::invalid)?),
+            None => {
+                let mut servers = saved.into_iter().flat_map(SavedSsh::back);
+                servers.find(|saved| saved.is_same_place(&ssh)).and_then(|it| it.approved.clone())
+            }
         };
         let secrets = match self.login {
             SshLogin::Password => {
-                Secrets { ssh_password: self.password.clone(), ..Secrets::default() }
+                SshSecrets { password: self.password.clone(), ..SshSecrets::default() }
             }
-            SshLogin::Key => Secrets {
+            SshLogin::Key => SshSecrets {
+                password: None,
                 private_key: self.private_key.clone(),
                 passphrase: self.passphrase.clone(),
-                ..Secrets::default()
             },
         };
-        Ok((ssh, secrets))
+        Ok((ssh, iter::once(secrets).chain(before).collect()))
     }
+}
+
+/// One of the servers on the way to a database.
+pub struct Hop<'a> {
+    pub position: usize,
+    /// Its number, if it is a jump host. The first one is called first.
+    pub jump: Option<usize>,
+    pub server: &'a SavedSsh,
+}
+
+impl Hop<'_> {
+    pub fn name(&self) -> String {
+        named(self.jump)
+    }
+}
+
+fn named(jump: Option<usize>) -> String {
+    jump.map_or("the SSH server".into(), |number| format!("jump host {number}"))
+}
+
+/// The servers of a connection, in the order in which they are called.
+pub fn way(connection: &SavedConnection) -> Vec<Hop<'_>> {
+    let servers = connection.ssh.iter().flat_map(SavedSsh::back).enumerate();
+    let mut way: Vec<_> = servers
+        .map(|(position, server)| {
+            let jump = (position > 0).then(|| server.back().count());
+            Hop { position, jump, server }
+        })
+        .collect();
+    way.reverse();
+    way
 }
 
 fn is_given(secret: &Option<Secret>) -> bool {
     secret.as_ref().is_some_and(|secret| !secret.expose().is_empty())
 }
 
-/// Checks that there is something to log in with. Whether a saved secret may be used is checked
-/// before.
-pub fn check_complete(new: &SavedSsh, given: &Secrets, saved: Option<&SavedSsh>) -> Result<()> {
-    let saved = saved.filter(|saved| new.is_same_login(saved));
-    let (given, is_saved, message) = match new.login {
-        SshLogin::Password => (
-            &given.ssh_password,
-            saved.is_some_and(|saved| saved.has_password),
-            "Enter the password of the SSH server.",
-        ),
-        SshLogin::Key => (
-            &given.private_key,
-            saved.is_some_and(|saved| saved.has_private_key),
-            "Enter the private key.",
-        ),
-    };
-    let is_there = is_given(given) || given.is_none() && is_saved;
-    if is_there { Ok(()) } else { Err(ApiError::invalid(message)) }
+/// Checks that there is something to log in with to each server. Whether a saved secret may be used is
+/// checked before.
+pub fn check_complete(
+    new: &SavedConnection,
+    given: &Secrets,
+    saved: Option<&SavedConnection>,
+) -> Result<()> {
+    for hop in way(new) {
+        let mut servers = saved.and_then(|it| it.ssh.as_ref()).into_iter().flat_map(SavedSsh::back);
+        let saved = servers.find(|saved| hop.server.is_same_login(saved));
+        let given = given.ssh(hop.position);
+        let (given, is_saved, what) = match hop.server.login {
+            SshLogin::Password => {
+                (given.password, saved.is_some_and(|saved| saved.has_password), "password")
+            }
+            SshLogin::Key => {
+                (given.private_key, saved.is_some_and(|saved| saved.has_private_key), "private key")
+            }
+        };
+        if !(is_given(&given) || given.is_none() && is_saved) {
+            return Err(ApiError::invalid(match (hop.server.login, hop.jump) {
+                (SshLogin::Key, None) => "Enter the private key.".into(),
+                _ => format!("Enter the {what} of {}.", hop.name()),
+            }));
+        }
+    }
+    Ok(())
 }
 
-/// Opens a private key, only to see that this works.
-pub async fn check_key(key: &Secret, passphrase: &Option<Secret>) -> Result<()> {
-    let passphrase = passphrase.clone().filter(|_| is_given(passphrase));
-    let read = tunnel::read_key(key.clone(), passphrase).await;
-    read.map(|_| ()).map_err(|fail| ApiError::invalid(fail.message))
+/// Checks that somebody has confirmed who each server is.
+pub fn check_approved(settings: &SavedConnection) -> Result<()> {
+    let way = way(settings);
+    let Some(hop) = way.iter().find(|hop| hop.server.approved.is_none()) else { return Ok(()) };
+    let name = hop.name();
+    let message = format!("Test the connection first, and confirm the key of {name}.");
+    Err(ApiError::new(StatusCode::BAD_REQUEST, "test_first", message))
+}
+
+/// Opens the private keys, by position, only to see that this works.
+pub async fn check_keys(settings: &SavedConnection, secrets: &[SshSecrets]) -> Result<()> {
+    for hop in way(settings) {
+        let Some(secrets) = secrets.get(hop.position) else { continue };
+        let Some(key) = &secrets.private_key else { continue };
+        let passphrase = secrets.passphrase.clone().filter(|_| is_given(&secrets.passphrase));
+        let read = tunnel::read_key(key.clone(), passphrase).await;
+        read.map_err(|fail| ApiError::invalid(tunnel::about(hop.jump, fail.message)))?;
+    }
+    Ok(())
 }
 
 /// Turns an unknown key into the question whether it is the right one. Whoever says yes sends the
 /// same request again, with this key as the approved one.
 pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
-    let TunnelFail::UnknownKey { key, message } = fail else { return PgFail::from(fail).into() };
+    let TunnelFail::UnknownKey { key, message, jump } = fail else {
+        return PgFail::from(fail).into();
+    };
+    let way = server.way();
+    let server = way.iter().find(|(number, _)| *number == jump).map_or(server, |(_, it)| it);
     let shown = host_key::show(&key);
     let question = json!({
         "host": server.host,
@@ -130,6 +219,7 @@ pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
         "fingerprint": shown.fingerprint,
         "key": host_key::write(&key),
         "previous": server.approved.as_ref().map(host_key::show),
+        "jump": jump,
     });
     let code = match server.approved {
         Some(_) => "ssh_key_changed",
@@ -139,15 +229,27 @@ pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
     ApiError { beside, ..ApiError::new(StatusCode::CONFLICT, code, message) }
 }
 
-/// The way to a server whose secrets are all there.
-pub fn server(ssh: SavedSsh, secrets: Secrets) -> SshServer {
+/// The way to a server whose secrets are all there, by position.
+pub fn server(ssh: SavedSsh, secrets: Vec<SshSecrets>) -> SshServer {
+    reached_with(ssh, &mut secrets.into_iter())
+}
+
+fn reached_with(ssh: SavedSsh, all: &mut impl Iterator<Item = SshSecrets>) -> SshServer {
+    let secrets = all.next().unwrap_or_default();
     let or_empty = |secret: Option<Secret>| secret.unwrap_or_else(|| "".into());
     let login = match ssh.login {
-        SshLogin::Password => Login::Password(or_empty(secrets.ssh_password)),
+        SshLogin::Password => Login::Password(or_empty(secrets.password)),
         SshLogin::Key => Login::Key {
             key: or_empty(secrets.private_key),
             passphrase: secrets.passphrase.filter(|passphrase| !passphrase.expose().is_empty()),
         },
     };
-    SshServer { host: ssh.host, port: ssh.port, user: ssh.user, login, approved: ssh.approved }
+    SshServer {
+        host: ssh.host,
+        port: ssh.port,
+        user: ssh.user,
+        login,
+        approved: ssh.approved,
+        through: ssh.through.map(|before| Box::new(reached_with(*before, all))),
+    }
 }

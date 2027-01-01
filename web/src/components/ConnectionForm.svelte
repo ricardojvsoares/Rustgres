@@ -4,7 +4,7 @@
   import { app, refreshConnections } from "../lib/app.svelte";
   import { catalog } from "../lib/catalog.svelte";
   import { load } from "../lib/load";
-  import { confirmedKey, keyQuestion, needsKey, sshBody, sshFields, sshProblems, type KeyQuestion, type SshProblems } from "../lib/ssh";
+  import { confirmedKey, keyQuestion, knownKey, savedWay, sshBody, sshFields, sshProblems, ways, type Confirmed, type KeyQuestion, type SshProblems } from "../lib/ssh";
   import Brand from "./Brand.svelte";
 
   let { editing }: { editing: Connection | null } = $props();
@@ -34,13 +34,15 @@
   let first = $state<HTMLInputElement>();
 
   // svelte-ignore state_referenced_locally
-  const savedSsh = editing?.ssh;
+  const saved = savedWay(editing?.ssh);
   /** Whether the database is reached through an SSH server. What was written about it stays when this is turned off. */
-  let tunnel = $state(!!savedSsh);
-  let ssh = $state(sshFields(savedSsh));
-  let sshErrors = $state<SshProblems>({});
-  /** The last key that was confirmed here. It counts only for the address that showed it. */
-  let confirmed = $state.raw<KeyQuestion | null>(null);
+  let tunnel = $state(!!saved.length);
+  /** In the order in which they are called. All but the last one are jump hosts. */
+  let servers = $state(saved.length ? saved.map(sshFields) : [sshFields()]);
+  /** What is wrong with each of them. */
+  let sshErrors = $state<SshProblems[]>([]);
+  /** The keys that were confirmed here, the last one first. */
+  let confirmed = $state.raw<Confirmed[]>([]);
   /** The question whether a key is the right one, with what goes on after a yes. */
   let asked = $state.raw<{ key: KeyQuestion; error: ApiFail; again: () => void } | null>(null);
   let switched = $state<HTMLInputElement>();
@@ -48,11 +50,11 @@
   let downloads = $state(0);
   const part = $derived.by(() => {
     void downloads;
-    return tunnel ? load(() => import("./SshFields.svelte")) : null;
+    return tunnel ? load(() => import("./SshServers.svelte")) : null;
   });
 
   /** All that is sent about the connection. What is saved has to be the same that was tested. */
-  const content = () => ({ ...fields, ssh: tunnel ? sshBody(ssh, confirmed) : null });
+  const content = () => ({ ...fields, ssh: tunnel ? sshBody(servers, confirmed) : null });
   type Content = ReturnType<typeof content>;
 
   /** Aborted once the form is closed. What arrives later must not save anything. */
@@ -81,15 +83,13 @@
     if (isChoice && !(event instanceof KeyboardEvent && event.key === "Tab")) event.preventDefault();
   }
 
-  /** The file of a private key that is still being read. */
-  let file: Promise<void> | undefined;
-  /** A key that was confirmed here and not saved yet, or else the saved one. */
-  const known = $derived(confirmedKey(ssh, confirmed) ?? (needsKey(ssh, savedSsh, null) ? null : savedSsh!.approved));
+  /** The files of private keys that are still being read. */
+  let files: Promise<unknown> | undefined;
 
   $effect(() => first?.focus());
 
   /** What Rustgres itself connects to. */
-  const near = $derived(tunnel ? ssh : fields);
+  const near = $derived(tunnel ? servers[0]! : fields);
   const refusedLocally = $derived(failure?.pg?.kind === "refused" && LOCAL.includes(near.host.trim()));
 
   /** The server reads the address, which can take a while. Says whether it could be read. */
@@ -139,10 +139,11 @@
     if (!(fields.port >= 1 && fields.port <= 65535)) errors.port = "Enter a port from 1 to 65535.";
     if (!fields.database.trim()) errors.database = "Enter the database.";
     if (!fields.user.trim()) errors.user = "Enter the user.";
-    sshErrors = tunnel ? sshProblems(ssh, savedSsh) : {};
-    if (Object.keys({ ...errors, ...sshErrors }).length === 0) return true;
+    sshErrors = tunnel ? ways(servers).map((way, n) => sshProblems(way, saved, n < servers.length - 1 ? n + 1 : null)) : [];
+    const sshIsWrong = sshErrors.some((problems) => Object.keys(problems).length);
+    if (!Object.keys(errors).length && !sshIsWrong) return true;
     // These fields are downloaded, and until then nobody can see what is wrong with them.
-    if (Object.keys(sshErrors).length && !form.querySelector("#ssh-host")) {
+    if (sshIsWrong && !form.querySelector("#ssh-host")) {
       throw new Error("Nothing was sent, because the fields of the SSH server are not loaded yet.");
     }
     await focusProblem();
@@ -155,7 +156,7 @@
     success = "";
     work = "Connecting…";
     try {
-      await file;
+      await files;
       if ((await addressIsRead()) && (await isComplete())) await job(content());
     } catch (e) {
       if (closed.signal.aborted) return;
@@ -177,7 +178,10 @@
   async function enterAgain({ body }: ApiFail) {
     const { enterAgain = [] } = (body ?? {}) as { enterAgain?: string[] };
     if (enterAgain.includes("password")) errors.password = "Enter the password again.";
-    if (enterAgain.includes("ssh")) sshErrors.secret = "Enter it again.";
+    sshErrors = sshErrors.map((problems, n) => {
+      const isAsked = enterAgain.includes(n < servers.length - 1 ? `jump${n + 1}` : "ssh");
+      return isAsked ? { ...problems, secret: "Enter it again." } : problems;
+    });
     if (enterAgain.length) await focusProblem();
   }
 
@@ -185,22 +189,24 @@
     const { key, error, again } = asked!;
     asked = null;
     if (!yes) return void (failure = error);
-    confirmed = key;
+    confirmed = [{ key, way: servers.slice(0, key.jump ?? undefined).map(({ host, port }) => ({ host, port })) }, ...confirmed];
     again();
   }
 
   async function check(content: Content) {
     const { version } = await call<{ version: string }>("POST", "/connections/test", { ...content, id: editing?.id });
-    const unsaved = editing && content.ssh?.approvedKey;
-    success = `Connected to Postgres ${version}${unsaved ? ". Save the connection to keep the new key." : ""}`;
+    const unsaved = editing && tunnel ? ways(servers).filter((way) => confirmedKey(way, confirmed)).length : 0;
+    const keep = unsaved ? `. Save the connection to keep the new key${unsaved > 1 ? "s" : ""}.` : "";
+    success = `Connected to Postgres ${version}${keep}`;
   }
 
   const save = () =>
     attempt(async (content) => {
       if (editing) {
         const change = () => call("PUT", `/connections/${editing.id}`, content);
-        // Only a test can ask whether the key of an SSH server is the right one.
-        if (tunnel && needsKey(ssh, savedSsh, confirmed)) await check(content);
+        // Only a test can ask whether the key of an SSH server is the right one. The last one is known only if
+        // all before it are.
+        if (tunnel && !knownKey(servers, saved, confirmed)) await check(content);
         try {
           await change();
         } catch (e) {
@@ -372,8 +378,8 @@
       {#if part}
         {#await part}
           <p class="muted">Loading…</p>
-        {:then { default: SshFields }}
-          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} {busy} reading={(work) => (file = work)} />
+        {:then { default: SshServers }}
+          <SshServers bind:servers bind:problems={sshErrors} {saved} {confirmed} {busy} reading={(work) => (files = Promise.all([files, work]))} />
         {:catch error}
           <div class="message" role="alert">
             <p class="error">{errorText(error)}</p>

@@ -4,6 +4,7 @@ use common::{
     TestDb,
     app::{App, connected, form},
     both, collect,
+    ssh::way,
 };
 use rustgres::{
     pg::{
@@ -75,12 +76,19 @@ fn a_target_is_one_database_and_holds_no_secret() {
         default_schema: None,
         ssh: None,
     };
-    let through = |host: &str, port, user: &str, password: &str| {
+    let server = |host: &str, port, user: &str, password: &str| {
         let login = Login::Password(password.into());
-        let server =
-            SshServer { host: host.into(), port, user: user.into(), login, approved: None };
-        ConnConfig { ssh: Some(Arc::new(SharedTunnel::new(server))), ..base.clone() }
+        let (host, user) = (host.into(), user.into());
+        SshServer { host, port, user, login, approved: None, through: None }
     };
+    let behind = |servers: Vec<SshServer>| {
+        let ssh = Some(Arc::new(SharedTunnel::new(way(servers))));
+        ConnConfig { ssh, ..base.clone() }
+    };
+    let through =
+        |host: &str, port, user: &str, password| behind(vec![server(host, port, user, password)]);
+    let gate = || server("gate", 22, "ana", "hidden");
+    let jump = |host: &str, port, user: &str| server(host, port, user, "hidden");
     let targets = [
         base.clone(),
         ConnConfig { host: "db2".into(), ..base.clone() },
@@ -91,6 +99,14 @@ fn a_target_is_one_database_and_holds_no_secret() {
         through("gate2", 22, "ana", "hidden"),
         through("gate", 23, "ana", "hidden"),
         through("gate", 22, "ben", "hidden"),
+        // The same address can be another server from there.
+        behind(vec![jump("jump", 22, "ana"), gate()]),
+        behind(vec![jump("jump2", 22, "ana"), gate()]),
+        behind(vec![jump("jump", 23, "ana"), gate()]),
+        behind(vec![jump("jump", 22, "ben"), gate()]),
+        behind(vec![gate(), jump("jump", 22, "ana")]),
+        behind(vec![jump("jump", 22, "ana"), jump("jump2", 23, "ben"), gate()]),
+        behind(vec![jump("jump2", 23, "ben"), jump("jump", 22, "ana"), gate()]),
     ];
     let digests: HashSet<_> = targets.iter().map(|config| digest(&config.target())).collect();
     assert_eq!(digests.len(), targets.len());
@@ -103,6 +119,11 @@ fn a_target_is_one_database_and_holds_no_secret() {
     assert_eq!(
         targets[7].place(),
         "the database shop on db:5432 as the user ana, through ana@gate:23"
+    );
+    assert_eq!(
+        targets[14].place(),
+        "the database shop on db:5432 as the user ana, through ana@jump, then ben@jump2:23, then \
+         ana@gate"
     );
     // Whoever reads that it is another place also reads what is different.
     let places: HashSet<_> = targets.iter().map(ConnConfig::place).collect();
@@ -1241,6 +1262,18 @@ async fn a_misread_key_is_told_from_a_change_by_others() {
             assert_eq!(end, Some((code.into(), json!(1))), "{meanwhile}");
             assert_eq!(values(&db, "select a from t where b = 'mine'").await, [""; 0]);
         }
+
+        // The misread row gets the place of the one that was read, and that one has been moved.
+        client
+            .batch_execute(
+                "drop table t; create table t(k float8 primary key, a text, b text);
+                 insert into t values (0.3, 'first'), (0.30000000000000004, 'second')",
+            )
+            .await
+            .unwrap();
+        let meanwhile = "create index back on t(k desc); cluster t using back";
+        let end = change_after(&db, &["first"], meanwhile).await;
+        assert_eq!(end, Some(("row_conflict".into(), json!(0))));
 
         let s = db.session().await;
         for (query, found) in [("select 1", true), ("select 1 where false", false), ("select 1 / 0", false)] {
