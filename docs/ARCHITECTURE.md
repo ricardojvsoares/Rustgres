@@ -87,12 +87,18 @@ and each statement must affect exactly one row. It can be stopped until Postgres
 has saved. When the connection is lost during `COMMIT`, nobody knows the end. The
 page says so until the rows are read again.
 
-A row is identified by the table that holds it, its place there (`ctid`) and the
-transaction that wrote it (`xmin`), all as they were read. The key is not enough,
-also with `xmin`: its text can stand for another value than the one it was written
-from, because of `extra_float_digits`, `DateStyle` or `TimeZone`, and rows that were
-written together share `xmin`. The key is in the statement as well. People read it,
-and `CLUSTER` or `VACUUM FULL` can put another row into the same place.
+A row is identified by the table that holds it, its place there (`ctid`), the
+transaction that wrote it (`xmin`) and the file that the table is in, all as they
+were read. The key is not enough, also with `xmin`: its text can stand for another
+value than the one it was written from, because of `extra_float_digits`, `DateStyle`
+or `TimeZone`, and rows that were written together share `xmin`. The key is in the
+statement as well, because people read it.
+
+`CLUSTER`, `VACUUM FULL` and everything else that writes a table anew can put another
+row into the same place, and give the table another file. The file is not in the
+statements. It is compared after them and before `COMMIT`, when they have locked the
+tables that hold the rows, so nobody can write those anew in between. Rows in a
+foreign table have no file and no `xmin`, so they cannot be changed.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
 `pg/export.rs` writes rows one at a time, straight from the open cursor, and

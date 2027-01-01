@@ -219,7 +219,9 @@ it exports the rows shown.
   identified.
 - The rows of a table can be in others, which are its partitions or inherit from
   it. Then updates and deletes also match the table that the row is in
-  (`tableoid`).
+  (`tableoid`). A row that is in a foreign table cannot be changed.
+- If a table with a changed row was written anew since the row was read, for
+  example by `VACUUM FULL`, everything rolls back as well.
 - Generated and always-identity columns are read-only. Untouched columns in a
   new row use their defaults.
 - Editing is disabled while the tab has a user-opened transaction.
