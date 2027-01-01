@@ -417,6 +417,29 @@ test("a click elsewhere keeps what was typed", async ({ workspace: page, backend
   await expect(cell(page, "more")).toHaveClass(/changed/);
 });
 
+test("marking text with the mouse leaves the editor in its cell", async ({ workspace: page, backend }) => {
+  await openTable(page, backend);
+  await cell(page, "name 2").dblclick();
+  const from = (await input(page).boundingBox())!;
+  const below = (await cell(page, "mail 4").boundingBox())!;
+  // Nothing is marked any more. What is marked would be dragged away as a whole.
+  await page.mouse.click(from.x + 40, from.y + from.height / 2);
+  await expect.poll(() => input(page).evaluate((area: HTMLTextAreaElement) => area.selectionEnd - area.selectionStart)).toBe(0);
+  await page.mouse.down();
+  // The hand slips out of the editor, over cells of other rows and columns.
+  await page.mouse.move(below.x + 10, below.y + 10, { steps: 8 });
+  await page.mouse.up();
+  await expect(input(page)).toBeFocused();
+  await expect(rowHeader(page, "2").locator("..").locator(".active")).toHaveCount(1);
+  await input(page).fill("typed");
+  await page.keyboard.press("Enter");
+  await expect(cell(page, "typed")).toHaveClass(/changed/);
+  await expect(cell(page, "name 2")).toHaveCount(0);
+  await review(page).click();
+  const statements = page.getByRole("region", { name: "Review" });
+  await expect(statements).toContainText(`SET "name" = 'typed' WHERE "id" = '2'`);
+});
+
 test("the editor lies over its cell, also after scrolling", async ({ workspace: page, backend }) => {
   await openTable(page, backend, `create table long(id int primary key, note text);
     insert into long select g, 'note ' || g from generate_series(1, 2000) g`, "long");
