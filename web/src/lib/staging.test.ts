@@ -70,19 +70,33 @@ test("a patch leaves what was staged before as it was, and can be taken back", (
 });
 
 test.each([[10_000, 10], [63, 1_599]])("%i rows with %i columns are staged at once, and again over that", (rows, columns) => {
+  // Seconds would say more about the computer. Once each cell copied all the others.
+  const { entries } = Object;
+  let work = 0;
+  // Nothing that remembers the calls, which would be as much as the values.
+  Object.entries = (of: object) => {
+    const all = entries(of);
+    work += all.length;
+    return all;
+  };
+  const counted = <T extends object>(values: T): T =>
+    new Proxy(values, { get: (of, name) => (work++, Reflect.get(of, name) as unknown) });
   const names = Array.from({ length: columns }, (_, i) => `c${i}`);
-  const values = (text: string) => Object.fromEntries(names.map((name) => [name, text]));
-  const began = performance.now();
+  const values = (text: string) => counted(Object.fromEntries(names.map((name) => [name, text])));
   let now = NOTHING;
   for (const text of ["one", "two"]) {
     const changes = Array.from({ length: rows }, (_, i): [string, RowChange | undefined] => {
       const id = `["${i}"]`;
-      return [id, written(now.rows.get(id), stored(String(i), {}), values(text))];
+      const row: StoredRow = { ...stored(String(i), {}), value: () => void work++ };
+      const change = written(now.rows.get(id), row, values(text));
+      return [id, change?.type === "update" ? { ...change, set: counted(change.set) } : change];
     });
     now = replace(now, { rows: new Map(changes) });
   }
-  expect(performance.now() - began).toBeLessThan(2000);
+  Object.entries = entries;
   expect(now.rows.size).toBe(rows);
+  // In both rounds the new value, the one in the table and a copy, and in the second one also the value before.
+  expect(work).toBe(7 * rows * columns);
 });
 
 test("what was written later adds up, and a whole row stays one", () => {

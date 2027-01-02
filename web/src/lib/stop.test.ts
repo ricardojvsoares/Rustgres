@@ -14,7 +14,11 @@ vi.hoisted(() => Object.assign(globalThis, { addEventListener() {}, localStorage
 vi.mock("./layout.svelte", () => ({ layout: { results: true }, setLayout() {} }));
 vi.mock("./grid/clipboard", async (original) => ({ ...(await original()), copyLater: async (text: Promise<string>) => !!(await text), remember() {} }));
 vi.mock("./history.svelte", () => ({ history: { changed() {} } }));
-vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null, connectionId: null }, ask: vi.fn(async () => true), report: vi.fn() }));
+vi.mock("./app.svelte", async () => {
+  const { Attention } = await import("./attention.svelte");
+  const app = Object.assign(new Attention(), { fileNotice: null, exportPanel: null, connectionId: null });
+  return { app, ask: vi.fn(async () => true), report: vi.fn() };
+});
 
 /** What was asked of the server, and how to answer the latest of each. */
 let sent: string[];

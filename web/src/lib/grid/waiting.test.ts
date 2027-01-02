@@ -40,6 +40,7 @@ function hold() {
   vi.stubGlobal("fetch", async (url: string) => {
     await held;
     if (tab.closed) return Response.json({ error: { code: "not_found", message: "This tab is closed." } }, { status: 404 });
+    if (url.endsWith("/count")) return Response.json({ count: 2 * PAGE });
     if (url.endsWith("/cells")) return Response.json({ values: [["long"]] });
     if (!url.includes("/rows?")) return Response.json({ value: "long" });
     const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
@@ -61,7 +62,7 @@ beforeEach(() => {
   vi.stubGlobal("addEventListener", page.addEventListener.bind(page));
   vi.stubGlobal("removeEventListener", page.removeEventListener.bind(page));
   vi.stubGlobal("navigator", { clipboard: { writeText: async (text: string) => void (copied = text) }, platform: "Win32" });
-  vi.stubGlobal("document", { activeElement: null, body: {} });
+  vi.stubGlobal("document", { activeElement: {}, body: {} });
 
   show();
   hold();
@@ -75,7 +76,7 @@ function show(pages = 2) {
     if (stop) stops.add(stop);
     return work();
   };
-  tab = { id: "t", closed: false, waitFor, settled: async () => {} } as unknown as typeof tab;
+  tab = { id: "t", closed: false, results: [], waitFor, settled: async () => {} } as unknown as typeof tab;
   result = new Result("", tab);
   result.columns = COLUMNS as never;
   result.finish(Array.from({ length: PAGE }, (_, i) => row(i)), "more", PAGE, 1, true);
@@ -94,6 +95,8 @@ function select(top: number, left: number, bottom = top, right = left) {
   grid.selection.move(top, left, false);
   grid.selection.move(bottom, right, true);
 }
+
+const unknownEnd = () => Object.assign(result, { total: undefined });
 
 interface Action {
   start: () => Promise<void>;
@@ -116,12 +119,27 @@ const ACTIONS = {
     isDone: () => cellsOf(A)[2] === "x",
   },
   "Set NULL": {
-    start: () => (select(TOP, A, BOTTOM), grid.editing.setNull()),
+    start: () => (select(TOP, A, BOTTOM), grid.setNull()),
     nothing: "Nothing was changed",
     isDone: () => cellsOf(A)[2] === null,
   },
+  "setting all cells": {
+    start: () => (select(TOP, A, BOTTOM), grid.setAll("x", "stay")),
+    nothing: "Nothing was changed",
+    isDone: () => cellsOf(A)[2] === "x",
+  },
+  "Fill down": {
+    start: () => (table.set(result, TOP, A, "x"), select(TOP, A, BOTTOM), grid.fillDown()),
+    nothing: "Nothing was filled",
+    isDone: () => cellsOf(A)[2] === "x",
+  },
+  duplicating: {
+    start: () => (select(TOP, A, BOTTOM), grid.duplicate()),
+    nothing: "Nothing was duplicated",
+    isDone: () => table.inserts.length > BOTTOM - TOP,
+  },
   "Delete row": {
-    start: () => (select(TOP, A, BOTTOM), grid.editing.deleteRows()),
+    start: () => (select(TOP, A, BOTTOM), grid.deleteRows()),
     nothing: "Nothing was changed",
     isDone: () => table.kinds.deleted === BOTTOM - 1,
   },
@@ -135,6 +153,16 @@ const ACTIONS = {
     nothing: "They are only not shown",
     isDone: () => grid.viewed?.value === "long",
   },
+  "Go to row": {
+    start: () => (unknownEnd(), select(ROW, B), grid.goTo(PAGE + 20)),
+    nothing: "It only does not go",
+    isDone: () => grid.selection.cursor.row === PAGE + 20,
+  },
+  "Go to end": {
+    start: () => (unknownEnd(), select(ROW, B), grid.goToEnd()),
+    nothing: "It only does not go",
+    isDone: () => grid.selection.cursor.row === 2 * PAGE - 1 + table.inserts.length,
+  },
 } satisfies Record<string, Action>;
 type Name = keyof typeof ACTIONS;
 
@@ -142,6 +170,7 @@ const DONE = "done";
 /** Without a message. */
 const QUIET = "quiet";
 const ROWS = "because the rows changed meanwhile.";
+const LEFT = "because you left these rows meanwhile.";
 const CELLS = "because you changed one of these cells meanwhile.";
 const REVIEW = "because the review was opened meanwhile.";
 const EDITED = "because a cell is being edited.";
@@ -155,54 +184,66 @@ function close() {
   result.pages.clear();
 }
 
-/** What happens, and how each action ends then, in the order of `ACTIONS`. */
-const CASES: [string, () => void, [string, string, string, string, string, string]][] = [
-  ["nothing", () => {}, [DONE, DONE, DONE, DONE, DONE, DONE]],
-  ["something else is selected", () => select(PAGE - 5, B, PAGE - 6), [DONE, DONE, DONE, DONE, QUIET, DONE]],
-  ["the same is selected again", () => (select(0, 0), select(ROW, B)), [DONE, DONE, DONE, DONE, QUIET, DONE]],
-  ["a cell is being typed in", () => (grid.editing.open = { value: null, typed: "m" }), [DONE, EDITED, EDITED, EDITED, QUIET, DONE]],
-  ["a cell of these was typed in", () => [A, B].forEach((column) => table.set(result, ROW, column, "mine")), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
-  ["a cell of these was set to NULL", () => table.setNull(result, ROW, ROW, [A, B]), [DONE, CELLS, CELLS, CELLS, QUIET, DONE]],
-  ["a new row of these was typed in", () => table.set(result, TOP, A, "mine"), [DONE, CELLS, CELLS, CELLS, DONE, DONE]],
-  ["another cell of the same row was typed in", () => table.set(result, ROW, 0, "mine"), [DONE, DONE, DONE, CELLS, DONE, DONE]],
-  ["a cell of another row was typed in", () => table.set(result, 0, A, "mine"), [DONE, DONE, DONE, DONE, DONE, DONE]],
-  ["one of the rows was deleted", () => table.remove(result, ROW, ROW), [DONE, DONE, DONE, DONE, QUIET, DONE]],
+/** The actions that end in the same way. */
+const COLUMNS_OF: Record<Name, number> = {
+  copy: 0, paste: 1, "Set NULL": 1, "setting all cells": 1, "Fill down": 1, duplicating: 2, "Delete row": 3,
+  "opening a cell": 4, "the details": 5, "Go to row": 6, "Go to end": 6,
+};
+
+/** What happens, and how the actions end then: copying, writing, duplicating, deleting, opening a cell, the details, jumping. */
+const CASES: [string, () => void, string[]][] = [
+  ["nothing", () => {}, [DONE, DONE, DONE, DONE, DONE, DONE, DONE]],
+  ["something else is selected", () => select(PAGE - 5, B, PAGE - 6), [DONE, DONE, DONE, DONE, QUIET, DONE, QUIET]],
+  ["the same is selected again", () => (select(0, 0), select(ROW, B)), [DONE, DONE, DONE, DONE, QUIET, DONE, QUIET]],
+  ["a cell is being typed in", () => (grid.editing.open = { value: null, typed: "m" }), [DONE, EDITED, EDITED, EDITED, QUIET, DONE, QUIET]],
+  ["a cell of these was typed in", () => [A, B].forEach((column) => table.set(result, ROW, column, "mine")), [DONE, CELLS, CELLS, CELLS, QUIET, DONE, DONE]],
+  ["a cell of these was set to NULL", () => table.write(result, ROW, [{ a: null, b: null }]), [DONE, CELLS, CELLS, CELLS, QUIET, DONE, DONE]],
+  ["a new row of these was typed in", () => table.set(result, TOP, A, "mine"), [DONE, CELLS, CELLS, CELLS, DONE, DONE, DONE]],
+  ["another cell of the same row was typed in", () => table.set(result, ROW, 0, "mine"), [DONE, DONE, CELLS, CELLS, DONE, DONE, DONE]],
+  ["a cell of another row was typed in", () => table.set(result, 0, A, "mine"), [DONE, DONE, DONE, DONE, DONE, DONE, DONE]],
+  ["one of the rows was deleted", () => table.remove(result, ROW, ROW), [DONE, DONE, CELLS, DONE, QUIET, DONE, DONE]],
   ["one of the rows was typed in and then deleted", () => {
     table.set(result, ROW, A, "mine");
     table.remove(result, ROW, ROW);
-  }, [DONE, DONE, DONE, DONE, QUIET, DONE]],
-  ["a new row was added", () => table.add(), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
-  ["a new row was taken away", () => table.undo(result, 0, 0), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
-  ["another new row took the place of one", () => (table.undo(result, 0, 0), table.add()), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE]],
+  }, [DONE, DONE, CELLS, DONE, QUIET, DONE, DONE]],
+  ["a new row was added", () => table.add(), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
+  ["a new row was taken away", () => table.undo(result, 0, 0), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
+  ["another new row took the place of one", () => (table.undo(result, 0, 0), table.add()), [ROWS, ROWS, ROWS, ROWS, QUIET, DONE, DONE]],
   // Sorting, filtering, reading again and running all show another result.
   ["another result is shown", () => {
     result.grid = undefined;
     Object.assign(of, { result: (tab.shown = new Result("", tab)) });
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET, QUIET]],
+  ["another result of the query is shown", () => {
+    // The grid goes only a moment later.
+    Object.assign(of, { result: (tab.shown = new Result("", tab)) });
+    tab.results = [result, tab.shown];
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the tab was left", () => {
     result.grid = undefined;
     of.tab = { id: "u" } as Tab;
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the review was opened", () => {
     result.grid = undefined;
     table.review = ["x"];
-  }, [REVIEW, REVIEW, REVIEW, REVIEW, QUIET, QUIET]],
+  }, [REVIEW, REVIEW, REVIEW, REVIEW, QUIET, QUIET, QUIET]],
   // The same for the review, "Details" and another tab: the grid is a new one, with a cursor of its own.
   ["the rows were left, and are shown again", () => {
     result.grid = undefined;
     mount();
-  }, [ROWS, ROWS, ROWS, ROWS, QUIET, QUIET]],
+  }, [LEFT, LEFT, LEFT, LEFT, QUIET, QUIET, QUIET]],
   ["the tab was closed", () => {
     close();
     of.tab = { id: "u" } as Tab;
-  }, [CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
+  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
   ["the user logged out", () => {
     close();
     Object.assign(of, { tab: undefined });
-  }, [CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
+  }, [CLOSED, CLOSED, CLOSED, QUIET, QUIET, QUIET, QUIET]],
 ];
 
-for (const [i, name] of (Object.keys(ACTIONS) as Name[]).entries()) {
+for (const name of Object.keys(ACTIONS) as Name[]) {
+  const i = COLUMNS_OF[name];
   describe(`while ${name} waits`, () => {
     test.each(CASES)("%s", async (_, meanwhile, ends) => {
       const { start, nothing, isDone } = ACTIONS[name];
@@ -233,21 +274,23 @@ for (const [i, name] of (Object.keys(ACTIONS) as Name[]).entries()) {
   });
 }
 
-// "Delete row" takes a new row away at once.
-test.each([["copy", 0], ["paste", 0], ["Set NULL", 0], ["Delete row", 1]] as const)("who selects something else keeps it on its rows after %s", async (name, by) => {
+// "Delete row" takes a new row away at once, and duplicating adds some.
+test.each([
+  ["copy", 0], ["paste", 0], ["Set NULL", 0], ["setting all cells", 0], ["Fill down", 0], ["Delete row", -1], ["duplicating", BOTTOM - TOP + 1],
+] as const)("who selects something else keeps it on its rows after %s", async (name, by) => {
   const done = ACTIONS[name].start();
   await soon();
   select(PAGE + 20, B, PAGE + 21, B);
   arrive();
   await done;
   await soon();
-  expect(grid.selection.range).toEqual({ top: PAGE + 20 - by, bottom: PAGE + 21 - by, left: B, right: B });
+  expect(grid.selection.range).toEqual({ top: PAGE + 20 + by, bottom: PAGE + 21 + by, left: B, right: B });
 });
 
 test("who went to a new row above the deleted ones stays there", async () => {
   table.add();
   select(2, A, BOTTOM);
-  const done = grid.editing.deleteRows();
+  const done = grid.deleteRows();
   await soon();
   select(1, A);
   arrive();
@@ -264,22 +307,28 @@ test("a change to the last of the rows counts, too", async () => {
   hold();
   const last = 2 * PAGE + 9;
   select(TOP, A, last);
-  const done = grid.editing.setNull().then(() => "done", (e: Error) => e.message);
+  const done = grid.setNull().then(() => "done", (e: Error) => e.message);
   await soon();
   table.set(result, last, A, "mine");
   arrive();
   expect(await done).toBe(`Nothing was changed, ${CELLS}`);
 });
 
-test("of two actions that wait, the later one wins, also when it writes what is there already", async () => {
-  const first = ACTIONS["Set NULL"].start();
-  const paste = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
-  const last = ACTIONS["Set NULL"].start();
+test("of the actions that wait, each has its turn and the last one wins", async () => {
+  const all = [ACTIONS["Set NULL"].start(), ACTIONS.paste.start(), ACTIONS["Set NULL"].start()];
   await soon();
   arrive();
-  await Promise.all([first, last]);
-  expect(await paste).toBe(`Nothing was pasted, ${CELLS}`);
+  await Promise.all(all);
   expect(cellsOf(A)).toEqual([null, null, null]);
+});
+
+test("what the user writes counts, also when it was there already", async () => {
+  table.set(result, ROW, A, "mine");
+  const done = ACTIONS.paste.start().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.set(result, ROW, A, "mine");
+  arrive();
+  expect(await done).toBe(`Nothing was pasted, ${CELLS}`);
 });
 
 test("an action that waits does not take an earlier one for the user", async () => {
@@ -316,6 +365,75 @@ test("what the user takes back in another column does not stop an action", async
   expect(cellsOf(A)).toEqual(["x", "x", "x"]);
 });
 
+test("who deletes rows and then duplicates them with others gets only the others", async () => {
+  select(ROW, A, BOTTOM);
+  const first = grid.deleteRows();
+  const second = ACTIONS.duplicating.start();
+  await soon();
+  arrive();
+  await Promise.all([first, second]);
+  // The new row of the selection, and the stored ones above the deleted ones.
+  expect(table.inserts).toHaveLength(2 + ROW - TOP);
+  expect(app.remark).toContain(`${BOTTOM - ROW + 1} rows are marked as deleted`);
+});
+
+test("a row whose deletion still waits is not duplicated either", async () => {
+  select(ROW, A, BOTTOM);
+  const first = grid.deleteRows();
+  await soon();
+  const rows = arrive;
+  // Its long value comes last.
+  hold();
+  select(ROW, B);
+  const second = grid.duplicate().then(() => "done", (e: Error) => e.message);
+  await soon();
+  rows();
+  await first;
+  arrive();
+  expect(await second).toBe("Nothing was duplicated, because this row is marked as deleted.");
+  expect(table.inserts).toHaveLength(2);
+});
+
+test("a deletion waits for the duplicate before it, which is not lost", async () => {
+  select(ROW, B);
+  const both = [grid.duplicate(), grid.deleteRows()];
+  await soon();
+  arrive();
+  // The copy pushes the row down, so what was asked for later has to be asked for again.
+  await expect(both[1]).rejects.toThrow(`Nothing was changed, ${ROWS}`);
+  await both[0];
+  expect(table.inserts).toHaveLength(3);
+});
+
+test("a paste that is refused at once leaves no note behind", async () => {
+  select(ROW, A);
+  await expect(grid.paste("")).rejects.toThrow("the clipboard holds no text");
+  expect((table as unknown as { waiting: Set<unknown> }).waiting.size).toBe(0);
+});
+
+test("an action whose turn comes while the rows are moved reads none of them, also when they move back", async () => {
+  const first = ACTIONS.paste.start().catch((e: Error) => e.message);
+  // With one more new row, the long value is where this one begins.
+  select(ROW + 1, B, ROW + 2);
+  const second = grid.fillDown().then(() => "done", (e: Error) => e.message);
+  await soon();
+  table.add();
+  const { fetch } = globalThis;
+  let read = () => {};
+  const held = new Promise<void>((done) => (read = done));
+  vi.stubGlobal("fetch", async (url: string) => {
+    await held;
+    return fetch(url);
+  });
+  arrive();
+  expect(await first).toBe(`Nothing was pasted, ${ROWS}`);
+  await soon();
+  table.undo(result, 2, A);
+  read();
+  expect(await second).toBe(`Nothing was filled, ${ROWS}`);
+  expect(table.changes.rows.size).toBe(0);
+});
+
 test("a copy that waits for a long value ends with its grid", async () => {
   select(ROW, A, ROW, B);
   const done = copy(grid).then(() => "done", (e: Error) => e.message);
@@ -323,7 +441,7 @@ test("a copy that waits for a long value ends with its grid", async () => {
   result.grid = undefined;
   mount();
   arrive();
-  expect(await done).toBe(`Nothing was copied, ${ROWS}`);
+  expect(await done).toBe(`Nothing was copied, ${LEFT}`);
   expect(copied).toBeUndefined();
 });
 
@@ -360,7 +478,7 @@ test("new rows of a paste are not mistaken for the stored ones that were there",
 
 test.each([
   ["paste", () => grid.paste("x"), "x"],
-  ["Set NULL", () => grid.editing.setNull(), null],
+  ["Set NULL", () => grid.setNull(), null],
 ] as const)("a cell does not open with the value from before a %s that was asked for first", async (_, act, value) => {
   select(BOTTOM, B, ROW);
   const rows = act();
@@ -401,16 +519,18 @@ test.each([[A, `Nothing was pasted, ${CELLS}`], [B, "done"]])("only what is take
   expect(await done).toBe(end);
 });
 
-test.each(["copy", "Set NULL", "Delete row"] as const)("rows that arrive for two actions at once do not move under %s", async (name) => {
-  // This one takes a new row away as soon as they are here.
-  const first = ACTIONS["Delete row"].start();
-  const second = ACTIONS[name].start().then(() => "done", (e: Error) => e.message);
+test.each(["copy", "paste", "Set NULL", "setting all cells", "Fill down", "duplicating", "Delete row"] as const)("rows that move just after they came do not move under %s", async (name) => {
+  // As when the rows of two actions come together, and the first one takes a new row away.
+  const load = grid.cells.load.bind(grid.cells);
+  vi.spyOn(grid.cells, "load").mockImplementation(async (...how) => {
+    await load(...how);
+    table.undo(result, 0, 0);
+  });
+  const done = ACTIONS[name].start().then(() => "done", (e: Error) => e.message);
   await soon();
   arrive();
-  await first;
-  const { changes } = table;
-  expect(await second).toBe(`${ACTIONS[name].nothing}, ${ROWS}`);
-  expect([table.changes, copied]).toEqual([changes, undefined]);
+  expect(await done).toBe(`${ACTIONS[name].nothing}, ${ROWS}`);
+  expect([table.inserts.length, table.changes.rows.size, copied]).toEqual([1, 0, undefined]);
 });
 
 /** What the mix below does. A stored row is counted from the first one, because new rows can come above it. */
@@ -425,8 +545,11 @@ interface Step {
 }
 const MIXED: Record<string, (step: Step) => Promise<void> | void> = {
   paste: ({ text }) => grid.paste(text),
-  "Set NULL": () => grid.editing.setNull(),
-  "Delete row": () => grid.editing.deleteRows(),
+  "Set NULL": () => grid.setNull(),
+  "Delete row": () => grid.deleteRows(),
+  "Fill down": () => grid.fillDown(),
+  "setting all": ({ text }) => grid.setAll(text, "stay"),
+  duplicating: () => grid.duplicate(),
   typing: ({ text, left }) => table.set(result, grid.selection.cursor.row, left, text),
   undo: ({ left }) => table.undo(result, grid.selection.cursor.row, left),
 };
@@ -444,20 +567,23 @@ const staged = () => ({
 test("whatever order the answers come in, it is as if each action had been done at once or not at all", async () => {
   let seed = 1;
   const random = (below: number) => (seed = (seed * 48_271) % 2_147_483_647) % below;
-  const ends = { done: 0, refused: 0 };
+  const done: Record<string, number> = {};
+  let refused = 0;
   for (let round = 0; round < 100; round++) {
     show(4);
-    /** Opens the way for a page. */
+    /** Opens the way for a page, or for long values instead of the first one, which is here. */
     const gates = new Map<number, () => void>();
-    const doors = [1, 2, 3].map((page) => new Promise<void>((open) => gates.set(page, open)));
-    const rowsAt = (offset: number) => {
+    const doors = [0, 1, 2, 3].map((page) => new Promise<void>((open) => gates.set(page, open)));
+    const answer = (url: string) => {
+      if (url.endsWith("/cells")) return Response.json({ values: [["long"]] });
+      const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
       const lines = [...Array.from({ length: PAGE }, (_, i) => row(offset + i)), { type: "tx", state: "auto" }];
       return new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""));
     };
     vi.stubGlobal("fetch", async (url: string) => {
       const offset = Number(new URL(url, "http://x").searchParams.get("offset"));
-      await doors[offset / PAGE - 1];
-      return rowsAt(offset);
+      await doors[offset / PAGE];
+      return answer(url);
     });
     const open = async (page: number) => {
       gates.get(page)!();
@@ -487,13 +613,18 @@ test("whatever order the answers come in, it is as if each action had been done 
 
     // The same without a wait, in the order that they were asked for, and without those that did nothing.
     show(4);
-    vi.stubGlobal("fetch", async (url: string) => rowsAt(Number(new URL(url, "http://x").searchParams.get("offset"))));
+    vi.stubGlobal("fetch", async (url: string) => answer(url));
     for (const step of steps) {
-      ends[step.end === "done" ? "done" : "refused"]++;
-      if (step.end === "done") await take({ ...step });
+      if (step.end !== "done") {
+        refused++;
+        continue;
+      }
+      done[step.kind] = (done[step.kind] ?? 0) + 1;
+      await take({ ...step });
     }
     expect(now, `round ${round}: ${JSON.stringify(steps)}`).toEqual(staged());
   }
   // Otherwise the mix would prove little.
-  expect(Math.min(ends.done, ends.refused)).toBeGreaterThan(100);
+  expect(refused).toBeGreaterThan(100);
+  expect(Object.keys(MIXED).filter((kind) => !(done[kind]! >= 10))).toEqual([]);
 }, 60_000);

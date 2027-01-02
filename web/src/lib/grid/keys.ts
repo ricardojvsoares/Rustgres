@@ -42,11 +42,13 @@ export function pressKey(grid: GridState, event: KeyboardEvent) {
 }
 
 /** Keys that edit. Returns whether the key was one of them. */
-function change({ editing }: GridState, event: KeyboardEvent): boolean {
+function change(grid: GridState, event: KeyboardEvent): boolean {
+  const { editing } = grid;
   const { key } = event;
   const control = event.ctrlKey || event.metaKey;
-  if (control && key === "Backspace") report(editing.setNull());
-  else if (control && key === "Delete") report(editing.deleteRows());
+  if (control && key === "Backspace") report(grid.setNull());
+  else if (control && !event.shiftKey && !event.altKey && key.toLowerCase() === "d") report(grid.fillDown());
+  else if (control && key === "Delete") report(grid.deleteRows());
   else if (control && key.toLowerCase() === "z") editing.undo();
   else if (control || event.altKey) return false;
   else if (key === "Enter" || key === "F2") report(editing.edit());

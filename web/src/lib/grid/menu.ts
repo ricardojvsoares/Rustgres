@@ -46,8 +46,11 @@ export function cellMenu(grid: GridState, at: { x: number; y: number } | Element
       null,
       { label: "Edit value", icon: "edit", shortcut: "F2", run: () => report(editing.edit()) },
       { label: "Paste", icon: "paste", shortcut: "Ctrl+V", run: () => report(pasteClipboard(grid)) },
-      { label: "Set NULL", icon: "ban", run: () => report(editing.setNull()) },
-      { label: "Delete row", icon: "trash", danger: true, run: () => report(editing.deleteRows()) },
+      { label: "Fill down", shortcut: "Ctrl+D", disabled: top === bottom, run: () => report(grid.fillDown()) },
+      { label: "Set all selected cells…", shortcut: "Ctrl+Enter", disabled: !many, run: () => report(grid.editAll()) },
+      { label: "Set NULL", icon: "ban", run: () => report(grid.setNull()) },
+      { label: top === bottom ? "Duplicate row" : "Duplicate rows", run: () => report(grid.duplicate()) },
+      { label: "Delete row", icon: "trash", danger: true, run: () => report(grid.deleteRows()) },
     );
   }
   openMenu(at, info.name, entries, info.typeName);

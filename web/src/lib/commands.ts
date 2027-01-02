@@ -19,7 +19,7 @@ export interface Command {
   /** Such as `Ctrl+Shift+Enter`. `Ctrl` stands for Command on a Mac. */
   shortcut?: string;
   /** Who acts on the shortcut. The default is the page, wherever the focus is. */
-  within?: "editor" | "grid";
+  within?: "editor" | "grid" | "cell editor";
   enabled: () => boolean;
   run: () => void;
 }
@@ -127,6 +127,9 @@ const WORKSPACE: Command[] = [
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },
   { id: "delete-row", title: "Delete row", shortcut: "Ctrl+Delete", within: "grid", enabled: () => !!changing(), run: () => changing()!.deleteRows() },
   { id: "set-null", title: "Set NULL", shortcut: "Ctrl+Backspace", within: "grid", enabled: () => !!changing(), run: () => changing()!.setNull() },
+  { id: "fill-down", title: "Fill down", shortcut: "Ctrl+D", within: "grid", enabled: () => !!changing(), run: () => changing()!.fillDown() },
+  { id: "set-all", title: "Set all selected cells", shortcut: "Ctrl+Enter", within: "cell editor", enabled: () => !!changing(), run: () => changing()!.editAll() },
+  { id: "duplicate", title: "Duplicate rows", enabled: () => !!changing(), run: () => changing()!.duplicate() },
   { id: "undo", title: "Undo change", shortcut: "Ctrl+Z", within: "grid", enabled: () => !!editing() && !!table()!.count, run: () => editing()!.undo() },
   { id: "review", title: "Review changes", enabled: () => !!editing() && !!table()!.count, run: () => report(table()!.preview()) },
   { id: "sort-up", title: "Sort column ascending", shortcut: "Alt+Up", within: "grid", enabled: () => !!grid(), run: () => grid()!.sort(false) },

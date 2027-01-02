@@ -6,7 +6,7 @@ import { applied, button, cell, command, menuItem, run, treeItem } from "./helpe
 
 const grid = (page: Page) => page.getByRole("grid");
 const alert = (page: Page) => page.getByRole("alert");
-const said = (page: Page) => page.getByRole("status", { name: "Paste" });
+const said = (page: Page) => page.getByRole("status", { name: "Last action" });
 const remark = (page: Page) => page.getByRole("status", { name: "Remark" });
 const review = (page: Page) => page.getByRole("button", { name: /^Review/ });
 const selected = (page: Page) => page.locator("[role=gridcell][aria-selected=true]");
@@ -382,7 +382,7 @@ for (const [where, leave] of [
     await toEnd(page);
     await cell(page, "name 1996").click();
     go();
-    await expect(alert(page)).toContainText("Nothing was changed, because the rows changed meanwhile.");
+    await expect(alert(page)).toContainText("Nothing was changed, because you left these rows meanwhile.");
     await page.keyboard.type("for 1996");
     await page.keyboard.press("Enter");
     await expect(review(page)).toHaveText(/Review 3 changes/);

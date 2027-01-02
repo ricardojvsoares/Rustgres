@@ -174,7 +174,7 @@ test("a change that waits for its rows ends when the rows are left, and says so"
   await expect(grid(page)).toHaveCount(0);
   rows.release();
   await page.getByRole("tab", { name: "Data" }).click();
-  await expect(alert(page)).toContainText("Nothing was changed, because the rows changed meanwhile.");
+  await expect(alert(page)).toContainText("Nothing was changed, because you left these rows meanwhile.");
   await expect(cell(page, "1")).toBeVisible();
   await expect(review(page)).toHaveCount(0);
   expect(errors).toEqual([]);

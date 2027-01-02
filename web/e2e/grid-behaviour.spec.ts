@@ -370,7 +370,7 @@ test("a copy that waits for its rows ends with the result", async ({ workspace: 
   await button(page, "New tab").click();
   await expect(grid(page)).toHaveCount(0);
   release();
-  await expect(page.getByRole("alert")).toContainText("Nothing was copied, because the rows changed meanwhile.");
+  await expect(page.getByRole("alert")).toContainText("Nothing was copied, because you left these rows meanwhile.");
   expect(await copied(page)).toBe("before");
 });
 
@@ -523,7 +523,7 @@ test("rows are deleted and set to NULL together, new ones as well", async ({ wor
   await expect(grid(page)).toBeFocused();
   await cell(page, "NULL").first().click({ button: "right" });
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "Export selection…", "View value", "Sort ascending", "Sort descending", "Edit value", "Paste", "Set NULL", "Delete row"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "Export selection…", "View value", "Sort ascending", "Sort descending", "Edit value", "Paste", "Fill down", "Set all selected cells…", "Set NULL", "Duplicate rows", "Delete row"]);
   await menuItem(page, "Delete row").click();
   await expect(rowHeader(page, "deleted")).toHaveCount(4);
 });

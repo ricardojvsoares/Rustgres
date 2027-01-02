@@ -17,10 +17,6 @@ export interface Shown {
   readonly table?: Table;
 }
 
-/** The error of an action whose rows are not where they were, or not on screen any more. */
-export const moved = (otherwise: string, table?: Table) =>
-  new Error(`${otherwise}, because ${table?.review ? "the review was opened" : "the rows changed"} meanwhile.`);
-
 /** What the cells hold. Rows are counted as on screen: new ones first, then those of the result. */
 export class Cells {
   /** New rows come before the rows of the result. */
@@ -46,6 +42,11 @@ export class Cells {
     return staged === undefined ? (this.stored(row, column) ?? null) : staged;
   }
 
+  /** Whether this is a cell of a new row that has no value yet, not even NULL. */
+  isOpen(row: number, column: number): boolean {
+    return row < this.lead && this.of.table!.value(this.of.result, row, column) === undefined;
+  }
+
   /** Whether the row is here: a new one, or one that is loaded. */
   has(row: number): boolean {
     return row < this.lead || !!this.of.result.row(row - this.lead);
@@ -58,12 +59,12 @@ export class Cells {
 
   /** Reads a value in full. Returns nothing when this grid is gone by then, whether that worked or not. */
   async open(row: number, column: number) {
-    const isHere = this.stay();
+    const left = this.stay();
     try {
       const value = await this.full(row, column);
-      return isHere() ? value : undefined;
+      return left() ? undefined : value;
     } catch (e) {
-      if (isHere()) throw e;
+      if (!left()) throw e;
     }
   }
 
@@ -83,36 +84,44 @@ export class Cells {
   }
 
   /**
-   * Tells at any later time whether this grid still shows this result. Who leaves the rows and comes back has
-   * another grid, with a cursor and an editor of its own that an action of the first one knows nothing about.
+   * Asks at any later time why this grid does not show this result any more, and gets nothing while it does. Who
+   * leaves the rows and comes back has another grid, with a cursor and an editor of its own that an action of the
+   * first one knows nothing about.
    */
-  stay(): () => boolean {
-    const { result } = this.of;
+  stay(): () => string | undefined {
+    const { tab, result, table } = this.of;
     const { grid } = result;
-    // The tab is asked for anew. Who left it is on another one, while the old one still shows this result. After
-    // logging out there is none.
-    return () => (this.of.tab as Tab | undefined)?.shown === result && result.grid === grid;
+    return () => {
+      // It does not show what is staged from then on, and that would be lost when the others are applied.
+      if (table?.review) return "the review was opened meanwhile";
+      if (tab.shown !== result && !tab.results.includes(result)) return "the rows changed meanwhile";
+      // After logging out there is no tab.
+      const isHere = (this.of.tab as Tab | undefined) === tab && tab.shown === result && result.grid === grid;
+      return isHere ? undefined : "you left these rows meanwhile";
+    };
   }
 
-  /** Tells at any later time whether all rows are still where they are now. As many new rows can be other ones. */
-  watch(): () => boolean {
+  /** Asks at any later time why the rows are not where they are now, in the same way. As many new rows can be other ones. */
+  watch(): () => string | undefined {
     const { table } = this.of;
-    const isHere = this.stay();
+    const left = this.stay();
     const before = table?.inserts.map(({ id }) => id) ?? [];
     return () => {
       const now = table?.inserts ?? [];
-      return isHere() && now.length === before.length && now.every(({ id }, i) => id === before[i]);
+      const isSame = now.length === before.length && now.every(({ id }, i) => id === before[i]);
+      return left() ?? (isSame ? undefined : "the rows changed meanwhile");
     };
   }
 
   /** Loads some rows. When one of them cannot be had, fails and says what that means. */
   async load(top: number, bottom: number, otherwise: string, signal?: AbortSignal) {
     const { lead } = this;
-    const { result, table } = this.of;
-    const isSame = this.watch();
+    const { result } = this.of;
+    const moved = this.watch();
     if (result.canPage && bottom >= lead) await result.pages.fetch(Math.max(0, top - lead), bottom - lead, signal);
     // Meanwhile the rows may have moved, or been loaded again.
-    if (!isSame()) throw moved(otherwise, table);
+    const why = moved();
+    if (why) throw new Error(`${otherwise}, because ${why}.`);
     for (let row = Math.max(top, lead); row <= bottom; row++) {
       if (!this.has(row)) throw new Error(`${otherwise}, because some of the selected rows could not be loaded.`);
     }

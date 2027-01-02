@@ -1,5 +1,6 @@
 import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
+import { Attention } from "./attention.svelte";
 import type { ExportOf } from "./export";
 
 export type Theme = "system" | "dark" | "light";
@@ -19,29 +20,30 @@ export interface Question {
   answer: (yes: boolean, option: boolean) => void;
 }
 
-export const app = $state({
+/** What the whole page shares. */
+class App extends Attention {
   /** `null` until the server has said. */
-  loggedIn: null as boolean | null,
-  connections: [] as Connection[],
-  connectionId: null as string | null,
+  loggedIn = $state<boolean | null>(null);
+  connections = $state<Connection[]>([]);
+  connectionId = $state<string | null>(null);
   /** The connection screen: closed, the list, or the form for a new connection or an existing one. */
-  form: null as null | "choose" | "new" | Connection,
+  form = $state<null | "choose" | "new" | Connection>(null);
   /** What the properties dialog describes. */
-  properties: null as null | CatalogObject | { schema: string },
+  properties = $state<null | CatalogObject | { schema: string }>(null);
   /** The settings, when they are open. */
-  settings: null as Category | null,
+  settings = $state<Category | null>(null);
   /** What the export panel is about, when it is open. */
-  exportPanel: null as null | ExportOf,
-  theme: readTheme(),
-  /** A message about something that needs attention. */
-  notice: null as string | null,
+  exportPanel = $state<null | ExportOf>(null);
+  theme = $state(readTheme());
   /** What went wrong with exported files. Other messages do not replace it. */
-  fileNotice: null as string | null,
+  fileNotice = $state<string | null>(null);
   /** A message about something that went well, but not quite as one may expect. */
-  remark: null as string | null,
-  question: null as Question | null,
-  palette: null as null | "commands" | "history" | "tables",
-});
+  remark = $state<string | null>(null);
+  question = $state<Question | null>(null);
+  palette = $state<null | "commands" | "history" | "tables">(null);
+}
+
+export const app = new App();
 
 function readTheme(): Theme {
   const saved = localStorage.getItem("theme") as Theme;
@@ -82,7 +84,7 @@ export const whenEntered: (() => void)[] = [];
 /** Shows a background failure, unless it was only the login running out. */
 export function report(work: Promise<unknown>) {
   work.catch((e) => {
-    if (!(e instanceof ApiFail && e.code === "login_required")) app.notice = errorText(e);
+    if (!(e instanceof ApiFail && e.code === "login_required")) app.say(errorText(e), e instanceof Error ? e : undefined);
   });
 }
 

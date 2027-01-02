@@ -421,6 +421,8 @@ pub struct ColumnMeta {
     pub default: Option<String>,
     /// False for columns that Postgres always fills in itself.
     pub writable: bool,
+    /// Whether Postgres makes another value for each row that has none.
+    pub made: bool,
     /// Whether Postgres counts up when there is no value.
     #[serde(skip)]
     pub identity: bool,
@@ -452,6 +454,7 @@ pub async fn table_meta(client: &Client, schema: &str, table: &str) -> Result<Ta
     let meta = |column: Column| ColumnMeta {
         writable: column.generated.is_empty() && column.identity != "a",
         identity: !column.identity.is_empty(),
+        made: !column.identity.is_empty() || column.volatile,
         fill: match (column.identity.as_str(), column.sequence) {
             _ if !column.generated.is_empty() => Some(Fill::Generated),
             ("a", _) => Some(Fill::Identity),
@@ -536,6 +539,9 @@ pub struct Column {
     /// The sequence that belongs to this column.
     #[serde(skip)]
     pub sequence: Option<u32>,
+    /// Whether its default, or else that of its domain, calls a function that can give another value each time.
+    #[serde(skip)]
+    pub volatile: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -584,7 +590,15 @@ pub(super) async fn columns(client: &Client, relation: u32) -> Result<Vec<Column
                   AND s.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
                   AND s.refobjid = a.attrelid AND s.refobjsubid = a.attnum
                   AND s.deptype IN ('a', 'i')
-                ORDER BY s.deptype DESC, s.objid LIMIT 1)
+                ORDER BY s.deptype DESC, s.objid LIMIT 1),
+               a.attgenerated = '' AND EXISTS (
+                   SELECT FROM pg_catalog.regexp_matches(
+                       coalesce(d.adbin, t.typdefaultbin)::pg_catalog.text, ':(?:op)?funcid ([0-9]+)', 'g') AS f(id)
+                   JOIN pg_catalog.pg_proc p ON p.oid = f.id[1]::pg_catalog.oid
+                   WHERE p.provolatile = 'v'
+                     -- They repeat what nextval gave before.
+                     AND NOT (p.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+                              AND p.proname IN ('currval', 'lastval')))
         FROM pg_catalog.pg_attribute a
         JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
@@ -603,6 +617,7 @@ pub(super) async fn columns(client: &Client, relation: u32) -> Result<Vec<Column
         collation: row.get(8),
         local: row.get(9),
         sequence: row.get(10),
+        volatile: row.get(11),
     };
     Ok(rows.iter().map(column).collect())
 }

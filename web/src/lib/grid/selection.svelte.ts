@@ -38,6 +38,12 @@ export class Selection {
     return whole ? range(0, this.of.result.columns.length) : range(left, right + 1);
   }
 
+  /** How many cells are selected. */
+  get count(): number {
+    const { top, bottom, left, right } = this.range;
+    return (bottom - top + 1) * (right - left + 1);
+  }
+
   /** What is selected now, for an export. Nothing when there is no cell. */
   selected(): Selected | undefined {
     const { lead, total } = this.cells;
@@ -57,6 +63,12 @@ export class Selection {
     this.cursor = { row, column };
     if (!extend) this.anchor = { row, column };
     this.view.reveal(row, column);
+  }
+
+  /** Says that the user goes somewhere that is not known yet. Tells later whether they chose nothing else since. */
+  leave(): () => boolean {
+    const now = ++this.moves;
+    return () => this.moves === now;
   }
 
   /** Stays on its cells when `by` rows are added at `from`, or taken away from there on when that is negative. */

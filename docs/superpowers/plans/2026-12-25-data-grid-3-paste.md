@@ -146,29 +146,30 @@ Rows or a value can take a while, and the user goes on meanwhile. Four rules hol
 3. **It never overwrites what the user did later.** What was written since counts, also when the value was the same before. All or nothing stays: one such cell among those it would write, and it changes nothing. The same holds between two actions that wait: the later one wins.
 4. **It leaves the selection to who went on.** When rows above go away or are added, the selection stays on its rows.
 
-"Rows" stands for "…, because the rows changed meanwhile.", "cells" for "…, because you changed one of these cells meanwhile.", "edited" for "…, because a cell is being edited." While the review is open, "rows" says "…, because the review was opened meanwhile." After each of these nothing was done. "Quiet" means that nothing is done and nothing is said.
+"Rows" stands for "…, because the rows changed meanwhile.", "left" for "…, because you left these rows meanwhile.", "review" for "…, because the review was opened meanwhile.", "cells" for "…, because you changed one of these cells meanwhile.", "edited" for "…, because a cell is being edited." After each of these nothing was done. "Quiet" means that nothing is done and nothing is said. The columns "Write", "Duplicate" and "Jump" are complete with step 4: "Write" is a paste, "Set NULL", "Set all" and "Fill down", "Jump" is "Go to row" and "Go to end".
 
-| Meanwhile | Copy | Paste | Set NULL | Delete row | Opening a cell | View value |
-|---|---|---|---|---|---|---|
-| Something else is selected | done | done | done | done | quiet | done |
-| A cell is being typed in | done, without it | edited | edited | edited | quiet | done |
-| One of its cells was typed in, set to NULL or taken back | done, without it | cells | cells | cells | quiet | done |
-| Another cell of these rows was changed | done | done | done | cells | done | done |
-| A cell of another row was changed | done | done | done | done | done | done |
-| One of its rows was deleted, also after typing in it | done, with it | done, left out and counted | done, left out | done | quiet | done |
-| A new row was added or taken away, or one took the place of another | rows | rows | rows | rows | quiet | done |
-| Sorted, filtered, read again, run again | rows | rows | rows | rows | quiet | quiet |
-| Another tab, the review or "Details", whether the user came back or not | rows | rows | rows | rows | quiet | quiet |
-| The tab was closed, or the user logged out | "…, because the tab was closed." | the same | quiet | quiet | quiet | quiet |
-| A change that was asked for before it comes first | done, without it | done, and wins | done, and wins | done | quiet | done |
-| The same is asked for once more | the newer one | both, one after the other | both | both | the first to come | the newer one |
+| Meanwhile | Copy | Write | Duplicate | Delete row | Opening a cell | View value | Jump |
+|---|---|---|---|---|---|---|---|
+| Something else is selected | done | done | done | done | quiet | done | quiet |
+| A cell is being typed in | done, without it | edited | edited | edited | quiet | done | quiet |
+| One of its cells was typed in, set to NULL or taken back | done, without it | cells | cells | cells | quiet | done | done |
+| Another cell of these rows was changed | done | done | cells, as it copies whole rows | cells | done | done | done |
+| A cell of another row was changed | done | done | done | done | done | done | done |
+| One of its rows was deleted, also after typing in it | done, with it | done, left out and counted. As the row that is filled down: cells | cells | done | quiet | done | done |
+| A new row was added or taken away, or one took the place of another | rows | rows | rows | rows | quiet | done | done |
+| Read again, sorted, filtered, run again | rows | rows | rows | rows | quiet | quiet | quiet |
+| Another tab, another result of the query or "Details", whether the user came back or not | left | left | left | left | quiet | quiet | quiet |
+| The review was opened | review | review | review | review | quiet | quiet | quiet |
+| The review was opened and left again | left | left | left | left | quiet | quiet | quiet |
+| The tab was closed, or the user logged out | "…, because the tab was closed." | the same | the same | quiet | quiet | quiet | quiet |
+| A change that was asked for before it comes first | done, without it | done, and wins | done, with it | done | quiet | done | done |
+| The same is asked for once more | the newer one | both, one after the other | both | both | the first to come | the newer one | the newer one |
 
 - `lib/grid/waiting.test.ts` has a test for each of these cells, the last two rows by examples. Whoever adds an action adds a column there and here.
 - "Delete row" takes away everything that is staged in its rows, so each column of them counts. Typed values in new rows would be gone without a trace.
 - A copy takes the staged values of the moment of the press. So changes do not stop it, and rows that move do.
 - A paste whose clipboard is read only after its tab was closed is quiet as well: there is nothing to tell any more.
 - **The export of a selection** does not wait for rows. The panel gets the numbers of the rows and columns at the press, and the server reads them. New rows are not among them. If the user went on while the panel was loaded, it does not open and a message says so (`export.test.ts`).
-- **"Go to row" and "Go to end"** are older than this step. They do nothing while a cell is edited, but move the cursor of who went on. Step 4 brings them, filling and duplicating under these rules.
 
 **The check comes right before the act.** Rows can arrive for two actions at once. Each looks whether its rows are still in their places once it has them, and then the first one takes new rows away. So the second one has to look again, with no wait in between. A random mix of actions, typing and undo found this. It is the last test of the file: whatever order the answers come in, the result must be as if each action had been done at once, or not at all.
 

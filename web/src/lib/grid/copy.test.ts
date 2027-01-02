@@ -33,7 +33,7 @@ beforeEach(() => {
 
 /** A grid with these rows, all of them selected. */
 function select(columns: Column[], rows: Cell[][], { end, broken }: { end?: End; broken?: string } = { end: "all" }) {
-  const tab = { id: "t", waitFor: (work: () => Promise<unknown>) => work() } as unknown as Tab;
+  const tab = { id: "t", results: [], waitFor: (work: () => Promise<unknown>) => work() } as unknown as Tab;
   const result = new Result("", tab);
   result.columns = columns;
   result.broken = broken;

@@ -1,8 +1,9 @@
 import { app } from "../app.svelte";
 import { api, wordless, type Cell, type Column } from "../api";
-import { moved, type Shown } from "./cells.svelte";
+import type { Shown } from "./cells.svelte";
 import { copyLater, remember } from "./clipboard";
 import { isPlainDate } from "./dates";
+import { noted, settle, soFar } from "./notice";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { sizeInCopy, toTsv } from "./text";
@@ -23,20 +24,24 @@ interface How {
 }
 
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
-export async function copy(grid: GridState, how: How = {}) {
+export const copy = (grid: GridState, how: How = {}) => noted(grid.of.tab, copyCells(grid, how));
+
+async function copyCells(grid: GridState, how: How) {
   const stop = new AbortController();
-  const { result } = grid.of;
+  const { tab, result } = grid.of;
+  const asked = soFar();
   const chosen = grid.selection.places(how.rows).map((column) => result.columns[column]);
   // Postgres computes the values of generated columns again, but not these.
   const without = how.as === "insert" ? chosen.find((column) => column?.fill === "identity") : undefined;
   const made = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  const isNewest = await copyLater(grid.of.tab.waitFor(() => made, (why) => stop.abort(why)).then(({ text }) => text));
+  const isNewest = await copyLater(tab.waitFor(() => made, (why) => stop.abort(why)).then(({ text }) => text));
   if (!isNewest) return;
   const { text, cells } = await made;
   if (cells) remember(isNewest, text, cells);
   app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
+  settle(tab, asked);
 }
 
 async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<{ text: string; cells?: (string | null)[][] }> {
@@ -61,13 +66,14 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   if (bottom - top >= MOST_ROWS) throw tooMuch("10,000 rows");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
-  const isSame = cells.watch();
+  const moved = cells.watch();
   await cells.load(top, bottom, "Nothing was copied", signal);
   // Another action whose rows came with these may have gone first, and have taken new rows away.
-  if (!isSame()) throw moved("Nothing was copied", table);
+  let why = moved();
+  if (why) throw new Error(`Nothing was copied, because ${why}.`);
   // More rows can be added while long values are read.
   const { lead } = cells;
-  const isHere = cells.stay();
+  const left = cells.stay();
   // Postgres takes no value for these from an `INSERT`, or only when it insists.
   const filled = (column: number) => /generated|identity/.test(result.columns[column]!.fill ?? "");
   const places = chosen.filter((column) => as !== "insert" || !filled(column));
@@ -84,8 +90,9 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
     return values;
   });
   if (as === "insert") checkDates(columns, shown, staged);
-  const rows = await inFull(of, shown, top - lead, places, tooMuch, signal);
-  if (!isHere()) throw moved("Nothing was copied", table);
+  const rows = await inFull(of, shown, range(top - lead, bottom + 1 - lead), places, tooMuch, signal, "Nothing was copied");
+  why = left();
+  if (why) throw new Error(`Nothing was copied, because ${why}.`);
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
@@ -126,24 +133,26 @@ function checkDates(columns: Column[], rows: Cell[][], staged: (row: number, col
   });
 }
 
-/** Reads the values that are here only in part. `top` is the first row in the result, and `places` are the columns there. */
-async function inFull(
-  { tab, result }: Shown, rows: Cell[][], top: number, places: number[], tooMuch: (most: string) => Error, signal: AbortSignal,
+/** Reads the values that are here only in part. `numbers` are those of the rows in the result, and `places` the columns there. */
+export async function inFull(
+  { tab, result }: Shown, rows: Cell[][], numbers: number[], places: number[], tooMuch: (most: string) => Error, signal: AbortSignal,
+  nothing: string,
 ): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   const wanted = rows
-    .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [places[column]!] : [])) }))
+    .map((row, i) => ({ row, number: numbers[i]!, columns: row.flatMap((cell, column) => (isLong(cell) ? [column] : [])) }))
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
     if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
     await tab.settled();
     if (!result.canOpenCells) {
-      throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
+      throw new Error(`${nothing}, because the result is closed and only the start of its long values is here.`);
     }
     const path = `/tabs/${tab.id}/results/${result.resultId}/cells`;
-    const { values } = await whole<{ values: (string | null)[][] }>(path, { cells: wanted }, signal);
-    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![places.indexOf(column)] = values[i]![j]!)));
+    const wish = wanted.map(({ number, columns }) => ({ row: number, columns: columns.map((column) => places[column]!) }));
+    const { values } = await whole<{ values: (string | null)[][] }>(path, { cells: wish }, signal);
+    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (row[column] = values[i]![j]!)));
   }
   return rows as (string | null)[][];
 }

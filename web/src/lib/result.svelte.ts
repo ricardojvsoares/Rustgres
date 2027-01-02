@@ -22,6 +22,10 @@ export interface GridTools {
   addRow: () => void;
   deleteRows: () => void;
   setNull: () => void;
+  /** Opens an editor for a value that goes into all selected cells. */
+  editAll: () => void;
+  fillDown: () => void;
+  duplicate: () => void;
   undo: () => void;
   /** Whether a cell is being edited. Its text is not staged yet. */
   isEditing: () => boolean;

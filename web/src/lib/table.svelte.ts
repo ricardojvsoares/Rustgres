@@ -295,10 +295,9 @@ export class Table {
     return later;
   }
 
-  /** Whether one of these cells was written to later. What is to be deleted stays so, whatever is written there. */
+  /** Whether one of these cells was changed later, or its row deleted. */
   wasChanged(later: Later, result: Result, row: number, columns: readonly string[]): boolean {
-    const id = this.inserts[row]?.id ?? this.stored(result, row)?.id ?? "";
-    return later.has(id, columns) && this.state(result, row) !== "removed";
+    return later.has(this.inserts[row]?.id ?? this.stored(result, row)?.id ?? "", columns);
   }
 
   /** Stages what an action does, all at once. Every change goes through here. `by` belongs to an action that waited. */
@@ -343,26 +342,20 @@ export class Table {
     this.write(result, row, [{ [this.column(column)!.name]: value }]);
   }
 
-  /** Stages NULL in every given column of some rows, which must be loaded. */
-  setNull(result: Result, first: number, last: number, columns: number[], by?: Later) {
-    const nulls = Object.fromEntries(columns.map((column) => [this.column(column)!.name, null]));
-    this.write(result, first, Array.from({ length: last - first + 1 }, () => nulls), [], by);
-  }
-
   add() {
     this.stage({ rows: new Map(), inserts: [...this.inserts, { id: newId(), values: {} }] }, new Map());
   }
 
   /** Stages the deletion of some rows, which must be loaded. */
-  remove(result: Result, first: number, last: number) {
+  remove(result: Result, first: number, last: number, by?: Later) {
     const lead = this.inserts.length;
     const rows = new Map<string, RowChange>();
     for (let row = Math.max(first, lead); row <= last; row++) {
       const { id, key, xmin } = this.stored(result, row)!;
       rows.set(id, { type: "delete", key, xmin });
     }
-    // It needs no note: nothing is written to these rows any more, unless that is undone.
-    this.stage({ rows, inserts: first < lead ? this.inserts.filter((_, i) => i < first || i > last) : undefined }, new Map());
+    const inserts = first < lead ? this.inserts.filter((_, i) => i < first || i > last) : undefined;
+    this.stage({ rows, inserts }, new Map([...rows.keys()].map((id) => [id, "all"])), by);
   }
 
   /** Undoes the change to a cell, or to its whole row when the cell itself has none. */
